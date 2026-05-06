@@ -38,3 +38,5 @@ compile_commands.json
 .claude/settings.local.json
 **/node_modules/
 .worktrees/
+install_dir
+deps_build/

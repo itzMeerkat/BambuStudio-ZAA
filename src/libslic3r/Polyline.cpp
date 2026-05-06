@@ -987,6 +987,17 @@ void Polyline3::split_at(Point &point, Polyline3* p1, Polyline3* p2) const {
     }
 }
 
+void Polyline3::split_at(Point3 &point, Polyline3* p1, Polyline3* p2) const {
+    Point point2 = point.to_point();
+    this->split_at(point2, p1, p2);
+
+    point = Point3(point2, point.z());
+    if (p1 != nullptr && !p1->points.empty())
+        p1->points.back() = point;
+    if (p2 != nullptr && !p2->points.empty())
+        p2->points.front() = point;
+}
+
 bool Polyline3::split_at_length(const double length, Polyline3 *p1, Polyline3 *p2) const {
     if (this->points.empty()) return false;
     if (length < 0 || length > this->length()) { return false; }

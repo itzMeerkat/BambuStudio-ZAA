@@ -5813,12 +5813,13 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
         }
         if (extrusions.empty() && ironing_extrusions.empty()) return gcode;
         has_support_ironing = has_support_ironing && m_config.enable_support_ironing.value;
+        const Point last_pos = m_last_pos.to_point();
         if (has_support_ironing) {
-            chain_and_reorder_extrusion_entities(ironing_extrusions, &m_last_pos);
+            chain_and_reorder_extrusion_entities(ironing_extrusions, last_pos);
         } else{
             ironing_extrusions.clear();
         }
-        chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
+        chain_and_reorder_extrusion_entities(extrusions, last_pos);
 
         const double support_speed  = NOZZLE_CONFIG(support_speed);
         const double support_interface_speed = NOZZLE_CONFIG(support_interface_speed);
