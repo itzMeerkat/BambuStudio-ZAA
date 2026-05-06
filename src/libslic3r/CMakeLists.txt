@@ -6,6 +6,16 @@ include(PrecompiledHeader)
 string(TIMESTAMP COMPILE_TIME %Y%m%d-%H%M%S)
 set(SLIC3R_BUILD_TIME ${COMPILE_TIME})
 
+if("${BBL_RELEASE_TO_PUBLIC}" STREQUAL "0")
+execute_process(
+    COMMAND git rev-parse HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE GIT_SHA1
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+set(SLIC3R_COMPILE_VERSION "${GIT_SHA1}")
+endif()
+
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/libslic3r_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h @ONLY)
 
 if (MINGW)
@@ -26,12 +36,18 @@ set(lisbslic3r_sources
     AABBTreeLines.hpp
     AABBMesh.hpp
     AABBMesh.cpp
+    Algorithm/LineSegmentation/LineSegmentation.cpp
+    Algorithm/LineSegmentation/LineSegmentation.hpp
     AnyPtr.hpp
     AStar.hpp
+    LogSink.hpp
+    LogSink.cpp
     BoundingBox.cpp
     BoundingBox.hpp
     BridgeDetector.cpp
     BridgeDetector.hpp
+    ByObjectPrintData.hpp
+    ByObjectPrintData.cpp
     FaceDetector.cpp
     FaceDetector.hpp
     Brim.cpp
@@ -50,6 +66,7 @@ set(lisbslic3r_sources
     Clipper2Utils.hpp
     Color.cpp
     Color.hpp
+    CommonDefs.hpp
     Config.cpp
     Config.hpp
     ContourZ.cpp
@@ -121,6 +138,8 @@ set(lisbslic3r_sources
     Frustum.hpp
     FlushVolCalc.cpp
     FlushVolCalc.hpp
+    FuzzySkin.cpp
+    FuzzySkin.hpp
     format.hpp
     Format/3mf.cpp
     Format/3mf.hpp
@@ -326,6 +345,8 @@ set(lisbslic3r_sources
     Tesselate.hpp
     TriangleMesh.cpp
     TriangleMesh.hpp
+    TriangleMeshDeal.cpp
+    TriangleMeshDeal.hpp
     TriangleMeshSlicer.cpp
     TriangleMeshSlicer.hpp
     MeshSplitImpl.hpp
@@ -453,6 +474,11 @@ set(lisbslic3r_sources
     Interlocking/InterlockingGenerator.cpp
     Interlocking/VoxelUtils.hpp
     Interlocking/VoxelUtils.cpp
+    MultiNozzleUtils.hpp
+    MultiNozzleUtils.cpp
+    FilamentMixer.hpp
+    FilamentMixer.cpp
+    FilamentMixerModel.hpp
 )
 
 if (APPLE)
@@ -558,6 +584,7 @@ set(OCCT_LIBS
 
 
 target_link_libraries(libslic3r
+    noise::noise
     libnest2d
     admesh
     cereal

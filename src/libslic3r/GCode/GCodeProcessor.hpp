@@ -7,10 +7,12 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/Extruder.hpp"
+#include "libslic3r/MultiNozzleUtils.hpp"
 
 #include <cstdint>
 #include <array>
 #include <vector>
+#include <regex>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -96,8 +98,8 @@ namespace Slic3r {
         std::map<ExtrusionRole, std::pair<double, double>>  used_filaments_per_role;
 
         std::array<Mode, static_cast<size_t>(ETimeMode::Count)> modes;
+        unsigned int                                        total_flush_filament_changes;
         unsigned int                                        total_filament_changes;
-        unsigned int                                        total_extruder_changes;
 
         PrintEstimatedStatistics() { reset(); }
 
@@ -113,8 +115,8 @@ namespace Slic3r {
             total_volumes_per_extruder.clear();
             flush_per_filament.clear();
             used_filaments_per_role.clear();
+            total_flush_filament_changes = 0;
             total_filament_changes = 0;
-            total_extruder_changes = 0;
         }
     };
 
@@ -136,7 +138,9 @@ namespace Slic3r {
 
     struct GCodeCheckResult
     {
-        int error_code = 0;   // 0 means succeed, 0001 printable area error, 0010 printable height error
+        int error_code = 0;   // 0 means succeed, 0b 0001 multi extruder printable area error, 0b 0010 multi extruder printable height error,
+        // 0b 0100 plate printable area error, 0b 1000 plate printable height error, 0b 10000 wrapping detection area error
+        // (1<<10) filament map error
         std::map<int, std::vector<std::pair<int, int>>> print_area_error_infos;   // printable_area  extruder_id to <filament_id - object_label_id> which cannot printed in this extruder
         std::map<int, std::vector<std::pair<int, int>>> print_height_error_infos;   // printable_height extruder_id to <filament_id - object_label_id> which cannot printed in this extruder
         void reset() {
@@ -152,9 +156,10 @@ namespace Slic3r {
         std::string plate_name;
         FilamentPrintableResult(){};
         FilamentPrintableResult(std::vector<int> &conflict_filament, std::string plate_name) : conflict_filament(conflict_filament), plate_name(plate_name) {}
-        bool has_value(){
+        bool has_value() const{
            return !conflict_filament.empty();
         };
+        void reset();
     };
 
     struct GCodeProcessorResult
@@ -171,6 +176,8 @@ namespace Slic3r {
         ConflictResultOpt conflict_result;
         GCodeCheckResult  gcode_check_result;
         FilamentPrintableResult filament_printable_reuslt;
+        std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> nozzle_group_result;
+        float initial_layer_time;
 
         struct SettingsIds
         {
@@ -200,9 +207,13 @@ namespace Slic3r {
             float width{ 0.0f }; // mm
             float height{ 0.0f }; // mm
             float mm3_per_mm{ 0.0f };
-            float fan_speed{ 0.0f }; // percentage
+            float fan_speed{ 0.0f }; // percentage (part cooling fan, M106 / M106 P1)
+            float additional_fan_speed{ 0.0f }; // percentage (auxiliary/side fan, M106 P2)
             float temperature{ 0.0f }; // Celsius degrees
             float layer_duration{ 0.0f }; // s (layer id before finalize)
+            float thermal_index_min{0.0f};
+            float thermal_index_max{0.0f};
+            float thermal_index_mean{0.0f};
 
             std::array<float, 2>time{ 0.f,0.f }; // prefix sum of time, assigned during finalize()
 
@@ -229,6 +240,13 @@ namespace Slic3r {
             std::vector<std::string> params;    // extra msg info
         };
 
+        struct FilamentUseInfo
+        {
+            int  filament_id = 0;
+            bool use_for_object{false};
+            bool use_for_support{false};
+        };
+
         std::string filename;
         unsigned int id;
         std::vector<MoveVertex> moves;
@@ -237,6 +255,7 @@ namespace Slic3r {
         Pointfs printable_area;
         //BBS: add bed exclude area
         Pointfs bed_exclude_area;
+        Pointfs wrapping_exclude_area;
         std::vector<Pointfs> extruder_areas;
         std::vector<double> extruder_heights;
         //BBS: add toolpath_outside
@@ -247,10 +266,15 @@ namespace Slic3r {
         bool long_retraction_when_cut {0};
         int timelapse_warning_code {0};
         bool support_traditional_timelapse{true};
+        bool update_imgui_flag{false};
+        bool is_helio_gcode{false};
         float printable_height;
         SettingsIds settings_ids;
         size_t filaments_count;
         std::vector<std::string> extruder_colors;
+        std::vector<std::string> printer_extruder_variant;  // 用于帮助访问喷嘴参数
+        std::vector<ExtruderType> extruder_types;
+        std::vector<int> printer_extruder_id;
         std::vector<float> filament_diameters;
         std::vector<int>   required_nozzle_HRC;
         std::vector<float> filament_densities;
@@ -266,12 +290,17 @@ namespace Slic3r {
         std::vector<NozzleType> nozzle_type;
         // first key stores filaments, second keys stores the layer ranges(enclosed) that use the filaments
         std::unordered_map<std::vector<unsigned int>, std::vector<std::pair<int, int>>,FilamentSequenceHash> layer_filaments;
+        std::vector<unsigned int> nozzle_change_sequence;
+        std::vector<unsigned int> filament_change_sequence;
+        std::vector<int> optimal_assignment;
         // first key stores `from` filament, second keys stores the `to` filament
         std::map<std::pair<int,int>, int > filament_change_count_map;
 
         std::unordered_map<SkipType, float> skippable_part_time;
 
         BedType bed_type = BedType::btCount;
+
+        std::vector<FilamentUseInfo> used_filaments;
 #if ENABLE_GCODE_VIEWER_STATISTICS
         int64_t time{ 0 };
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
@@ -287,8 +316,11 @@ namespace Slic3r {
             lines_ends = other.lines_ends;
             printable_area = other.printable_area;
             bed_exclude_area = other.bed_exclude_area;
+            wrapping_exclude_area = other.wrapping_exclude_area;
             toolpath_outside = other.toolpath_outside;
             label_object_enabled = other.label_object_enabled;
+            update_imgui_flag         = other.update_imgui_flag;
+            is_helio_gcode            = other.is_helio_gcode;
             long_retraction_when_cut = other.long_retraction_when_cut;
             timelapse_warning_code = other.timelapse_warning_code;
             printable_height = other.printable_height;
@@ -308,7 +340,12 @@ namespace Slic3r {
             filament_printable_reuslt = other.filament_printable_reuslt;
             layer_filaments = other.layer_filaments;
             filament_change_count_map = other.filament_change_count_map;
+            filament_change_sequence = other.filament_change_sequence;
+            nozzle_change_sequence = other.nozzle_change_sequence;
+            optimal_assignment = other.optimal_assignment;
             skippable_part_time = other.skippable_part_time;
+            initial_layer_time = other.initial_layer_time;
+            used_filaments = other.used_filaments;
 #if ENABLE_GCODE_VIEWER_STATISTICS
             time = other.time;
 #endif
@@ -323,9 +360,11 @@ namespace Slic3r {
         struct FilamentUsageBlock
         {
             int filament_id;
+            int extruder_id;
+            int nozzle_id;
             unsigned int lower_gcode_id;
             unsigned int upper_gcode_id;  // [lower_gcode_id,upper_gcode_id) uses current filament , upper gcode id will be set after finding next block
-            FilamentUsageBlock(int filament_id_, unsigned int lower_gcode_id_, unsigned int upper_gcode_id_) :filament_id(filament_id_), lower_gcode_id(lower_gcode_id_), upper_gcode_id(upper_gcode_id_) {}
+            FilamentUsageBlock(int filament_id_, int extruder_id_, int nozzle_id_, unsigned int lower_gcode_id_, unsigned int upper_gcode_id_) :filament_id(filament_id_), extruder_id(extruder_id_), nozzle_id(nozzle_id_), lower_gcode_id(lower_gcode_id_), upper_gcode_id(upper_gcode_id_) {}
         };
 
         /**
@@ -352,21 +391,26 @@ namespace Slic3r {
             unsigned int end_id = -1;
             int start_filament = -1;
             int end_filament = -1;
+            int start_nozzle_id = -1;
+            int end_nozzle_id = -1;
             unsigned int post_extrusion_start_id = -1;
             unsigned int post_extrusion_end_id = -1;
+            bool         ignore_cooling_before_tower = false;
 
-            void initialize_step_1(int extruder_id_, int start_id_, int start_filament_) {
+            void initialize_step_1(int extruder_id_, int start_id_, int start_filament_, int start_nozzle_id_) {
                 extruder_id = extruder_id_;
                 start_id = start_id_;
                 start_filament = start_filament_;
+                start_nozzle_id = start_nozzle_id_;
             };
             void initialize_step_2(int post_extrusion_start_id_) {
                 post_extrusion_start_id = post_extrusion_start_id_;
             }
-            void initialize_step_3(int end_id_, int end_filament_, int post_extrusion_end_id_) {
+            void initialize_step_3(int end_id_, int end_filament_, int post_extrusion_end_id_, int end_nozzle_id_) {
                 end_id = end_id_;
                 end_filament = end_filament_;
                 post_extrusion_end_id = post_extrusion_end_id_;
+                end_nozzle_id = end_nozzle_id_;
             }
             void reset() {
                 *this = ExtruderUsageBlcok();
@@ -422,7 +466,8 @@ namespace Slic3r {
             MachineStartGCodeEnd,
             MachineEndGCodeStart,
             NozzleChangeStart,
-            NozzleChangeEnd
+            NozzleChangeEnd,
+            CP_TOOLCHANGE_WIPE
         };
 
         enum class CustomETags : unsigned char
@@ -457,10 +502,21 @@ namespace Slic3r {
         static const std::string Mm3_Per_Mm_Tag;
 #endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
 
+        struct ThermalIndex
+        {
+            float max;
+            float min;
+            float mean;
+            bool  isNull;
+            ThermalIndex() : min(-200), max(-200), mean(-200), isNull(true) {}
+
+            ThermalIndex(float minVal, float maxVal, float meanVal) : min(minVal), max(maxVal), mean(meanVal), isNull(false) {}
+        };
+        bool is_helio_gcode() { return m_is_helio_gcode; }
     private:
-        using AxisCoords = std::array<double, 4>;
+        using AxisCoords     = std::array<double, 4>;
         using ExtruderColors = std::vector<unsigned char>;
-        using ExtruderTemps = std::vector<float>;
+        using ExtruderTemps  = std::vector<float>;
 
         enum class EUnits : unsigned char
         {
@@ -691,21 +747,29 @@ namespace Slic3r {
             UsedFilaments used_filaments; // stores the accurate filament usage info
             std::vector<Extruder> filament_lists;
             std::vector<std::string> filament_types;
-            std::vector<int> filament_maps; // map each filament to extruder
             std::vector<int> filament_nozzle_temp;
             std::vector<int> physical_extruder_map;
+
+            MultiNozzleUtils::LayeredNozzleGroupResult nozzle_group_result;
 
             size_t total_layer_num;
             std::vector<double> cooling_rate{ 2.f }; // Celsius degree per second
             std::vector<double> heating_rate{ 2.f }; // Celsius degree per second
+            std::vector<double> filament_preheat_temperature_delta{0.f}; // temperature delta applied during pre-heating
+            std::vector<double> filament_max_temperature_drop_when_ec {0.f}; // max temperature drop when extruder change
             std::vector<int> pre_cooling_temp{ 0 };
             float inject_time_threshold{ 30.f }; // only active pre cooling & heating if time gap is bigger than threshold
             bool enable_pre_heating{ false };
+            bool handle_hotend_as_extruder { false };
+            bool has_filament_switcher{ false };
+            std::vector<int> extruder_max_nozzle_count { 1 };
+            std::vector<ExtruderType> extruder_types;
+            std::vector<double> nozzle_diameter;
 
             TimeProcessContext(
                 const UsedFilaments& used_filaments_,
                 const std::vector<Extruder>& filament_lists_,
-                const std::vector<int>& filament_maps_,
+                MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result_,
                 const std::vector<std::string>& filament_types_,
                 const std::vector<int>& filament_nozzle_temp_,
                 const std::vector<int>& physical_extruder_map_,
@@ -714,11 +778,17 @@ namespace Slic3r {
                 const std::vector<double>& heating_rate_,
                 const std::vector<int>& pre_cooling_temp_,
                 const float inject_time_threshold_,
-                const bool  enable_pre_heating_
+                const bool enable_pre_heating_,
+                const bool handle_hotend_as_extruder_,
+                const bool has_filament_switcher_,
+                const std::vector<int>& extruder_max_nozzle_count_,
+                const std::vector<double>& filament_preheat_temperature_delta_,
+                const std::vector<ExtruderType>& extruder_types_,
+                const std::vector<double>& nozzle_diameter_
             ) :
                 used_filaments(used_filaments_),
                 filament_lists(filament_lists_),
-                filament_maps(filament_maps_),
+                nozzle_group_result(nozzle_group_result_),
                 filament_types(filament_types_),
                 filament_nozzle_temp(filament_nozzle_temp_),
                 physical_extruder_map(physical_extruder_map_),
@@ -727,7 +797,13 @@ namespace Slic3r {
                 heating_rate(heating_rate_),
                 pre_cooling_temp(pre_cooling_temp_),
                 enable_pre_heating(enable_pre_heating_),
-                inject_time_threshold(inject_time_threshold_)
+                handle_hotend_as_extruder(handle_hotend_as_extruder_),
+                has_filament_switcher(has_filament_switcher_),
+                inject_time_threshold(inject_time_threshold_),
+                extruder_max_nozzle_count(extruder_max_nozzle_count_),
+                filament_preheat_temperature_delta(filament_preheat_temperature_delta_),
+                extruder_types(extruder_types_),
+                nozzle_diameter(nozzle_diameter_)
             {
             }
 
@@ -769,6 +845,8 @@ namespace Slic3r {
             float filament_load_times;
             float filament_unload_times;
             float extruder_change_times;
+            float hotend_change_times;
+            float prepare_compensation_time;
 
             std::array<TimeMachine, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> machines;
 
@@ -803,7 +881,10 @@ namespace Slic3r {
                 unsigned int partial_free_upper_id;
                 int last_filament_id;
                 int next_filament_id;
-                int extruder_id;
+                int last_nozzle_id;
+                int next_nozzle_id;
+                int extruder_id; // 并不一定是真实的extruder_id，只是用来划分需要提前升降温的区块，可能是挤出机、热端
+                bool ignore_cooling_before_tower = false;
             };
 
             void process_pre_cooling_and_heating(TimeProcessor::InsertedLinesMap& inserted_operation_lines);
@@ -812,31 +893,47 @@ namespace Slic3r {
             PreCoolingInjector(
                 const std::vector<GCodeProcessorResult::MoveVertex>& moves_,
                 const std::vector<std::string>& filament_types_,
-                const std::vector<int>& filament_maps_,
+                const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result_,
                 const std::vector<int>& filament_nozzle_temps_,
+                const std::vector<int>& filament_nozzle_temps_initial_layer_,
                 const std::vector<int>& physical_extruder_map_,
                 int valid_machine_id_,
                 float inject_time_threshold_,
+                bool handle_hotend_as_extruder_,
+                bool has_filament_switcher_,
                 const std::vector<int> & pre_cooling_temp_,
                 const std::vector<double>& cooling_rate_,
                 const std::vector<double>& heating_rate_,
                 const std::vector<std::pair<unsigned int,unsigned int>>& skippable_blocks_,
+                const std::vector<int>& extruder_max_nozzle_count_,
+                const std::vector<double>& filament_preheat_temperature_delta_,
+                const std::vector<double>& filament_max_temperature_drop_when_ec_,
                 unsigned int machine_start_gcode_end_id_,
-                unsigned int machine_end_gcode_start_id_
+                unsigned int machine_end_gcode_start_id_,
+                const std::vector<ExtruderType>& extruder_types_,
+                const std::vector<double>& nozzle_diameter_
             ) :
                 moves(moves_),
                 filament_types(filament_types_),
-                filament_maps(filament_maps_),
+                nozzle_group_result(nozzle_group_result_),
                 filament_nozzle_temps(filament_nozzle_temps_),
+                filament_nozzle_temps_initial_layer(filament_nozzle_temps_initial_layer_),
                 physical_extruder_map(physical_extruder_map_),
                 valid_machine_id(valid_machine_id_),
                 inject_time_threshold(inject_time_threshold_),
+                handle_hotend_as_extruder(handle_hotend_as_extruder_),
+                has_filament_switcher(has_filament_switcher_),
                 filament_pre_cooling_temps(pre_cooling_temp_),
                 cooling_rate(cooling_rate_),
                 heating_rate(heating_rate_),
                 skippable_blocks(skippable_blocks_),
+                extruder_max_nozzle_count(extruder_max_nozzle_count_),
+                filament_preheat_temperature_delta(filament_preheat_temperature_delta_),
+                filament_max_temperature_drop_when_ec(filament_max_temperature_drop_when_ec_),
                 machine_start_gcode_end_id(machine_start_gcode_end_id_),
-                machine_end_gcode_start_id(machine_end_gcode_start_id_)
+                machine_end_gcode_start_id(machine_end_gcode_start_id_),
+                extruder_types(extruder_types_),
+                nozzle_diameter(nozzle_diameter_)
             {
             }
 
@@ -844,17 +941,25 @@ namespace Slic3r {
             std::vector<ExtruderFreeBlock> m_extruder_free_blocks;
             const std::vector<GCodeProcessorResult::MoveVertex>& moves;
             const std::vector<std::string>& filament_types;
-            const std::vector<int>& filament_maps;
+            const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result;
             const std::vector<int>& filament_nozzle_temps;
+            const std::vector<int>& filament_nozzle_temps_initial_layer;
             const std::vector<int>& physical_extruder_map;
             const int valid_machine_id;
             const float inject_time_threshold;
+            const bool handle_hotend_as_extruder;
+            const bool has_filament_switcher;
             const std::vector<double>& cooling_rate;
             const std::vector<double>& heating_rate;
             const std::vector<int>& filament_pre_cooling_temps; // target cooling temp during post extrusion
             const std::vector<std::pair<unsigned int, unsigned int>>& skippable_blocks;
+            const std::vector<int>& extruder_max_nozzle_count;
+            const std::vector<double>& filament_preheat_temperature_delta;
+            const std::vector<double>& filament_max_temperature_drop_when_ec;
             const unsigned int machine_start_gcode_end_id;
             const unsigned int machine_end_gcode_start_id;
+            const std::vector<ExtruderType>& extruder_types;
+            const std::vector<double>& nozzle_diameter;
 
             void inject_cooling_heating_command(
                 TimeProcessor::InsertedLinesMap& inserted_operation_lines,
@@ -998,6 +1103,8 @@ namespace Slic3r {
 #endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
 
     private:
+        std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase>  m_nozzle_group_result;
+        MultiNozzleUtils::NozzleStatusRecorder m_nozzle_status_recorder;
         CommandProcessor m_command_processor;
         GCodeReader m_parser;
         EUnits m_units;
@@ -1022,11 +1129,16 @@ namespace Slic3r {
         std::vector<Extruder> m_filament_lists;
         std::vector<int> m_filament_nozzle_temp;
         std::vector<std::string> m_filament_types;
+        std::vector<double> m_nozzle_diameter;
         std::vector<double> m_hotend_cooling_rate{ 2.f };
         std::vector<double> m_hotend_heating_rate{ 2.f };
         std::vector<int> m_filament_pre_cooling_temp{ 0 };
-        float m_enable_pre_heating{ false };
+        std::vector<double> m_filament_preheat_temperature_delta;
+        bool m_enable_pre_heating{ false };
+        bool m_handle_hotend_as_extruder { false };
+        bool m_has_filament_switcher{ false };
         std::vector<int> m_physical_extruder_map;
+        std::vector<int> m_extruder_max_nozzle_count;
 
         //BBS: x, y offset for gcode generated
         double          m_x_offset{ 0 };
@@ -1044,7 +1156,8 @@ namespace Slic3r {
         float m_forced_width; // mm
         float m_forced_height; // mm
         float m_mm3_per_mm;
-        float m_fan_speed; // percentage
+        float m_fan_speed; // percentage (part cooling fan)
+        float m_additional_fan_speed; // percentage (auxiliary/side fan, M106 P2)
         ExtrusionRole m_extrusion_role;
         std::vector<int> m_filament_maps;
         std::vector<unsigned char> m_last_filament_id;
@@ -1052,6 +1165,8 @@ namespace Slic3r {
         unsigned char m_extruder_id;
         ExtruderColors m_extruder_colors;
         ExtruderTemps m_extruder_temps;
+        ThermalIndex m_thermal_index;
+        bool m_is_helio_gcode{false};
         int m_highest_bed_temp;
         float m_extruded_last_z;
         float m_first_layer_height; // mm
@@ -1065,6 +1180,7 @@ namespace Slic3r {
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
+        bool m_measure_g29_time {false};
 #if ENABLE_GCODE_VIEWER_STATISTICS
         std::chrono::time_point<std::chrono::high_resolution_clock> m_start_time;
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
@@ -1092,6 +1208,8 @@ namespace Slic3r {
         GCodeProcessorResult m_result;
         static unsigned int s_result_id;
 
+        void ensure_nozzle_group_result(int min_filament_count);
+
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
         DataChecker m_mm3_per_mm_compare{ "mm3_per_mm", 0.01f };
         DataChecker m_height_compare{ "height", 0.01f };
@@ -1102,12 +1220,17 @@ namespace Slic3r {
         GCodeProcessor();
         void init_filament_maps_and_nozzle_type_when_import_only_gcode();
         // check whether the gcode path meets the filament_map grouping requirements
-        bool check_multi_extruder_gcode_valid(const std::vector<Polygons> &unprintable_areas,
-                                              const std::vector<double>   &printable_heights,
-                                              const std::vector<int>      &filament_map,
-                                              const std::vector<std::set<int>>& unprintable_filament_types );
+        bool check_multi_extruder_gcode_valid(const int                               extruder_size,
+                                              const Pointfs                           plate_printable_area,
+                                              const double                            plate_printable_height,
+                                              const Pointfs                           wrapping_exclude_area,
+                                              const std::vector<Polygons>            &unprintable_areas,
+                                              const std::vector<double>              &printable_heights,
+                                              const MultiNozzleUtils::LayeredNozzleGroupResult &nozzle_group_result,
+                                              const std::vector<std::set<int>>       &unprintable_filament_types );
         void apply_config(const PrintConfig& config);
 
+        DynamicConfig export_config_for_render() const;
         void set_filaments(const std::vector<Extruder>&filament_lists) { m_filament_lists=filament_lists;}
 
         void enable_stealth_time_estimator(bool enabled);
@@ -1121,12 +1244,15 @@ namespace Slic3r {
         GCodeProcessorResult& result() { return m_result; }
         GCodeProcessorResult&& extract_result() { return std::move(m_result); }
 
+        const MultiNozzleUtils::NozzleStatusRecorder& get_nozzle_status() const { return m_nozzle_status_recorder; }
+
         // Load a G-code into a stand-alone G-code viewer.
         // throws CanceledException through print->throw_if_canceled() (sent by the caller as callback).
         void process_file(const std::string& filename, std::function<void()> cancel_callback = nullptr);
 
         // Streaming interface, for processing G-codes just generated by PrusaSlicer in a pipelined fashion.
         void initialize(const std::string& filename);
+        void initialize_from_context(const std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> &nozzle_group_result);
         void process_buffer(const std::string& buffer);
         void finalize(bool post_process);
 
@@ -1147,12 +1273,34 @@ namespace Slic3r {
             m_detect_layer_based_on_tag = enabled;
         }
 
+        static ThermalIndex parse_helioadditive_comment(const std::string comment,bool& is_helio)
+        {
+            if (boost::algorithm::contains(comment, ";helioadditive=")) {
+                std::regex  regexPattern(R"(\bti\.max=(-?[0-9]*\.?[0-9]+),ti\.min=(-?[0-9]*\.?[0-9]+),ti\.mean=(-?[0-9]*\.?[0-9]+)\b)");
+                std::smatch match;
+                if (std::regex_search(comment, match, regexPattern)) {
+                    float maxVal  = std::stof(match[1].str()) * 100.0;
+                    float minVal  = std::stof(match[2].str()) * 100.0;
+                    float meanVal = std::stof(match[3].str()) * 100.0;
+                    is_helio      = true;
+                    return ThermalIndex(minVal, maxVal, meanVal);
+                } else {
+                    std::cerr << "Error: Unable to parse thermal index values from comment." << std::endl;
+                    return ThermalIndex();
+                }
+
+            } else {
+                return ThermalIndex();
+            }
+        };
+
     private:
         void register_commands();
         void apply_config(const DynamicPrintConfig& config);
         void apply_config_simplify3d(const std::string& filename);
         void apply_config_superslicer(const std::string& filename);
         void process_gcode_line(const GCodeReader::GCodeLine& line, bool producers_enabled);
+        void process_helioadditive_comment(const GCodeReader::GCodeLine& line);
 
         // Process tags embedded into comments
         void process_tags(const std::string_view comment, bool producers_enabled);
@@ -1292,10 +1440,13 @@ namespace Slic3r {
 
         // Processes T line (Select Tool)
         void process_T(const GCodeReader::GCodeLine& line);
-        void process_T(const std::string_view command);
+        void process_T(const std::string_view command, int nozzle_id = -1);
         void process_M1020(const GCodeReader::GCodeLine &line);
 
-        void process_filament_change(int id);
+        void process_M622(const GCodeReader::GCodeLine &line);
+        void process_M623(const GCodeReader::GCodeLine &line);
+
+        void process_filament_change(int filament_id, int nozzle_id);
         //BBS: different path_type is only used for arc move
         void store_move_vertex(EMoveType type, EMovePathType path_type = EMovePathType::Noop_move);
 
@@ -1317,6 +1468,7 @@ namespace Slic3r {
         float get_filament_load_time(size_t extruder_id);
         float get_filament_unload_time(size_t extruder_id);
         float get_extruder_change_time(size_t extruder_id);
+        float get_hotend_change_time();
         int   get_filament_vitrification_temperature(size_t extrude_id);
         void process_custom_gcode_time(CustomGCode::Type code);
         void process_filaments(CustomGCode::Type code);
@@ -1334,10 +1486,11 @@ namespace Slic3r {
         int get_last_filament_id(bool force_initialize = true) const;
         //get current used extruder
         int get_extruder_id(bool force_initialize = true)const;
+
+        int get_machine_config_idx(int filament_idx) const;
    };
 
 } /* namespace Slic3r */
 
 #endif /* slic3r_GCodeProcessor_hpp_ */
-
 

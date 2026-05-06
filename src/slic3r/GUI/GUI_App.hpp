@@ -1,6 +1,7 @@
 #ifndef slic3r_GUI_App_hpp_
 #define slic3r_GUI_App_hpp_
 
+#include <functional>
 #include <memory>
 #include <string>
 #include "ImGuiWrapper.hpp"
@@ -15,6 +16,11 @@
 #include "slic3r/GUI/WebUserLoginDialog.hpp"
 #include "slic3r/GUI/BindDialog.hpp"
 #include "slic3r/GUI/HMS.hpp"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerStore.h"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerSync.h"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerCloudClient.h"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerCloudSync.h"
+#include "slic3r/GUI/fila_manager/wgtFilaManagerCloudDispatcher.h"
 #include "slic3r/GUI/Jobs/UpgradeNetworkJob.hpp"
 #include "slic3r/GUI/HttpServer.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
@@ -27,6 +33,7 @@
 #include <wx/string.h>
 #include <wx/snglinst.h>
 #include <wx/msgdlg.h>
+#include <wx/language.h>
 
 #include <mutex>
 #include <stack>
@@ -62,6 +69,7 @@ struct wxLanguageInfo;
 namespace Slic3r {
 
 class AppConfig;
+class FilamentColorCodeQuery;
 class PresetBundle;
 class PresetUpdater;
 class ModelObject;
@@ -223,6 +231,28 @@ public:
     }
 };
 
+struct TryLoadLastMachine
+{
+    ~TryLoadLastMachine();
+    bool is_mqtt_ok = false;
+    bool is_list_ok = false;
+
+    void InnerLoad(NetworkAgent *agent, DeviceManager *dev);
+
+    inline void TryLoadFromMqttCB(NetworkAgent *agent, DeviceManager *dev)
+    {
+        is_mqtt_ok |= true;
+        InnerLoad(agent, dev);
+    }
+    inline void TryLoadFromHttpCB(NetworkAgent *agent, DeviceManager *dev)
+    {
+        is_list_ok |= true;
+        InnerLoad(agent, dev);
+    }
+
+    boost::thread local_bind_thread;
+};
+
 class GUI_App : public wxApp
 {
 public:
@@ -289,11 +319,17 @@ private:
 	size_t m_instance_hash_int;
 
     //BBS
-    bool m_is_closing {false};
+    std::atomic<bool> m_is_closing {false};
     Slic3r::DeviceManager* m_device_manager { nullptr };
     Slic3r::UserManager* m_user_manager { nullptr };
     Slic3r::TaskManager* m_task_manager { nullptr };
     NetworkAgent* m_agent { nullptr };
+
+    wgtFilaManagerStore*            m_fila_manager_store        { nullptr };
+    wgtFilaManagerSync*             m_fila_manager_sync         { nullptr };
+    wgtFilaManagerCloudClient*      m_fila_manager_cloud_client { nullptr };
+    wgtFilaManagerCloudSync*        m_fila_manager_cloud_sync   { nullptr };
+    wgtFilaManagerCloudDispatcher*  m_fila_manager_cloud_disp   { nullptr };
     std::vector<std::string> need_delete_presets;   // store setting ids of preset
     std::vector<bool> m_create_preset_blocked { false, false, false, false, false, false }; // excceed limit
     bool m_networking_compatible { false };
@@ -308,6 +344,7 @@ private:
     VersionInfo privacy_version_info;
     static std::string version_display;
     HMSQuery    *hms_query { nullptr };
+    FilamentColorCodeQuery* m_filament_color_code_query{ nullptr };
 
     boost::thread    m_sync_update_thread;
     std::shared_ptr<int> m_user_sync_token;
@@ -318,8 +355,13 @@ private:
     wxString         m_info_dialog_content;
     wxString         m_install_preset_fail_text;
     HttpServer       m_http_server;
+#if !BBL_RELEASE_TO_PUBLIC
+    std::function<void(const nlohmann::json&)> m_fila_debug_sink;
+#endif
 
     boost::thread    m_check_cert_thread;
+    TryLoadLastMachine m_load_last_machine;
+
 public:
     //try again when subscription fails
     void            on_start_subscribe_again(std::string dev_id);
@@ -342,12 +384,34 @@ public:
     Slic3r::DeviceManager* getDeviceManager() { return m_device_manager; }
     bool                   is_blocking_printing(MachineObject *obj_ = nullptr);
     Slic3r::TaskManager*   getTaskManager() { return m_task_manager; }
+    wgtFilaManagerStore*            fila_manager_store()        { return m_fila_manager_store; }
+    wgtFilaManagerSync*             fila_manager_sync()         { return m_fila_manager_sync; }
+    wgtFilaManagerCloudClient*      fila_manager_cloud_client() { return m_fila_manager_cloud_client; }
+    wgtFilaManagerCloudSync*        fila_manager_cloud_sync()   { return m_fila_manager_cloud_sync; }
+    wgtFilaManagerCloudDispatcher*  fila_manager_cloud_disp()   { return m_fila_manager_cloud_disp; }
+#if !BBL_RELEASE_TO_PUBLIC
+    void set_fila_debug_sink(std::function<void(const nlohmann::json&)> sink)
+    {
+        m_fila_debug_sink = std::move(sink);
+    }
+#else
+    void set_fila_debug_sink(std::function<void(const nlohmann::json&)> /*sink*/) {}
+#endif
+    void emit_fila_debug_log(const std::string& category,
+                             const std::string& level,
+                             const std::string& title,
+                             const std::string& summary,
+                             const nlohmann::json& detail = nlohmann::json::object());
     HMSQuery* get_hms_query() { return hms_query; }
     NetworkAgent* getAgent() { return m_agent; }
+    FilamentColorCodeQuery* get_filament_color_code_query();
     bool is_editor() const { return m_app_mode == EAppMode::Editor; }
     bool is_gcode_viewer() const { return m_app_mode == EAppMode::GCodeViewer; }
     bool is_recreating_gui() const { return m_is_recreating_gui; }
     std::string logo_name() const { return is_editor() ? "BambuStudio" : "BambuStudio-gcodeviewer"; }
+
+    bool is_closing() const { return m_is_closing.load(std::memory_order_acquire); }
+    void set_closing(bool closing) { m_is_closing.store(closing, std::memory_order_release); }
 
     bool     show_3d_navigator() const { return app_config->get_bool("show_3d_navigator"); }
     void     toggle_show_3d_navigator() const { app_config->set_bool("show_3d_navigator", !show_3d_navigator()); }
@@ -422,7 +486,7 @@ public:
     int             em_unit() const         { return m_em_unit; }
     bool            tabs_as_menu() const;
     wxSize          get_min_size() const;
-    float           toolbar_icon_scale(const bool is_limited = false) const;
+    float           toolbar_icon_scale(bool auto_scale, const bool is_limited = false) const;
     void            set_auto_toolbar_icon_scale(float scale) const;
     void            check_printer_presets();
 
@@ -433,8 +497,7 @@ public:
     void            import_model(wxWindow *parent, wxArrayString& input_files) const;
     void            load_gcode(wxWindow* parent, wxString& input_file) const;
 
-    wxString        transition_tridid(int trid_id) const;
-    wxString        transition_tridid(int trid_id, bool is_n3s) const;
+    wxString        transition_tridid(int trid_id, std::optional<int> total_extruder_count = std::nullopt) const;
     void            ShowUserGuide();
     void            ShowDownNetPluginDlg(bool post_login = false);
     void            ShowUserLogin(bool show = true);
@@ -452,6 +515,7 @@ public:
     std::string     handle_web_request(std::string cmd);
     void            handle_script_message(std::string msg);
     void            request_model_download(wxString url);
+    std::string     sanitize_download_url(const std::string& url);
     void            download_project(std::string project_id);
     void            request_project_download(std::string project_id);
     void            request_open_project(std::string project_id);
@@ -459,7 +523,6 @@ public:
 
     void            handle_http_error(unsigned int status, std::string body);
     void            on_http_error(wxCommandEvent &evt);
-    void            on_set_selected_machine(wxCommandEvent& evt);
     void            on_update_machine_list(wxCommandEvent& evt);
     void            on_user_login(wxCommandEvent &evt);
     void            on_user_login_handle(wxCommandEvent& evt);
@@ -475,7 +538,7 @@ public:
     void            check_update(bool show_tips, int by_user);
     void            check_new_version(bool show_tips = false, int by_user = 0);
     void            check_cert();
-    void            process_network_msg(std::string dev_id, std::string msg);
+    bool            process_network_msg(std::string dev_id, std::string msg);
     void            check_beta_version();
     void            request_new_version(int by_user);
     void            enter_force_upgrade();
@@ -499,11 +562,18 @@ public:
     void            on_check_privacy_update(wxCommandEvent &evt);
     bool            check_privacy_update();
     void            check_privacy_version(int online_login = 0);
+    void            report_consent(std::string expand);
     void            check_track_enable();
 
     static bool     catch_error(std::function<void()> cb, const std::string& err);
 
-    void            persist_window_geometry(wxTopLevelWindow *window, bool default_maximized = false);
+    //for helio slice
+    bool            is_helio_enable();
+    static void     request_helio_pat(std::function<void(std::string)> func);
+    static void     request_helio_supported_data();
+	//static std::vector<Slic3r::HelioQuery::SupportedPrinters> get_helio_support_printer_model();
+
+    void                                               persist_window_geometry(wxTopLevelWindow *window, bool default_maximized = false);
     void            update_ui_from_settings();
 
     bool            switch_language();
@@ -550,7 +620,8 @@ public:
 
     void            open_preferences(size_t open_on_tab = 0, const std::string& highlight_option = std::string());
 
-    virtual bool OnExceptionInMainLoop() override;
+    void            report_consent_common(bool agree, std::string scene, std::string formID);
+    virtual bool OnExceptionInMainLoop();
     // Calls wxLaunchDefaultBrowser if user confirms in dialog.
     bool            open_browser_with_warning_dialog(const wxString& url, int flags = 0);
 #ifdef __APPLE__
@@ -686,6 +757,8 @@ public:
     void set_picking_color(const ColorRGB& color);
     const ColorRGB& get_picking_color() const;
 
+    void update_log_sink_region();
+
 private:
     int             updating_bambu_networking();
     bool            on_init_inner();
@@ -733,10 +806,30 @@ private:
 DECLARE_APP(GUI_App)
 wxDECLARE_EVENT(EVT_CONNECT_LAN_MODE_PRINT, wxCommandEvent);
 
-bool is_support_filament(int extruder_id);
+bool is_support_filament(int extruder_id, bool strict_check = true);
 bool is_soluble_filament(int extruder_id);
 // check if the filament for model is in the list
 bool has_filaments(const std::vector<string>& model_filaments);
+
+static std::vector<wxLanguage> s_supported_languages = {
+    wxLANGUAGE_ENGLISH,
+    wxLANGUAGE_CHINESE_SIMPLIFIED,
+    wxLANGUAGE_GERMAN,
+    wxLANGUAGE_FRENCH,
+    wxLANGUAGE_SPANISH,
+    wxLANGUAGE_SWEDISH,
+    wxLANGUAGE_DUTCH,
+    wxLANGUAGE_HUNGARIAN,
+    wxLANGUAGE_JAPANESE,
+    wxLANGUAGE_ITALIAN,
+    wxLANGUAGE_KOREAN,
+    wxLANGUAGE_RUSSIAN,
+    wxLANGUAGE_CZECH,
+    wxLANGUAGE_UKRAINIAN,
+    wxLANGUAGE_PORTUGUESE_BRAZILIAN,
+    wxLANGUAGE_TURKISH,
+    wxLANGUAGE_POLISH
+};
 } // namespace GUI
 } // Slic3r
 

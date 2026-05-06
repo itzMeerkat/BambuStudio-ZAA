@@ -3,6 +3,8 @@
 
 #include "libslic3r.h"
 #include "Point.hpp"
+#include "PrintConfig.hpp"
+
 
 namespace Slic3r {
 
@@ -22,15 +24,18 @@ public:
         } else {
             m_E             = 0;
             m_retracted     = 0;
-            m_restart_extra = 0;
         }
-
+        m_restart_extra = 0;
         m_absolute_E    = 0;
     }
 
     unsigned int id() const { return m_id; }
 
+    NozzleVolumeType volume_type() const;
+    ExtruderType  extruder_type() const;
+
     unsigned int extruder_id() const;
+    unsigned int nozzle_id() const;
     double extrude(double dE);
     double retract(double length, double restart_extra);
     double unretract();
@@ -56,6 +61,10 @@ public:
     double retract_restart_extra() const;
     double retract_length_toolchange() const;
     double retract_restart_extra_toolchange() const;
+
+    bool is_share_extruder() const { return m_share_extruder; }
+    double get_single_retracted_length() const { return m_retracted; }
+    double get_share_retracted_length() const { return m_share_retracted[extruder_id()]; }
 
 private:
     // Private constructor to create a key for a search in std::set.

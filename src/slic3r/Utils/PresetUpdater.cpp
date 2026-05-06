@@ -5,14 +5,16 @@
 #include <unordered_map>
 #include <ostream>
 #include <utility>
+#include <chrono>
+#include <vector>
 #include <stdexcept>
 #include <boost/format.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
-#include <boost/filesystem/string_file.hpp>
 #include <boost/filesystem/fstream.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
+#include <tbb/parallel_for.h>
 
 #include <wx/app.h>
 #include <wx/msgdlg.h>
@@ -54,9 +56,17 @@ static const char *TMP_EXTENSION = ".data";
 static const char *PRESET_SUBPATH = "presets";
 static const char *PLUGINS_SUBPATH = "plugins";
 
+long long getTimestamp()
+{
+    auto now          = std::chrono::system_clock::now();
+    auto duration     = now.time_since_epoch();
+    auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
+    return milliseconds;
+}
+
 int copy_file_fix(const fs::path &source, const fs::path &target, std::string& error_message)
 {
-	BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", source, target);
+    BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", PathSanitizer::sanitize(source), PathSanitizer::sanitize(target));
 
 	//CopyFileResult cfr = Slic3r::GUI::copy_file_gui(source.string(), target.string(), error_message, false);
 	CopyFileResult cfr = copy_file(source.string(), target.string(), error_message, false);
@@ -73,20 +83,11 @@ int copy_file_fix(const fs::path &source, const fs::path &target, std::string& e
 }
 
 //BBS: add directory copy
-int copy_directory_fix(const fs::path &source, const fs::path &target, std::string& error_message)
+int copy_directory_fix(const fs::path &source, const fs::path &target, std::string& error_message, std::vector<std::pair<fs::path, fs::path>>& files)
 {
     int ret = 0;
-    BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", source, target);
+    BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", PathSanitizer::sanitize(source), PathSanitizer::sanitize(target));
 
-    if (fs::exists(target)) {
-        boost::system::error_code ec;
-        fs::remove_all(target, ec);
-        if (ec) {
-            error_message = ec.message();
-            BOOST_LOG_TRIVIAL(error) << "copy_directory_fix: Failed to remove existing target directory: " + error_message;
-            return -1;
-        }
-    }
     boost::system::error_code ec;
     fs::create_directories(target, ec);
     if (ec) {
@@ -102,20 +103,46 @@ int copy_directory_fix(const fs::path &source, const fs::path &target, std::stri
         std::string name = dir_entry.path().filename().string();
 
         if (fs::is_directory(dir_entry)) {
-            ret = copy_directory_fix(source_file, target_file, error_message);
+            ret = copy_directory_fix(source_file, target_file, error_message, files);
             if (ret)
                 return ret;
         }
         else {
-            //CopyFileResult cfr = Slic3r::GUI::copy_file_gui(source_file, target_file, error_message, false);
-            CopyFileResult cfr = copy_file(source_file.string(), target_file.string(), error_message, false);
-            if (cfr != CopyFileResult::SUCCESS) {
-                BOOST_LOG_TRIVIAL(error) << "Copying failed(" << cfr << "): " << error_message;
-                return -3;
-            }
+           files.emplace_back(std::pair{source_file, target_file});
         }
     }
     return 0;
+}
+
+int copy_directory_inner(const fs::path &source, const fs::path &target, std::string &error_message)
+{
+    if (fs::exists(target)) {
+        boost::system::error_code ec;
+        fs::remove_all(target, ec);
+        if (ec) {
+            error_message = ec.message();
+            BOOST_LOG_TRIVIAL(error) << "copy_directory_fix: Failed to remove existing target directory: " + error_message;
+            return -1;
+        }
+    }
+    std::vector<std::pair<fs::path, fs::path>> files;
+
+    int ret = copy_directory_fix(source, target, error_message, files);
+    if (ret) { return ret; }
+    std::atomic<int> retVal = 0;
+    tbb::parallel_for(tbb::blocked_range<int>(0, files.size()), [&files, &error_message, &retVal](const tbb::blocked_range<int> &range) {
+        for (auto i = range.begin(); i != range.end(); ++i) {
+            if (retVal.load()) return;
+            auto &pair = files[i];
+            // CopyFileResult cfr = Slic3r::GUI::copy_file_gui(source_file, target_file, error_message, false);
+            CopyFileResult cfr = copy_file(pair.first.string(), pair.second.string(), error_message, false);
+            if (cfr != CopyFileResult::SUCCESS) {
+                BOOST_LOG_TRIVIAL(error) << "Copying failed(" << cfr << "): " << error_message;
+                retVal.store(-3);
+            }
+        }
+    });
+    return retVal.load();
 }
 
 struct Update
@@ -154,7 +181,7 @@ struct Update
         std::string error_message;
 
         if (is_directory) {
-            ret = copy_directory_fix(source, target, error_message);
+            ret = copy_directory_inner(source, target, error_message);
         }
         else {
             ret = copy_file_fix(source, target, error_message);
@@ -171,7 +198,7 @@ struct Update
 
 	friend std::ostream& operator<<(std::ostream& os, const Update &self)
 	{
-		os << "Update(" << self.source.string() << " -> " << self.target.string() << ')';
+        os << "Update(" << PathSanitizer::sanitize(self.source.string()) << " -> " << PathSanitizer::sanitize(self.target.string()) << ')';
 		return os;
 	}
 };
@@ -191,17 +218,27 @@ struct Incompat
 		, is_directory(is_dir)
 	{}
 
-	void remove() {
-		// Remove the bundle file
-		if (is_directory) {
-			if (fs::exists(bundle))
-                fs::remove_all(bundle);
-		}
-		else {
-			if (fs::exists(bundle))
-				fs::remove(bundle);
-		}
-	}
+    void remove() {
+        // Remove the bundle file
+        if (is_directory) {
+            if (fs::exists(bundle)) {
+                fs::path newPath(bundle.string() + std::to_string(getTimestamp()));
+                boost::system::error_code ec;
+                fs::rename(bundle, newPath, ec);
+                if (!ec) {
+                    std::thread thread([newPath]() {
+                        boost::system::error_code ec;
+                        fs::remove_all(newPath, ec);
+                    });
+                    thread.detach();
+                } else {
+                    fs::remove_all(bundle);
+                }
+            }
+        } else {
+            if (fs::exists(bundle)) fs::remove(bundle);
+        }
+    }
 
 	friend std::ostream& operator<<(std::ostream& os , const Incompat &self) {
 		os << "Incompat(" << self.bundle.string() << ')';
@@ -320,8 +357,8 @@ bool PresetUpdater::priv::get_file(const std::string &url, const fs::path &targe
 
     BOOST_LOG_TRIVIAL(info) << format("[BBS Updater]download file `%1%`, stored to `%2%`, tmp path `%3%`",
         url,
-        target_path.string(),
-        tmp_path.string());
+        PathSanitizer::sanitize(target_path),
+        PathSanitizer::sanitize(tmp_path));
 
     Slic3r::Http::get(url)
         .on_progress([this](Slic3r::Http::Progress, bool &cancel_http) {
@@ -386,11 +423,11 @@ bool PresetUpdater::priv::extract_file(const fs::path &source_path, const fs::pa
             {
                 res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_file.c_str(), 0);
                 if (!res) {
-                    BOOST_LOG_TRIVIAL(error) << "[BBL Updater]extract file "<<stat.m_filename<<" to dest "<<dest_file<<" failed";
+                    BOOST_LOG_TRIVIAL(error) << "[BBL Updater]extract file " << stat.m_filename << " to dest " << PathSanitizer::sanitize(dest_file) << " failed";
                     close_zip_reader(&archive);
                     return res;
                 }
-                BOOST_LOG_TRIVIAL(info) << "[BBL Updater]successfully extract file " << stat.m_file_index << " to "<<dest_file;
+                BOOST_LOG_TRIVIAL(info) << "[BBL Updater]successfully extract file " << stat.m_file_index << " to " << PathSanitizer::sanitize(dest_file);
             }
             catch (const std::exception& e)
             {
@@ -642,13 +679,13 @@ bool PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
                 if (resource.sub_caches.empty()) {
                     if (fs::exists(cache_path)) {
                         fs::remove_all(cache_path);
-                        BOOST_LOG_TRIVIAL(info) << "[BBL Updater]remove cache path " << cache_path.string();
+                        BOOST_LOG_TRIVIAL(info) << "[BBL Updater]remove cache path " << PathSanitizer::sanitize(cache_path.string());
                     }
                 } else {
                     for (auto sub : resource.sub_caches) {
                         if (fs::exists(cache_path / sub)) {
                             fs::remove_all(cache_path / sub);
-                            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]remove cache path " << (cache_path / sub).string();
+                            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]remove cache path " << PathSanitizer::sanitize((cache_path / sub).string());
                         }
                     }
                 }
@@ -657,14 +694,14 @@ bool PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
                 remove_config_files(resource.vendor, PRESET_SUBPATH);
             }
             // extract the file downloaded
-            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]start to unzip the downloaded file " << cache_file_path << " to "<<cache_path;
+            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]start to unzip the downloaded file " << PathSanitizer::sanitize(cache_file_path) << " to "<< PathSanitizer::sanitize(cache_path);
             if (!fs::exists(cache_path))
                 fs::create_directories(cache_path);
             if (!extract_file(cache_file_path, cache_path)) {
-                BOOST_LOG_TRIVIAL(warning) << "[BBL Updater]extract resource " << resource_it.first << " failed, path: " << cache_file_path;
+                BOOST_LOG_TRIVIAL(warning) << "[BBL Updater]extract resource " << resource_it.first << " failed, path: " << PathSanitizer::sanitize(cache_file_path);
                 continue;
             }
-            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]finished unzip the downloaded file " << cache_file_path;
+            BOOST_LOG_TRIVIAL(info) << "[BBL Updater]finished unzip the downloaded file " << PathSanitizer::sanitize(cache_file_path);
 
             // save the description to disk
             if (changelog_file.empty())
@@ -748,10 +785,11 @@ void PresetUpdater::priv::parse_ota_files(std::string ota_json, std::string& ver
             if (j.contains("description"))
                 description = j["description"];
 
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": ota_json %1%, version %2%, force %3%, description %4%")%ota_json %version %force_upgrade %description;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                                    << boost::format(": ota_json %1%, version %2%, force %3%, description %4%") % PathSanitizer::sanitize(ota_json) % version % force_upgrade % description;
         }
         catch(nlohmann::detail::parse_error &err) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse "<<ota_json<<" got a nlohmann::detail::parse_error, reason = " << err.what();
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << PathSanitizer::sanitize(ota_json) << " got a nlohmann::detail::parse_error, reason = " << err.what();
         }
     }
     return;
@@ -1067,9 +1105,9 @@ void PresetUpdater::priv::sync_tooltip(std::string http_url, std::string languag
         fs::path cache_root = fs::path(data_dir()) / "resources/tooltip";
         try {
             auto vf = cache_root / "common" / "version";
-            if (fs::exists(vf)) fs::load_string_file(vf, common_version);
+            if (fs::exists(vf)) Slic3r::load_string_file(vf, common_version);
             vf = cache_root / language / "version";
-            if (fs::exists(vf)) fs::load_string_file(vf, language_version);
+            if (fs::exists(vf)) Slic3r::load_string_file(vf, language_version);
         } catch (...) {}
         std::map<std::string, Resource> resources
         {
@@ -1154,11 +1192,11 @@ void PresetUpdater::priv::sync_plugins(std::string http_url, std::string plugin_
         if (need_delete_cache) {
             if (fs::exists(cache_plugin_folder))
             {
-                BOOST_LOG_TRIVIAL(info) << "[remove_old_networking_plugins] remove the plugins directory "<<cache_plugin_folder.string();
+                BOOST_LOG_TRIVIAL(info) << "[remove_old_networking_plugins] remove the plugins directory " << PathSanitizer::sanitize(cache_plugin_folder);
                 try {
                     fs::remove_all(cache_plugin_folder);
                 } catch (...) {
-                    BOOST_LOG_TRIVIAL(error) << "Failed  removing the plugins file " << cache_plugin_folder.string();
+                    BOOST_LOG_TRIVIAL(error) << "Failed  removing the plugins file " << PathSanitizer::sanitize(cache_plugin_folder);
                 }
             }
             //create this directory again
@@ -1227,13 +1265,13 @@ void PresetUpdater::priv::sync_printer_config(std::string http_url)
 
     try {
         if (fs::exists(config_folder / "version.txt")) {
-            fs::load_string_file(config_folder / "version.txt", curr_version);
+            Slic3r::load_string_file(config_folder / "version.txt", curr_version);
             boost::algorithm::trim(curr_version);
         }
     } catch (...) {}
     try {
         if (fs::exists(cache_folder / "version.txt")) {
-            fs::load_string_file(cache_folder / "version.txt", cached_version);
+            Slic3r::load_string_file(cache_folder / "version.txt", cached_version);
             boost::algorithm::trim(cached_version);
         }
     } catch (...) {}
@@ -1273,7 +1311,7 @@ void PresetUpdater::priv::sync_printer_config(std::string http_url)
     bool result = false;
     try {
         if (fs::exists(cache_folder / "version.txt")) {
-            fs::load_string_file(cache_folder / "version.txt", cached_version);
+            Slic3r::load_string_file(cache_folder / "version.txt", cached_version);
             boost::algorithm::trim(cached_version);
             result = true;
         }
@@ -1314,16 +1352,18 @@ bool PresetUpdater::priv::install_bundles_rsrc(std::vector<std::string> bundles,
         }
 
         if (fs::exists(print_folder)) {
-            fs::remove_all(print_folder, ec);
+            auto print_rename_folder = this->vendor_path / (bundle + std::to_string(getTimestamp()));
+            fs::rename(print_folder, print_rename_folder, ec);
             if (ec) {
                 BOOST_LOG_TRIVIAL(error) << boost::format("install_bundles_rsrc: Failed to remove directory %1%, error %2% ") % print_folder.string() % ec.message();
                 return false;
             }
-        }
-        fs::create_directories(print_folder, ec);
-        if (ec) {
-            BOOST_LOG_TRIVIAL(error) << boost::format("install_bundles_rsrc: Failed to create directory %1%, error %2% ")% print_folder.string() %ec.message();
-            return false;
+            std::thread thread([print_rename_folder]() {
+                boost::system::error_code ec;
+                fs::remove_all(print_rename_folder, ec);
+            });
+            // remove the fold in background thread
+            thread.detach();
         }
         updates.updates.emplace_back(std::move(print_in_rsrc), std::move(print_in_vendors), Version(), bundle, "", "", false, true);
 
@@ -1361,7 +1401,6 @@ void PresetUpdater::priv::check_installed_vendor_profiles() const
                         Semver vendor_ver = get_version_from_json(path_in_vendor.string());
 
                         bool version_match = ((resource_ver.maj() == vendor_ver.maj()) && (resource_ver.min() == vendor_ver.min()));
-
                         if (!version_match || (vendor_ver < resource_ver)) {
                             BOOST_LOG_TRIVIAL(info) << "[BBL Updater]:found vendor "<<vendor_name<<" different version "<<resource_ver.to_string() <<" from resource, old version "<<vendor_ver.to_string()<<", will copy from resource";
                             bundles.push_back(vendor_name);
@@ -1400,13 +1439,13 @@ Updates PresetUpdater::priv::get_printer_config_updates(bool update) const
     std::string             resc_version;
     try {
         if (fs::exists(resc_folder / "version.txt")) {
-            fs::load_string_file(resc_folder / "version.txt", resc_version);
+            Slic3r::load_string_file(resc_folder / "version.txt", resc_version);
             boost::algorithm::trim(resc_version);
         }
     } catch (...) {}
     try {
         if (fs::exists(config_folder / "version.txt")) {
-            fs::load_string_file(config_folder / "version.txt", curr_version);
+            Slic3r::load_string_file(config_folder / "version.txt", curr_version);
             boost::algorithm::trim(curr_version);
         }
     } catch (...) {}

@@ -850,7 +850,7 @@ void GLVolume::set_range(double min_z, double max_z)
 
 //BBS: add outline related logic
 //static unsigned char stencil_data[1284][2944];
-void GLVolume::render(const GUI::Camera &camera, const std::vector<std::array<float, 4>> &colors, Model &model, bool with_outline, const std::array<float, 4> &body_color) const
+void GLVolume::render(const GUI::Camera &camera, const std::vector<std::array<float, 4>> &colors, Model &model, bool with_outline, const std::array<float, 4> &body_color, bool disable_mmu_colors) const
 {
     if (!is_active)
         return;
@@ -867,6 +867,10 @@ void GLVolume::render(const GUI::Camera &camera, const std::vector<std::array<fl
         bool color_volume = false;
         ModelObjectPtrs &model_objects = model.objects;
         do {
+            // Skip MMU colors if disabled (e.g., when volume color override is active)
+            if (disable_mmu_colors)
+                break;
+
             if ((!printable) || object_idx() >= model_objects.size())
                 break;
 
@@ -923,6 +927,7 @@ void GLVolume::render(const GUI::Camera &camera, const std::vector<std::array<fl
                         int extruder_id = mv->extruder_id();
                         //to make black not too hard too see
                         if (extruder_id <= 0) { extruder_id = 1; }
+                        if (extruder_id > (int)cp_colors.size()) { extruder_id = 1; }
                         std::array<float, 4> new_color = adjust_color_for_rendering(cp_colors[extruder_id - 1]);
                         shader->set_uniform("uniform_color", new_color);
                     }
@@ -1170,6 +1175,7 @@ void GLVolume::simple_render(const std::shared_ptr<GLShaderProgram>& shader, Mod
                     int extruder_id = model_volume->extruder_id();
                     if (extruder_id <= 0) { extruder_id = 1; }
                     //to make black not too hard too see
+                    if (extruder_id > (int)extruder_colors.size()) { extruder_id = 1; }
                     std::array<float, 4> new_color = adjust_color_for_rendering(extruder_colors[extruder_id - 1]);
                     if (ban_light) {
                         new_color[3] = (255 - (extruder_id - 1))/255.0f;
@@ -1246,7 +1252,8 @@ void GLWipeTowerVolume::render(const GUI::Camera &camera,
                                const std::vector<std::array<float, 4>> &extruder_colors,
                                Model &model,
                                bool                                     with_outline,
-                               const std::array<float, 4> &body_color) const
+                               const std::array<float, 4> &body_color,
+                               bool                                     disable_mmu_colors) const
 {
     if (!is_active)
         return;
@@ -1324,6 +1331,7 @@ int GLVolumeCollection::load_object_volume(
     GLVolume* new_volume = new GLVolume(color[0], color[1], color[2], color[3], false);
     this->volumes.emplace_back(new_volume);
     GLVolume& v = *new_volume;
+    v.set_origin_mesh_render_type(model_volume->get_origin_mesh_or_vertice_render());
     v.set_color(color_from_model_volume(*model_volume));
     v.name = model_volume->name;
     v.is_text_shape = model_volume->is_text();
@@ -1492,9 +1500,9 @@ int GLVolumeCollection::load_wipe_tower_preview(
     std::vector<int> plate_extruders = ppl.get_plate(plate_idx)->get_extruders(true);
     TriangleMesh wipe_tower_shell = make_cube(width, depth, height);
     for (int extruder_id : plate_extruders) {
-        if (extruder_id <= extruder_colors.size())
+        if (extruder_id > 0 && extruder_id <= (int)extruder_colors.size())
             colors.push_back(extruder_colors[extruder_id - 1]);
-        else
+        else if (!extruder_colors.empty())
             colors.push_back(extruder_colors[0]);
     }
 
@@ -1538,9 +1546,10 @@ int GLVolumeCollection::load_real_wipe_tower_preview(
     std::vector<int>                  plate_extruders  = ppl.get_plate(plate_idx)->get_extruders(true);
     std::vector<std::array<float, 4>>              colors;
     if (!plate_extruders.empty()) {
-        if (plate_extruders.front() <= extruder_colors.size())
-            colors.push_back(extruder_colors[plate_extruders.front() - 1]);
-        else
+        int front_id = plate_extruders.front();
+        if (front_id > 0 && front_id <= (int)extruder_colors.size())
+            colors.push_back(extruder_colors[front_id - 1]);
+        else if (!extruder_colors.empty())
             colors.push_back(extruder_colors[0]);
     }
     if (colors.empty()) return int(this->volumes.size() - 1);
@@ -1730,9 +1739,15 @@ void GLVolumeCollection::render(GUI::ERenderPipelineStage             render_pip
 
         if (GUI::ERenderPipelineStage::Silhouette != render_pipeline_stage) {
             shader->set_uniform("is_text_shape", volume.first->is_text_shape);
-            shader->set_uniform("uniform_color", volume.first->render_color);
-            shader->set_uniform("z_range", m_z_range, 2);
-            shader->set_uniform("clipping_plane", m_clipping_plane, 4);
+            // Use volume color override if enabled
+            const std::array<float, 4>& effective_color = get_volume_render_color(volume.second.first, volume.first->render_color);
+            shader->set_uniform("uniform_color", effective_color);
+            shader->set_uniform("z_range", m_z_range);
+            shader->set_uniform("clipping_plane", m_clipping_plane);
+            shader->set_uniform("use_color_clip_plane", m_use_color_clip_plane);
+            shader->set_uniform("color_clip_plane", m_color_clip_plane);
+            shader->set_uniform("uniform_color_clip_plane_1", m_color_clip_plane_colors[0]);
+            shader->set_uniform("uniform_color_clip_plane_2", m_color_clip_plane_colors[1]);
             //BOOST_LOG_TRIVIAL(info) << boost::format("set uniform_color to {%1%, %2%, %3%, %4%}, with_outline=%5%, selected %6%")
             //    %volume.first->render_color[0]%volume.first->render_color[1]%volume.first->render_color[2]%volume.first->render_color[3]
             //    %with_outline%volume.first->selected;
@@ -1743,7 +1758,7 @@ void GLVolumeCollection::render(GUI::ERenderPipelineStage             render_pip
             //shader->set_uniform("print_volume.z_data", m_render_volume.zs);
             if (printable_heights) {
                 std::array<float, 3> extruder_printable_heights;
-                if ((*printable_heights).size() > 0) {
+                if ((*printable_heights).size() > 1) {
                     extruder_printable_heights[0] = 2.0f;
                     extruder_printable_heights[1] = (*printable_heights)[0];
                     extruder_printable_heights[2] = (*printable_heights)[1];
@@ -1794,12 +1809,18 @@ void GLVolumeCollection::render(GUI::ERenderPipelineStage             render_pip
 
             //BBS: add outline related logic
             auto red_color = std::array<float, 4>({ 1.0f, 0.0f, 0.0f, 1.0f });//slice_error
-            volume.first->render(camera, colors,model,with_outline && volume.first->selected, volume.first->slice_error ? red_color : body_color);
+            // Only disable MMU colors if this specific volume has a color override
+            bool this_volume_has_override = m_use_volume_color_override &&
+                                           m_volume_color_overrides.find(volume.second.first) != m_volume_color_overrides.end();
+            volume.first->render(camera, colors,model,with_outline && volume.first->selected, volume.first->slice_error ? red_color : body_color, this_volume_has_override);
         }
         else {
             if (volume.first->selected) {
                 shader->set_uniform("u_model_matrix", volume.first->world_matrix());
-                volume.first->render(camera, colors, model, false, body_color);
+                // Only disable MMU colors if this specific volume has a color override
+                bool this_volume_has_override = m_use_volume_color_override &&
+                                               m_volume_color_overrides.find(volume.second.first) != m_volume_color_overrides.end();
+                volume.first->render(camera, colors, model, false, body_color, this_volume_has_override);
             }
         }
 
@@ -1969,7 +1990,7 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
                 case BuildVolume::Type::Rectangle:
                 //FIXME this test does not evaluate collision of a build volume bounding box with non-convex objects.
                     state = plate_build_volume.volume_state_bbox(bb);
-                    if ((state == BuildVolume::ObjectState::Inside) && (extruder_count > 1))
+                    if ((state == BuildVolume::ObjectState::Inside) && (extruder_count > 1) && !GUI::wxGetApp().plater()->force_ban_check_volume_bbox_state_with_extruder_area())
                     {
                         state = plate_build_volume.check_volume_bbox_state_with_extruder_areas(bb, inside_extruders);
                     }
@@ -2085,7 +2106,7 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
     {
         const auto& project_config = Slic3r::GUI::wxGetApp().preset_bundle->project_config;
         object_results->mode = curr_plate->get_real_filament_map_mode(project_config);
-        if (object_results->mode < FilamentMapMode::fmmManual)
+        if (is_auto_filament_map_mode(object_results->mode))
         {
             std::vector<int> conflict_filament_vector;
             for (int index = 0; index < extruder_count; index++ )
@@ -2245,7 +2266,7 @@ void GLVolumeCollection::update_colors_by_extruder(const DynamicPrintConfig *con
     unsigned char rgba[4];
     std::vector<Color> colors;
 
-    if (static_cast<PrinterTechnology>(config->opt_int("printer_technology")) == ptSLA)
+    if (config->has("printer_technology") && static_cast<PrinterTechnology>(config->opt_int("printer_technology")) == ptSLA)
     {
         const std::string& txt_color = config->opt_string("material_colour").empty() ?
                                        print_config_def.get("material_colour")->get_default_value<ConfigOptionString>()->value :
@@ -2257,6 +2278,9 @@ void GLVolumeCollection::update_colors_by_extruder(const DynamicPrintConfig *con
     }
     else
     {
+        if (!config->has("filament_colour")) {
+            return;
+        }
         const ConfigOptionStrings* filamemts_opt = dynamic_cast<const ConfigOptionStrings*>(config->option("filament_colour"));
         if (filamemts_opt == nullptr)
             return;

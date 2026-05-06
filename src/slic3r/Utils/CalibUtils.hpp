@@ -9,15 +9,19 @@ class ProgressIndicator;
 class Preset;
 
 namespace GUI {
-extern const float MIN_PA_K_VALUE;
-extern const float MAX_PA_K_VALUE;
+extern const double MIN_PA_K_VALUE;
+extern const double MAX_PA_K_VALUE;
 
 class CalibInfo
 {
 public:
+    int                                index = -1;
     int                                extruder_id = 0;
     int                                ams_id = 0;
     int                                slot_id = 0;
+    float                              nozzle_diameter;
+    int                                nozzle_pos_id = -1;  //-1 means no nozzle pos;   0:right extruder, 1:left extruder, 0x10~0x15: nozzle pos
+    std::string                        nozzle_sn;
     ExtruderType                       extruder_type{ExtruderType::etDirectDrive};
     NozzleVolumeType                   nozzle_volume_type;
     Calib_Params                       params;
@@ -25,6 +29,7 @@ public:
     Preset*                            filament_prest;
     Preset*                            print_prest;
     BedType                            bed_type;
+    std::string                        filament_color;
     std::string                        dev_id;
     std::string                        select_ams;
     std::shared_ptr<ProgressIndicator> process_bar;
@@ -55,8 +60,11 @@ public:
     static bool get_flow_ratio_calib_results(std::vector<FlowRatioCalibResult> &flow_ratio_calib_results);
     static bool calib_flowrate(int pass, const CalibInfo &calib_info, wxString &error_message);
 
-    static void calib_pa_pattern(const CalibInfo &calib_info, Model &model);
+    static void calib_pa_pattern(const MachineObject *obj, const CalibInfo &calib_info, Model &model, DynamicPrintConfig &full_config);
 
+    static void set_for_auto_pa_model_and_config(const std::vector<CalibInfo> &calib_info, DynamicPrintConfig &full_config, Model &model);
+
+    static bool calib_generic_auto_pa_cali(const std::vector<CalibInfo> &calib_info, wxString & error_message);
     static bool calib_generic_PA(const CalibInfo &calib_info, wxString &error_message);
     static void calib_temptue(const CalibInfo &calib_info, wxString &error_message);
     static void calib_max_vol_speed(const CalibInfo &calib_info, wxString &error_message);
@@ -65,6 +73,15 @@ public:
 
     //help function
     static bool is_support_auto_pa_cali(std::string filament_id);
+
+    // Get all supported nozzle diameters for a given printer model
+    static std::vector<std::string> get_supported_nozzle_diameters_by_model(const MachineObject *obj);
+
+    // Get all supported NozzleVolumeTypes for a given printer model and nozzle diameter
+    static std::vector<NozzleVolumeType> get_supported_nozzle_volume_types_by_model_and_nozzle(const MachineObject *obj, const std::string &nozzle_diameter);
+
+    // key:supported volume type; value: volume type supported diameter
+    static std::map<NozzleVolumeType, std::set<NozzleDiameterType>> get_supported_nozzle_volume_and_diameters(const MachineObject *obj, bool with_hybrid=true);
 
     static int get_selected_calib_idx(const std::vector<PACalibResult> &pa_calib_values, int cali_idx);
     static bool get_pa_k_n_value_by_cali_idx(const MachineObject* obj, int cali_idx, float& out_k, float& out_n);
@@ -75,16 +92,26 @@ public:
 
     static bool check_printable_status_before_cali(const MachineObject *obj, const X1CCalibInfos &cali_infos, wxString &error_message);
     static bool check_printable_status_before_cali(const MachineObject *obj, const CalibInfo &cali_info, wxString &error_message);
+    static bool check_printable_status_before_cali(const MachineObject *obj, const std::vector<CalibInfo> &cali_infos, wxString &error_message);
+
+    static bool check_tpu_volume_type_before_cali(const CalibMode& cali_mode, const std::vector<CalibInfo> &cali_infos, wxString& error_message);
 
 private:
     static bool process_and_store_3mf(Model* model, const DynamicPrintConfig& full_config, const Calib_Params& params, wxString& error_message);
     static void send_to_print(const CalibInfo &calib_info, wxString& error_message, int flow_ratio_mode = 0); // 0: none  1: coarse  2: fine
+    static void send_to_print(const std::vector<CalibInfo> &calib_infos, wxString &error_message, int flow_ratio_mode = 0); // 0: none  1: coarse  2: fine
 };
+
+extern std::map<int, DynamicPrintConfig> build_filament_ams_list(MachineObject* obj);
 
 extern void get_tray_ams_and_slot_id(MachineObject* obj, int in_tray_id, int &ams_id, int &slot_id, int &tray_id);
 
 extern void get_default_k_n_value(const std::string &filament_id, float &k, float &n);
 extern wxString get_nozzle_volume_type_name(NozzleVolumeType type);
+extern bool     is_pa_params_valid(const Calib_Params &params);
+
+extern void update_speed_parameter(const std::string &key);
+extern std::vector<double> generate_max_speed_parameter_value(const std::string &key);
 
 }
 }

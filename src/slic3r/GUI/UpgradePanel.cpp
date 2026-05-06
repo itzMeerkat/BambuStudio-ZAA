@@ -8,6 +8,14 @@
 #include "GUI_App.hpp"
 #include "libslic3r/Thread.hpp"
 
+#include "DeviceCore/DevFilaSystem.h"
+#include "DeviceCore/DevNozzleSystem.h"
+#include "DeviceCore/DevUpgrade.h"
+
+#include "DeviceCore/DevManager.h"
+
+#include "DeviceTab/wgtDeviceNozzleRackUpdate.h"
+
 namespace Slic3r {
 namespace GUI {
 
@@ -23,6 +31,9 @@ static const std::unordered_map<wxString, wxString> ACCESSORY_DISPLAY_STR = {
     {"O2L_PCM", L("Cutting Module")},
     {"O2L_ACM", "Active Cutting Module"},
     {"O2L_UCM", "Ultrasonic Cutting Module"},
+    {"O2L-LFA", L("Rotary Attachment")},
+    {"O2L-AFP",L("Auto Fire Extinguishing System")},
+    {"O2L-FTS",L("Filament Track Switch")}
 };
 
 enum FIRMWARE_STASUS
@@ -137,12 +148,8 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
     m_ams_sizer->Add(m_ams_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
 
     wxBoxSizer *m_ams_content_sizer = new wxBoxSizer(wxVERTICAL);
-    m_ams_content_sizer->Add(0, 40, 0, wxEXPAND, FromDIP(5));
-
-
-    m_ahb_panel = new AmsPanel(this, wxID_ANY);
-    m_ahb_panel->m_staticText_ams->SetLabel("AMS HUB");
-    m_ams_content_sizer->Add(m_ahb_panel, 0, wxEXPAND, 0);
+    m_ams_content_sizer->Add(0, 10, 0, wxEXPAND, FromDIP(5));
+    m_ams_content_sizer->Add(0, 0, 1, wxEXPAND, 0);
 
 
     m_ams_info_sizer = new wxFlexGridSizer(0, 2, FromDIP(30), FromDIP(30));
@@ -161,6 +168,7 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
     //}
 
     m_ams_content_sizer->Add(m_ams_info_sizer, 0, wxEXPAND, 0);
+    m_ams_content_sizer->Add(0, 0, 1, wxEXPAND, 0);
     m_ams_sizer->Add(m_ams_content_sizer, 1, wxEXPAND, 0);
 
     m_main_left_sizer->Add(m_ams_sizer, 0, wxEXPAND, 0);
@@ -179,7 +187,6 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
     wxBoxSizer* extra_ams_content_sizer = new wxBoxSizer(wxVERTICAL);
     extra_ams_content_sizer->Add(0, 40, 0, wxEXPAND, FromDIP(5));
     m_extra_ams_panel = new ExtraAmsPanel(this);
-    m_extra_ams_panel->m_staticText_ams->SetLabel("AMS Lite");
     extra_ams_content_sizer->Add(m_extra_ams_panel, 0, wxEXPAND, 0);
 
     m_extra_ams_sizer->Add(extra_ams_content_sizer, 1, wxEXPAND, 0);
@@ -210,9 +217,17 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
     m_main_left_sizer->Add(m_ext_sizer, 0, wxEXPAND, 0);
 
     /* cutting module */
+    createAmshubWidgets(m_main_left_sizer);
     createCuttingWidgets(m_main_left_sizer);
     createLaserWidgets(m_main_left_sizer);
     createAirPumpWidgets(m_main_left_sizer);
+    createExtinguishWidgets(m_main_left_sizer);
+    createRotaryWidgets(m_main_left_sizer);
+    createFilaTrackSwitchWidgets(m_main_left_sizer);
+    createExhaustFan(m_main_left_sizer);
+
+    // nozzle rack widgets
+    createNozzleRackWidgets(m_main_left_sizer);
 
     m_main_sizer->Add(m_main_left_sizer, 1, wxEXPAND, 0);
 
@@ -294,7 +309,47 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
     m_button_upgrade_firmware->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(MachineInfoPanel::on_upgrade_firmware), NULL, this);
     wxGetApp().UpdateDarkUIWin(this);
 }
+void MachineInfoPanel::createNozzleRackWidgets(wxBoxSizer *main_left_sizer)
+{
+    // horizontal line above
+    m_nozzle_rack_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_nozzle_rack_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_nozzle_rack_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
 
+    m_nozzle_rack_sizer = new wxBoxSizer(wxHORIZONTAL);
+
+    // left placeholder icon (keep consistent spacing with others)
+    m_nozzle_rack_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_nozzle_rack_img->SetBitmap(m_img_nozzle_rack.bmp());
+    m_nozzle_rack_sizer->Add(m_nozzle_rack_img, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
+
+    // right content: label + update button
+    auto *content_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_nozzle_rack_text  = new wxStaticText(this, wxID_ANY, _L("Hotends on Rack"), wxDefaultPosition, wxDefaultSize, 0);
+    m_nozzle_rack_text->Wrap(-1);
+    m_nozzle_rack_text->SetFont(Label::Head_14);
+    content_sizer->Add(m_nozzle_rack_text, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT | wxLEFT, FromDIP(50));
+
+      m_nozzle_rack_update_btn = new Button(this, _L("Info"));
+    StateColor btn_bg(std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Disabled), std::pair<wxColour, int>(wxColour(200, 200, 200), StateColor::Pressed),
+                      std::pair<wxColour, int>(wxColour(240, 240, 240), StateColor::Hovered), std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Enabled),
+                      std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
+    StateColor btn_bd(std::pair<wxColour, int>(wxColour(200, 200, 200), StateColor::Disabled), std::pair<wxColour, int>(wxColour(150, 150, 150), StateColor::Enabled));
+    StateColor btn_text(std::pair<wxColour, int>(wxColour(150, 150, 150), StateColor::Disabled), std::pair<wxColour, int>(wxColour(0, 0, 0), StateColor::Enabled));
+    m_nozzle_rack_update_btn->SetBackgroundColor(btn_bg);
+    m_nozzle_rack_update_btn->SetBorderColor(btn_bd);
+    m_nozzle_rack_update_btn->SetTextColor(btn_text);
+    m_nozzle_rack_update_btn->SetFont(Label::Body_10.Bold());
+    m_nozzle_rack_update_btn->SetMinSize(wxSize(FromDIP(-1), FromDIP(24)));
+    m_nozzle_rack_update_btn->SetCornerRadius(FromDIP(12));
+    m_nozzle_rack_update_btn->Bind(wxEVT_BUTTON, &MachineInfoPanel::on_nozzle_rack_update, this);
+    content_sizer->Add(m_nozzle_rack_update_btn, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(350));
+
+
+    m_nozzle_rack_sizer->Add(content_sizer, 1, wxEXPAND, 0);
+
+    main_left_sizer->Add(m_nozzle_rack_sizer, 0, wxEXPAND, 0);
+}
 
 wxPanel *MachineInfoPanel::create_caption_panel(wxWindow *parent)
 {
@@ -327,20 +382,24 @@ void MachineInfoPanel::createAirPumpWidgets(wxBoxSizer* main_left_sizer)
 {
     m_air_pump_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
     m_air_pump_line_above->SetBackgroundColour(wxColour(206, 206, 206));
-    main_left_sizer->Add(m_air_pump_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
 
     m_air_pump_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
     m_air_pump_img->SetBitmap(m_img_air_pump.bmp());
 
-    wxBoxSizer* content_sizer = new wxBoxSizer(wxVERTICAL);
-    content_sizer->Add(0, 40, 0, wxEXPAND, FromDIP(5));
-    m_air_pump_version = new uiDeviceUpdateVersion(this, wxID_ANY);
-    content_sizer->Add(m_air_pump_version, 0, wxEXPAND, 0);
+    auto        panel_pump    = new wxPanel(this);
+    wxBoxSizer* content_sizer_v = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer* content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+
+    m_air_pump_version = new uiDeviceUpdateVersion(panel_pump, wxID_ANY);
+    content_sizer_h->Add(m_air_pump_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+    panel_pump->SetSizer(content_sizer_v);
 
     m_air_pump_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_air_pump_sizer->Add(m_air_pump_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
-    m_air_pump_sizer->Add(content_sizer, 1, wxEXPAND, 0);
+    m_air_pump_sizer->Add(panel_pump, 1, wxEXPAND, 0);
 
+    main_left_sizer->Add(m_air_pump_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
     main_left_sizer->Add(m_air_pump_sizer, 0, wxEXPAND, 0);
 }
 
@@ -353,16 +412,50 @@ void MachineInfoPanel::createCuttingWidgets(wxBoxSizer* main_left_sizer)
     m_cutting_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
     m_cutting_img->SetBitmap(m_img_cutting.bmp());
 
-    wxBoxSizer* content_sizer = new wxBoxSizer(wxVERTICAL);
-    content_sizer->Add(0, 40, 0, wxEXPAND, FromDIP(5));
-    m_cutting_version = new uiDeviceUpdateVersion(this, wxID_ANY);
-    content_sizer->Add(m_cutting_version, 0, wxEXPAND, 0);
+    auto panel_cut = new wxPanel(this);
+    wxBoxSizer *content_sizer_h    = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v    = new wxBoxSizer(wxVERTICAL);
+
+    m_cutting_version         = new uiDeviceUpdateVersion(panel_cut, wxID_ANY);
+
+    content_sizer_h->Add(m_cutting_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_cut->SetSizer(content_sizer_v);
 
     m_cutting_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_cutting_sizer->Add(m_cutting_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
-    m_cutting_sizer->Add(content_sizer, 1, wxEXPAND, 0);
+    m_cutting_sizer->Add(panel_cut, 1, wxEXPAND, 0);
 
     main_left_sizer->Add(m_cutting_sizer, 0, wxEXPAND, 0);
+};
+
+void MachineInfoPanel::createExhaustFan(wxBoxSizer *main_left_sizer)
+{
+
+    m_exhaustfan_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_exhaustfan_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_exhaustfan_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
+
+    m_exhaustfan_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_exhaustfan_img->SetBitmap(m_img_exhaustfan.bmp());
+
+    auto        panel_exhaustfan = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_exhaustfan_version = new uiDeviceUpdateVersion(panel_exhaustfan, wxID_ANY);
+
+    content_sizer_h->Add(m_exhaustfan_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_exhaustfan->SetSizer(content_sizer_v);
+
+    m_exhaustfan_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_exhaustfan_sizer->Add(m_exhaustfan_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_exhaustfan_sizer->Add(panel_exhaustfan, 1, wxEXPAND, 0);
+
+    main_left_sizer->Add(m_exhaustfan_sizer, 0, wxEXPAND, 0);
 };
 
 void MachineInfoPanel::createLaserWidgets(wxBoxSizer* main_left_sizer)
@@ -374,16 +467,109 @@ void MachineInfoPanel::createLaserWidgets(wxBoxSizer* main_left_sizer)
     m_lazer_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
     m_lazer_img->SetBitmap(m_img_laser.bmp());
 
-    wxBoxSizer* content_sizer = new wxBoxSizer(wxVERTICAL);
-    content_sizer->Add(0, 40, 0, wxEXPAND, FromDIP(5));
-    m_laser_version = new uiDeviceUpdateVersion(this, wxID_ANY);
-    content_sizer->Add(m_laser_version, 0, wxEXPAND, 0);
+
+     auto        panel_laser       = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_laser_version = new uiDeviceUpdateVersion(panel_laser, wxID_ANY);
+
+    content_sizer_h->Add(m_laser_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_laser->SetSizer(content_sizer_v);
 
     m_laser_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_laser_sizer->Add(m_lazer_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
-    m_laser_sizer->Add(content_sizer, 1, wxEXPAND, 0);
+    m_laser_sizer->Add(panel_laser, 1, wxEXPAND, 0);
 
     main_left_sizer->Add(m_laser_sizer, 0, wxEXPAND, 0);
+}
+
+void MachineInfoPanel::createExtinguishWidgets(wxBoxSizer* main_left_sizer)
+{
+    m_extinguish_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_extinguish_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_extinguish_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
+
+    m_extinguish_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_extinguish_img->SetBitmap(m_img_extinguish.bmp());
+
+    auto        panel_extinguish       = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_extinguish_version = new uiDeviceUpdateVersion(panel_extinguish, wxID_ANY);
+
+    content_sizer_h->Add(m_extinguish_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_extinguish->SetSizer(content_sizer_v);
+
+    m_extinguish_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_extinguish_sizer->Add(m_extinguish_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_extinguish_sizer->Add(panel_extinguish, 1, wxEXPAND | wxALIGN_CENTER_VERTICAL, 0);
+
+    main_left_sizer->Add(m_extinguish_sizer, 0, wxEXPAND, 0);
+}
+
+void MachineInfoPanel::createRotaryWidgets(wxBoxSizer *main_left_sizer)
+{
+    m_rotary_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_rotary_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_rotary_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
+
+    m_rotary_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_rotary_img->SetBitmap(m_img_rotary.bmp());
+
+    auto        panel_rotary    = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_rotary_version = new uiDeviceUpdateVersion(panel_rotary, wxID_ANY);
+
+    content_sizer_h->Add(m_rotary_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_rotary->SetSizer(content_sizer_v);
+
+    m_laser_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_laser_sizer->Add(m_cutting_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_laser_sizer->Add(panel_rotary, 1, wxEXPAND, 0);
+
+    m_rotary_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_rotary_sizer->Add(m_rotary_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_rotary_sizer->Add(panel_rotary, 1, wxEXPAND, 0);
+
+    main_left_sizer->Add(m_rotary_sizer, 0, wxEXPAND, 0);
+}
+
+
+void MachineInfoPanel::createAmshubWidgets(wxBoxSizer *main_left_sizer)
+{
+    m_amshub_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_amshub_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_amshub_line_above, 0,wxEXPAND | wxLEFT, FromDIP(40));
+
+    m_amshub_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_amshub_img->SetBitmap(m_img_amshub.bmp());
+
+    auto        panel_amshub    = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_amshub_version = new uiDeviceUpdateVersion(panel_amshub, wxID_ANY);
+
+    content_sizer_h->Add(m_amshub_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_amshub->SetSizer(content_sizer_v);
+
+    m_amshub_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_amshub_sizer->Add(m_amshub_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_amshub_sizer->Add(panel_amshub, 1, wxEXPAND, 0);
+
+    main_left_sizer->Add(m_amshub_sizer, 0, wxEXPAND, 0);
 }
 
 void MachineInfoPanel::msw_rescale()
@@ -393,9 +579,8 @@ void MachineInfoPanel::msw_rescale()
     m_button_upgrade_firmware->SetMinSize(wxSize(FromDIP(-1), FromDIP(24)));
     m_button_upgrade_firmware->SetMaxSize(wxSize(FromDIP(-1), FromDIP(24)));
     m_button_upgrade_firmware->SetCornerRadius(FromDIP(12));
-    m_ahb_panel->msw_rescale();
     for (auto &amspanel : m_amspanel_list) {
-        amspanel->msw_rescale();
+        if (amspanel) amspanel->msw_rescale();
     }
     m_ext_panel->msw_rescale();
     Layout();
@@ -404,24 +589,32 @@ void MachineInfoPanel::msw_rescale()
 
 void MachineInfoPanel::init_bitmaps()
 {
-    m_img_printer        = ScalableBitmap(this, "printer_thumbnail", 160);
-    m_img_monitor_ams    = ScalableBitmap(this, "monitor_upgrade_ams", 160);
-    m_img_ext            = ScalableBitmap(this, "monitor_upgrade_ext", 160);
-    if (wxGetApp().dark_mode()) {
-        m_img_air_pump = ScalableBitmap(this, "air_pump_dark", 160);
-        m_img_extra_ams = ScalableBitmap(this, "extra_icon_dark", 160);
-    }
-    else {
-        m_img_air_pump  = ScalableBitmap(this, "air_pump", 160);
-        m_img_extra_ams = ScalableBitmap(this, "extra_icon", 160);
-    }
+    try {
+        m_img_printer     = ScalableBitmap(this, "printer_thumbnail_png", 160);
+        m_img_monitor_ams = ScalableBitmap(this, "monitor_upgrade_ams_png", 150);
+        m_img_ext         = ScalableBitmap(this, "monitor_upgrade_ext", 160);
+        m_img_air_pump    = ScalableBitmap(this, "air_pump", 160);
+        m_img_extra_ams   = ScalableBitmap(this, "extra_icon_png", 160);
+        m_img_laser       = ScalableBitmap(this, "laser", 160);
+        m_img_cutting     = ScalableBitmap(this, "cut", 160);
+        m_img_extinguish  = ScalableBitmap(this, "extinguish", 160);
+        m_img_rotary      = ScalableBitmap(this, "rotary", 160);
+        m_img_filatrack   = ScalableBitmap(this, "filament_track_switch", 160);
+        m_img_nozzle_rack = ScalableBitmap(this, "nozzle_rack", 160);
+        m_img_exhaustfan  = ScalableBitmap(this, "exhaustfan", 160);
+        m_img_amshub      = ScalableBitmap(this, "amshub_N7", 160);
 
-    m_img_laser          = ScalableBitmap(this, "laser", 160);
-    m_img_cutting        = ScalableBitmap(this, "cut", 160);
-
-    upgrade_green_icon   = ScalableBitmap(this, "monitor_upgrade_online", 5);
-    upgrade_gray_icon    = ScalableBitmap(this, "monitor_upgrade_offline", 5);
-    upgrade_yellow_icon  = ScalableBitmap(this, "monitor_upgrade_busy", 5);
+        upgrade_green_icon  = ScalableBitmap(this, "monitor_upgrade_online", 5);
+        upgrade_gray_icon   = ScalableBitmap(this, "monitor_upgrade_offline", 5);
+        upgrade_yellow_icon = ScalableBitmap(this, "monitor_upgrade_busy", 5);
+    }
+    catch (const std::exception &e)
+    {
+        BOOST_LOG_TRIVIAL(error) << "init_bitmaps failed to load resources: " << e.what();
+    } catch (...)
+    {
+        BOOST_LOG_TRIVIAL(error) << "init_bitmaps failed to load resources: unknown error";
+    }
 }
 
 void MachineInfoPanel::rescale_bitmaps()
@@ -451,51 +644,92 @@ void MachineInfoPanel::update_printer_imgs(MachineObject* obj)
 {
     if (!obj) {return;}
     auto img = obj->get_printer_thumbnail_img_str();
-    if (wxGetApp().dark_mode()) {
-        img += "_dark";
-        m_img_extra_ams = ScalableBitmap(this, "extra_icon_dark", 160);
+    img += "_png";
+
+    try
+    {
+        m_img_extra_ams = ScalableBitmap(this, "extra_icon_png", 160);
+        m_img_printer   = ScalableBitmap(this, img, 160);
+        m_printer_img->SetBitmap(m_img_printer.bmp());
+        m_printer_img->Refresh();
+        m_extra_ams_img->SetBitmap(m_img_extra_ams.bmp());
+        m_extra_ams_img->Refresh();
     }
-    else {
-        m_img_extra_ams = ScalableBitmap(this, "extra_icon", 160);
-
+    catch (const std::exception &e)
+    {
+        BOOST_LOG_TRIVIAL(error) << "update_printer_imgs error : " << e.what();
     }
+    catch (...)
+    {
+        BOOST_LOG_TRIVIAL(error) << "update_printer_imgs failed: unknown error";
+    }
+}
 
-    m_img_printer = ScalableBitmap(this, img, 160);
-    m_printer_img->SetBitmap(m_img_printer.bmp());
-    m_printer_img->Refresh();
-    m_extra_ams_img->SetBitmap(m_img_extra_ams.bmp());
-    m_extra_ams_img->Refresh();
+void MachineInfoPanel::update_amshub_imgs(MachineObject* obj)
+{
+    if (!obj)
+        return;
+    string amshub_str = "";
+    if (DevPrinterConfigUtil::get_printer_type(obj->printer_type) == "N6")
+        amshub_str = "amshub_N6";
+    else if (DevPrinterConfigUtil::get_printer_type(obj->printer_type) == "N7")
+        amshub_str = "amshub_N7";
 
+    if (amshub_str != "")
+    {
+        try
+        {
+            m_img_amshub = ScalableBitmap(this, amshub_str, 160);
+            m_amshub_img->SetBitmap(m_img_amshub.bmp());
+            m_amshub_img->Refresh();
+        }
+        catch (const std::exception &e)
+        {
+            BOOST_LOG_TRIVIAL(error) << "amshubimg error : " << e.what();
+        }
+        catch (...)
+        {
+            BOOST_LOG_TRIVIAL(error) << "amshubimg failed: unknown error";
+        }
+    }
 }
 
 void MachineInfoPanel::update(MachineObject* obj)
 {
     if (m_obj != obj)
+    {
         update_printer_imgs(obj);
+        update_amshub_imgs(obj);
+    }
 
     m_obj = obj;
     if (obj) {
+        auto upgrade_ptr = obj->GetUpgrade().lock();
+        if (!upgrade_ptr) {
+            return;
+        }
+
         this->Freeze();
         //update online status img
         m_panel_caption->Freeze();
         if (!obj->is_connected()) {
             m_upgrade_status_img->SetBitmap(upgrade_gray_icon.bmp());
-            wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->dev_name), _L("Offline"));
+            wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->get_dev_name()), _L("Offline"));
             m_caption_text->SetLabelText(caption_text);
-            show_status(MachineObject::UpgradingDisplayState::UpgradingUnavaliable);
+            show_status((int)DevFirmwareUpgradeState::UpgradingUnavaliable);
         } else {
-            show_status(obj->upgrade_display_state, obj->upgrade_status);
-            if (obj->upgrade_display_state == (int) MachineObject::UpgradingDisplayState::UpgradingUnavaliable) {
+            show_status((int)upgrade_ptr->GetUpgradeState(), upgrade_ptr->GetUpgradeStatusStr());
+            if (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingUnavaliable) {
                 if (obj->can_abort()) {
-                    wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->dev_name), _L("Printing"));
+                    wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->get_dev_name()), _L("Printing"));
                     m_caption_text->SetLabelText(caption_text);
                 } else {
-                    wxString caption_text = wxString::Format("%s", from_u8(obj->dev_name));
+                    wxString caption_text = wxString::Format("%s", from_u8(obj->get_dev_name()));
                     m_caption_text->SetLabelText(caption_text);
                 }
                 m_upgrade_status_img->SetBitmap(upgrade_yellow_icon.bmp());
             } else {
-                wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->dev_name), _L("Idle"));
+                wxString caption_text = wxString::Format("%s(%s)", from_u8(obj->get_dev_name()), _L("Idle"));
                 m_caption_text->SetLabelText(caption_text);
                 m_upgrade_status_img->SetBitmap(upgrade_green_icon.bmp());
             }
@@ -510,24 +744,31 @@ void MachineInfoPanel::update(MachineObject* obj)
         update_ams_ext(obj);
 
         // update
+        update_amshub(obj);
         update_air_pump(obj);
         update_cut(obj);
+        update_rotary(obj);
         update_laszer(obj);
+        update_extinguish(obj);
+        update_filatrack(obj);
+        update_nozzle_rack(obj);
+        update_exhaustfan(obj);
 
         //update progress
-        int upgrade_percent = obj->get_upgrade_percent();
-        if (obj->upgrade_display_state == (int) MachineObject::UpgradingDisplayState::UpgradingInProgress) {
-            m_upgrade_progress->SetValue(upgrade_percent);
-            m_staticText_upgrading_percent->SetLabelText(wxString::Format("%d%%", upgrade_percent));
-        } else if (obj->upgrade_display_state == (int) MachineObject::UpgradingDisplayState::UpgradingFinished) {
-            wxString result_text = obj->get_upgrade_result_str(obj->upgrade_err_code);
-            m_upgrade_progress->SetValue(upgrade_percent);
-            m_staticText_upgrading_percent->SetLabelText(wxString::Format("%d%%", upgrade_percent));
+        if (upgrade_ptr) {
+            int upgrade_percent = upgrade_ptr->GetUpgradeProgressInt();
+            if (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingInProgress) {
+                m_upgrade_progress->SetValue(upgrade_percent);
+                m_staticText_upgrading_percent->SetLabelText(wxString::Format("%d%%", upgrade_percent));
+            } else if (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingFinished) {
+                m_upgrade_progress->SetValue(upgrade_percent);
+                m_staticText_upgrading_percent->SetLabelText(wxString::Format("%d%%", upgrade_percent));
+            }
         }
 
         wxString model_id_text = obj->get_printer_type_display_str();
         m_staticText_model_id_val->SetLabelText(model_id_text);
-        wxString sn_text = obj->dev_id;
+        wxString sn_text = obj->get_dev_id();
         m_staticText_sn_val->SetLabelText(sn_text.MakeUpper());
 
         this->Layout();
@@ -537,8 +778,12 @@ void MachineInfoPanel::update(MachineObject* obj)
 
 void MachineInfoPanel::update_version_text(MachineObject* obj)
 {
+    auto upgrade_ptr = obj->GetUpgrade().lock();
+    if (!upgrade_ptr) {
+        return;
+    }
 
-    if (obj->upgrade_display_state == (int)MachineObject::UpgradingDisplayState::UpgradingInProgress) {
+    if (upgrade_ptr->IsUpgrading()) {
         m_staticText_ver_val->SetLabelText("-");
         //m_staticText_ams_ver_val->SetLabelText("-");
         m_ota_new_version_img->Hide();
@@ -547,16 +792,16 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
         auto it = obj->module_vers.find("ota");
 
         // old protocol
-        if (obj->new_ver_list.empty() && !obj->m_new_ver_list_exist) {
-            if (obj->upgrade_new_version
-                && !obj->ota_new_version_number.empty()) {
+        if (upgrade_ptr->GetNewVersionList().empty()) {
+            if (upgrade_ptr->HasNewVersion()
+                && !upgrade_ptr->GetOtaNewVersion().empty()) {
                 if (it != obj->module_vers.end()) {
                     wxString ver_text= it->second.sw_ver;
-                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                    if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                         ver_text+= wxString::Format("(%s)", _L("Beta version"));
                     }
-                    ver_text += wxString::Format("->%s", obj->ota_new_version_number);
-                    if (((it->second.firmware_status >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
+                    ver_text += wxString::Format("->%s", upgrade_ptr->GetOtaNewVersion());
+                    if (((it->second.firmware_flag >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
                         ver_text += wxString::Format("(%s)", _L("Beta version"));
                     }
                     //wxString ver_text = wxString::Format("%s->%s", it->second.sw_ver, obj->ota_new_version_number);
@@ -570,7 +815,7 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
             else {
                 if (it != obj->module_vers.end()) {
                     wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
-                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                    if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                         m_staticText_beta_version->Show();
                     }
                     else {
@@ -584,11 +829,12 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
                 m_ota_new_version_img->Hide();
             }
         } else {
-            auto ota_it = obj->new_ver_list.find("ota");
-            if (ota_it == obj->new_ver_list.end()) {
+            const auto &new_version_list = upgrade_ptr->GetNewVersionList();
+            auto ota_it = new_version_list.find("ota");
+            if (ota_it == new_version_list.end()) {
                 if (it != obj->module_vers.end()) {
                     wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
-                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                    if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                         m_staticText_beta_version->Show();
                     }
                     else {
@@ -603,11 +849,11 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
                     wxString ver_text = wxString::Format("%s->%s", ota_it->second.sw_ver, ota_it->second.sw_new_ver);
                     if (it != obj->module_vers.end()) {
                         ver_text = ota_it->second.sw_ver;
-                        if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                        if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                             ver_text += wxString::Format("(%s)", _L("Beta version"));
                         }
                         ver_text += wxString::Format("->%s", ota_it->second.sw_new_ver);
-                        if (((it->second.firmware_status >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
+                        if (((it->second.firmware_flag >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
                             ver_text += wxString::Format("(%s)", _L("Beta version"));
                         }
                     }
@@ -616,7 +862,7 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
                     if (it != obj->module_vers.end()) {
                         m_ota_new_version_img->Hide();
                         wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
-                        if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                        if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                             m_staticText_beta_version->Show();
                         }
                         else {
@@ -632,89 +878,33 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
 
 void MachineInfoPanel::update_ams_ext(MachineObject *obj)
 {
-    bool has_hub_model = false;
-
-    bool is_o_series = DeviceManager::get_printer_series(obj->printer_type) == "series_o";
-
-    //hub
-    if (!obj->online_ahb || obj->module_vers.find("ahb") == obj->module_vers.end() || is_o_series)
-        m_ahb_panel->Hide();
-    else {
-        has_hub_model = true;
-        show_ams(true);
-
-        for (auto i = 0; i < m_amspanel_list.GetCount(); i++) {
-            AmsPanel *amspanel = m_amspanel_list[i];
-            amspanel->Hide();
-        }
-
-        m_ahb_panel->Show();
-
-        wxString hub_sn = "-";
-        if (!obj->module_vers.find("ahb")->second.sn.empty()) {
-            wxString sn_text = obj->module_vers.find("ahb")->second.sn;
-            hub_sn           = sn_text.MakeUpper();
-        }
-
-
-        wxString hub_ver = "-";
-        if (!obj->module_vers.find("ahb")->second.sw_ver.empty()) {
-            wxString sn_text = obj->module_vers.find("ahb")->second.sw_ver;
-            hub_ver          = sn_text.MakeUpper();
-        }
-
-       /* auto ver_item = obj->new_ver_list.find("ahb");
-        if (ver_item != obj->new_ver_list.end()) {
-            m_ahb_panel->m_ams_new_version_img->Show();
-            hub_ver = wxString::Format("%s->%s", hub_ver, ver_item->second.sw_new_ver);
-        } else {
-            m_ahb_panel->m_ams_new_version_img->Hide();
-            hub_ver = wxString::Format("%s(%s)", hub_ver, _L("Latest version"));
-        }*/
-
-        if (obj->new_ver_list.empty() && !obj->m_new_ver_list_exist) {
-            if (obj->upgrade_new_version && obj->ahb_new_version_number.compare(obj->module_vers.find("ahb")->second.sw_ver) != 0) {
-                m_ahb_panel->m_ams_new_version_img->Show();
-
-                if (obj->ahb_new_version_number.empty()) {
-                    hub_ver = wxString::Format("%s", obj->module_vers.find("ahb")->second.sw_ver);
-                } else {
-                    hub_ver = wxString::Format("%s->%s", obj->module_vers.find("ahb")->second.sw_ver, obj->ahb_new_version_number);
-                }
-            } else {
-                m_ahb_panel->m_ams_new_version_img->Hide();
-                wxString ver_text = wxString::Format("%s(%s)", obj->module_vers.find("ahb")->second.sw_ver, _L("Latest version"));
-                hub_ver = ver_text;
-            }
-        } else {
-            auto ver_item = obj->new_ver_list.find("ahb");
-
-            if (ver_item == obj->new_ver_list.end()) {
-                m_ahb_panel->m_ams_new_version_img->Hide();
-                wxString ver_text = wxString::Format("%s(%s)", obj->module_vers.find("ahb")->second.sw_ver, _L("Latest version"));
-                hub_ver           = ver_text;
-            } else {
-                if (ver_item->second.sw_new_ver != ver_item->second.sw_ver) {
-                    m_ahb_panel->m_ams_new_version_img->Show();
-                    wxString ver_text = wxString::Format("%s->%s", ver_item->second.sw_ver, ver_item->second.sw_new_ver);
-                    hub_ver           = ver_text;
-                } else {
-                    m_ahb_panel->m_ams_new_version_img->Hide();
-                    wxString ver_text = wxString::Format("%s(%s)", ver_item->second.sw_ver, _L("Latest version"));
-                    hub_ver           = ver_text;
-                }
-            }
-        }
-
-        m_ahb_panel->m_staticText_ams_sn_val->SetLabelText(hub_sn);
-        m_ahb_panel->m_staticText_ams_ver_val->SetLabelText(hub_ver);
+    auto upgrade_ptr   = obj->GetUpgrade().lock();
+    if (!upgrade_ptr) {
+        return;
     }
 
-    //ams
-    if (obj->ams_exist_bits != 0) {
+    const auto &new_version_list = upgrade_ptr->GetNewVersionList();
 
-        std::string extra_ams_str = (boost::format("ams_f1/%1%") % 0).str();
-        auto extra_ams_it = obj->module_vers.find(extra_ams_str);
+    bool has_hub_model = false;
+
+    bool is_o_series = obj->is_series_o();
+
+    //ams
+    if (obj->ams_exist_bits != 0)
+    {
+        std::string extra_ams_str = "ams_f1";
+        auto extra_ams_it = obj->module_vers.end();
+
+        for (auto it = obj->module_vers.begin(); it != obj->module_vers.end(); it++)
+        {
+            const std::string ams_if_key = it->first;
+            if (ams_if_key.find(extra_ams_str) != std::string::npos)
+            {
+                extra_ams_it = it;
+                break;
+            }
+        }
+
         if (extra_ams_it != obj->module_vers.end()) {
             wxString sn_text = extra_ams_it->second.sn;
             sn_text = sn_text.MakeUpper();
@@ -722,32 +912,39 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
             wxString ver_text = extra_ams_it->second.sw_ver;
 
             bool has_new_version = false;
-            auto new_extra_ams_ver = obj->new_ver_list.find(extra_ams_str);
-            if (new_extra_ams_ver != obj->new_ver_list.end())
+            auto new_extra_ams_ver = new_version_list.find(extra_ams_str);
+            if (new_extra_ams_ver != new_version_list.end())
                 has_new_version = true;
 
             extra_ams_it->second.sw_new_ver;
             if (has_new_version) {
                 m_extra_ams_panel->m_ams_new_version_img->Show();
                 ver_text = new_extra_ams_ver->second.sw_ver;
-                if ((extra_ams_it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                if ((extra_ams_it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                     ver_text += wxString::Format("(%s)", _L("Beta version"));
                 }
                 ver_text += wxString::Format("->%s", new_extra_ams_ver->second.sw_new_ver);
-                if (((extra_ams_it->second.firmware_status >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
+                if (((extra_ams_it->second.firmware_flag >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
                     ver_text += wxString::Format("(%s)", _L("Beta version"));
                 }
             }
             else {
                 m_extra_ams_panel->m_ams_new_version_img->Hide();
                 ver_text = wxString::Format("%s(%s)", extra_ams_it->second.sw_ver, _L("Latest version"));
-                if ((extra_ams_it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                if ((extra_ams_it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                     m_extra_ams_panel->m_staticText_beta_version->Show();
                 }
                 else {
                     m_extra_ams_panel->m_staticText_beta_version->Hide();
                 }
             }
+            wxString name_text = "-";
+            if (!extra_ams_it->second.product_name.empty())
+                name_text = extra_ams_it->second.product_name;
+            else
+                name_text = "AMS Lite";
+
+            m_extra_ams_panel->m_staticText_ams->SetLabel(name_text);
             m_extra_ams_panel->m_staticText_ams_sn_val->SetLabelText(sn_text);
             m_extra_ams_panel->m_staticText_ams_ver_val->SetLabelText(ver_text);
             show_ams(false);
@@ -756,10 +953,10 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
         else {
             show_extra_ams(false);
             show_ams(true);
-            std::map<int, MachineObject::ModuleVersionInfo> ver_list = obj->get_ams_version();
+            std::map<int, DevFirmwareVersionInfo> ver_list = obj->get_ams_version();
 
-            if (obj->amsList.size() != m_amspanel_list.size()) {
-                int add_count = obj->amsList.size() - m_amspanel_list.size();
+            if (ver_list.size() != m_amspanel_list.size()) {
+                int add_count = ver_list.size() - m_amspanel_list.size();
                 if (add_count > 0) {
                     for (int i = 0; i < add_count; i++) {
                         auto amspanel = new AmsPanel(this, wxID_ANY);
@@ -782,7 +979,10 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
             }
 
             auto ams_index = 0;
-            for (std::map<std::string, Ams*>::iterator iter = obj->amsList.begin(); iter != obj->amsList.end(); iter++) {
+            const auto& ams_list = obj->GetFilaSystem()->GetAmsList();
+            const int   ams_size  = ver_list.size();
+          //  for (int i = 0; i <= ver_list.size(); i++)
+           for (auto iter_ams = ver_list.cbegin(); iter_ams != ver_list.cend(); iter_ams++) {
                 wxString ams_name;
                 wxString ams_sn;
                 wxString ams_ver;
@@ -790,50 +990,55 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                 AmsPanel* amspanel = m_amspanel_list[ams_index];
                 amspanel->Show();
 
-                auto it = ver_list.find(atoi(iter->first.c_str()));
+              /*  auto it = ver_list.find(atoi(iter->first.c_str()));
 
-                if (it == ver_list.end()) {
-                    continue;
-                }
+                  if (it == ver_list.end()) {
+                      continue;
+                  }*/
 
-                auto ams_id = std::stoi(iter->second->id);
+                auto ams_id = iter_ams->first;
                 ams_id -= ams_id >= 128 ? 128 : 0;
 
-                size_t pos = it->second.name.find('/');
-                wxString ams_device_name = "AMS-%s";
+                if (!iter_ams->second.product_name.empty())
+                {
+                    ams_name = iter_ams->second.product_name;
+                }
+                else
+                {
+                     size_t pos = iter_ams->second.name.find('/');
+                     wxString ams_device_name = "AMS-%s";
 
-                if (pos != std::string::npos) {
-                    wxString result = it->second.name.substr(0, pos);
-                    result.MakeUpper();
-                    if (auto str_it = ACCESSORY_DISPLAY_STR.find(result); str_it != ACCESSORY_DISPLAY_STR.end())
-                        result = str_it->second;
-                    ams_device_name = result + "-%s";
+                     if (pos != std::string::npos) {
+                         wxString result = iter_ams->second.name.substr(0, pos);
+                         result.MakeUpper();
+                         if (auto str_it = ACCESSORY_DISPLAY_STR.find(result); str_it != ACCESSORY_DISPLAY_STR.end())
+                             result = str_it->second;
+                         ams_device_name = result + "-%s";
+                     }
+
+                     wxString ams_text = wxString::Format(ams_device_name, std::to_string(ams_id + 1));
+                     ams_name = ams_text;
                 }
 
-                wxString ams_text = wxString::Format(ams_device_name, std::to_string(ams_id + 1));
-                ams_name = ams_text;
-
-                if (it == ver_list.end()) {
+                if (iter_ams == ver_list.end()) {
                     // hide this ams
                     ams_sn = "-";
                     ams_ver = "-";
                 }
                 else {
                     // update ams img
-                    if (m_obj->upgrade_display_state == (int)MachineObject::UpgradingDisplayState::UpgradingInProgress) {
+                    if (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingInProgress) {
                         ams_ver = "-";
                         amspanel->m_ams_new_version_img->Hide();
                     }
                     else {
-                        if (obj->new_ver_list.empty() && !obj->m_new_ver_list_exist) {
-                            if (obj->upgrade_new_version &&
-                                !obj->ams_new_version_number.empty() &&
-                                obj->ams_new_version_number.compare(it->second.sw_ver) != 0) {
+                        if (new_version_list.empty()) {
+                            if (upgrade_ptr->HasNewVersion() && !obj->ams_new_version_number.empty() && obj->ams_new_version_number.compare(iter_ams->second.sw_ver) != 0) {
                                 amspanel->m_ams_new_version_img->Show();
 
                                 if (obj->ams_new_version_number.empty()) {
-                                    ams_ver = wxString::Format("%s", it->second.sw_ver);
-                                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                                    ams_ver = wxString::Format("%s", iter_ams->second.sw_ver);
+                                    if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                                         amspanel->m_staticText_beta_version->Show();
                                     }
                                     else {
@@ -843,8 +1048,8 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                                 }
                                 else {
                                     //ams_ver = wxString::Format("%s->%s", it->second.sw_ver, obj->ams_new_version_number);
-                                    ams_ver = it->second.sw_ver;
-                                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                                    ams_ver = iter_ams->second.sw_ver;
+                                    if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                                         ams_ver += wxString::Format("(%s)", _L("Beta version"));
                                     }
                                     ams_ver += wxString::Format("->%s", obj->ams_new_version_number);
@@ -853,8 +1058,8 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                             }
                             else {
                                 amspanel->m_ams_new_version_img->Hide();
-                                wxString ver_text = wxString::Format("%s", it->second.sw_ver, _L("Latest version"));
-                                if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA)
+                                wxString ver_text = wxString::Format("%s", iter_ams->second.sw_ver, _L("Latest version"));
+                                if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA)
                                 {
                                     amspanel->m_staticText_beta_version->Show();
                                 }
@@ -864,19 +1069,18 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                                 }
                                 ams_ver = ver_text;
                             }
-                        }
-                        else if (!it->second.sw_new_ver.empty() && (it->second.sw_new_ver != it->second.sw_ver)) {
+                        } else if (!iter_ams->second.sw_new_ver.empty() && (iter_ams->second.sw_new_ver != iter_ams->second.sw_ver)) {
                             amspanel->m_ams_new_version_img->Show();
-                            ams_ver = wxString::Format("%s->%s", it->second.sw_ver, it->second.sw_new_ver);
+                            ams_ver = wxString::Format("%s->%s", iter_ams->second.sw_ver, iter_ams->second.sw_new_ver);
                         }
                         else {
                             std::string ams_idx = (boost::format("ams/%1%") % ams_id).str();
-                            auto        ver_item = obj->new_ver_list.find(ams_idx);
+                            auto        ver_item = new_version_list.find(ams_idx);
 
-                            if (ver_item == obj->new_ver_list.end()) {
+                            if (ver_item == new_version_list.end()) {
                                 amspanel->m_ams_new_version_img->Hide();
-                                wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
-                                if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                                wxString ver_text = wxString::Format("%s(%s)", iter_ams->second.sw_ver, _L("Latest version"));
+                                if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                                     amspanel->m_staticText_beta_version->Show();
                                 }
                                 else {
@@ -889,11 +1093,11 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                                     amspanel->m_ams_new_version_img->Show();
                                     //wxString ver_text = wxString::Format("%s->%s", ver_item->second.sw_ver, ver_item->second.sw_new_ver);
                                     wxString ver_text = ver_item->second.sw_ver;
-                                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                                    if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                                         ver_text += wxString::Format("(%s)", _L("Beta version"));
                                     }
                                     ver_text += wxString::Format("->%s", ver_item->second.sw_new_ver);
-                                    if (((it->second.firmware_status >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
+                                    if (((iter_ams->second.firmware_flag >> 2) & 0x3) == FIRMWARE_STASUS::BETA) {
                                         amspanel->m_staticText_beta_version->Show();
                                     }
                                     else {
@@ -904,7 +1108,7 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                                 else {
                                     amspanel->m_ams_new_version_img->Hide();
                                     wxString ver_text = wxString::Format("%s(%s)", ver_item->second.sw_ver, _L("Latest version"));
-                                    if ((it->second.firmware_status & 0x3) == FIRMWARE_STASUS::BETA) {
+                                    if ((iter_ams->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                                         amspanel->m_staticText_beta_version->Show();
                                     }
                                     else {
@@ -917,11 +1121,11 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                     }
 
                     // update ams sn
-                    if (it->second.sn.empty()) {
+                    if (iter_ams->second.sn.empty()) {
                         ams_sn = "-";
                     }
                     else {
-                        wxString sn_text = it->second.sn;
+                        wxString sn_text = iter_ams->second.sn;
                         ams_sn = sn_text.MakeUpper();
                     }
                 }
@@ -929,12 +1133,11 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
                 amspanel->m_staticText_ams->SetLabelText(ams_name);
                 amspanel->m_staticText_ams_sn_val->SetLabelText(ams_sn);
                 amspanel->m_staticText_ams_ver_val->SetLabelText(ams_ver);
-
                 ams_index++;
-            }
+           }
         }
     } else {
-        if (!has_hub_model) { show_ams(false); }
+        show_ams(false);
         show_extra_ams(false);
     }
 
@@ -950,8 +1153,8 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
 
         // has new version
         bool has_new_version = false;
-        auto new_ext_ver = obj->new_ver_list.find("ext");
-        if (new_ext_ver != obj->new_ver_list.end())
+        auto new_ext_ver = new_version_list.find("ext");
+        if (new_ext_ver != new_version_list.end())
             has_new_version = true;
 
         if (has_new_version) {
@@ -972,9 +1175,11 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
     // STUDIO-11572 Update image
     bool contain_one_slot = false;
     bool contain_four_slot = false;
-    auto ams_iter = obj->amsList.begin();
-    while (ams_iter != obj->amsList.end()) {
-        if (ams_iter->second->type == 4) {
+    const auto& ams_list = obj->GetFilaSystem()->GetAmsList();
+    auto ams_iter = ams_list.begin();
+    while (ams_iter != ams_list.end()) {
+        if (ams_iter->second->GetSlotCount() == 1)
+        {
             contain_one_slot = true;
         } else {
             contain_four_slot = true;
@@ -984,7 +1189,7 @@ void MachineInfoPanel::update_ams_ext(MachineObject *obj)
 
     if (contain_four_slot) {
         if (m_img_monitor_ams.name() != "monitor_upgrade_ams") {
-            m_img_monitor_ams = ScalableBitmap(this, "monitor_upgrade_ams", 160);
+            m_img_monitor_ams = ScalableBitmap(this, "monitor_upgrade_ams_png", 150);
             m_ams_img->SetBitmap(m_img_monitor_ams.bmp());
         }
     } else if (contain_one_slot) {
@@ -1029,11 +1234,86 @@ void MachineInfoPanel::update_laszer(MachineObject* obj)
     if (obj && obj->laser_version_info.isValid())
     {
         m_laser_version->UpdateInfo(obj->laser_version_info);
+
+        std::string current_product_name = obj->laser_version_info.product_name.ToStdString();
+
+        if (m_last_laser_product_name != current_product_name) {
+            std::string laser_image_name = "laser";
+
+            if (current_product_name.find("10W") != std::string::npos) {
+                laser_image_name = "laser";
+            } else if (current_product_name.find("40W") != std::string::npos) {
+                laser_image_name = "laser_40";
+            }
+
+            m_img_laser = ScalableBitmap(this, laser_image_name, 160);
+            if (m_lazer_img) {
+                m_lazer_img->SetBitmap(m_img_laser.bmp());
+                m_lazer_img->Refresh();
+            }
+
+            m_last_laser_product_name = current_product_name;
+        }
         show_laszer(true);
     }
     else
     {
         show_laszer(false);
+    }
+}
+
+void MachineInfoPanel::update_extinguish(MachineObject* obj)
+{
+    if (obj && obj->extinguish_version_info.isValid())
+    {
+        m_extinguish_version->UpdateInfo(obj->extinguish_version_info);
+        show_extinguish(true);
+    }
+    else
+    {
+        show_extinguish(false);
+    }
+}
+
+void MachineInfoPanel::update_amshub(MachineObject *obj)
+{
+    if (obj && obj->amshub_version_info.isValid()) {
+        m_amshub_version->UpdateInfo(obj->amshub_version_info);
+        show_amshub(true);
+    } else {
+        show_amshub(false);
+    }
+}
+
+void MachineInfoPanel::update_nozzle_rack(MachineObject* obj)
+{
+    if (obj && obj->GetNozzleSystem()) {
+        auto rack = obj->GetNozzleSystem()->GetNozzleRack();
+        if (rack && rack->IsSupported()) {
+            show_nozzle_rack(true);
+        }
+        else {
+            show_nozzle_rack(false);
+        }
+    }
+}
+
+void MachineInfoPanel::update_rotary(MachineObject *obj)
+{
+    if (obj && obj->rotary_version_info.isValid()) {
+        m_rotary_version->UpdateInfo(obj->rotary_version_info);
+        show_rotary(true);
+    } else {
+        show_rotary(false);
+    }
+}
+void MachineInfoPanel::update_exhaustfan(MachineObject *obj)
+{
+    if (obj && obj->exhaustfan_version_info.isValid()) {
+        m_exhaustfan_version->UpdateInfo(obj->exhaustfan_version_info);
+        show_exhaustfan(true);
+    } else {
+        show_exhaustfan(false);
     }
 }
 
@@ -1047,7 +1327,7 @@ void MachineInfoPanel::show_status(int status, std::string upgrade_status_str)
 
     Freeze();
 
-    if (status == (int)MachineObject::UpgradingDisplayState::UpgradingUnavaliable) {
+    if (status == (int)DevFirmwareUpgradeState::UpgradingUnavaliable) {
         m_button_upgrade_firmware->Show();
         m_button_upgrade_firmware->Disable();
         for (size_t i = 0; i < m_upgrading_sizer->GetItemCount(); i++) {
@@ -1056,23 +1336,30 @@ void MachineInfoPanel::show_status(int status, std::string upgrade_status_str)
         m_upgrade_retry_img->Hide();
         m_staticText_upgrading_info->Hide();
         m_staticText_upgrading_percent->Hide();
-    } else if (status == (int) MachineObject::UpgradingDisplayState::UpgradingAvaliable) {
+    } else if (status == (int) DevFirmwareUpgradeState::UpgradingAvaliable) {
         m_button_upgrade_firmware->Show();
         m_button_upgrade_firmware->Enable();
         for (size_t i = 0; i < m_upgrading_sizer->GetItemCount(); i++) { m_upgrading_sizer->Show(false); }
         m_upgrade_retry_img->Hide();
         m_staticText_upgrading_info->Hide();
         m_staticText_upgrading_percent->Hide();
-    } else if (status == (int) MachineObject::UpgradingDisplayState::UpgradingInProgress) {
+    } else if (status == (int) DevFirmwareUpgradeState::UpgradingInProgress) {
         m_button_upgrade_firmware->Disable();
         for (size_t i = 0; i < m_upgrading_sizer->GetItemCount(); i++) { m_upgrading_sizer->Show(true); }
         m_upgrade_retry_img->Hide();
         m_staticText_upgrading_info->Show();
-        m_staticText_upgrading_info->SetLabel(_L("Updating"));
+        if (upgrade_status_str == "HOTEND_INFO_REFRESHING") {
+            m_staticText_upgrading_info->SetLabel(_L("Refreshing hotend information..."));
+        } else if (upgrade_status_str == "VERSIONG_CHECKING") {
+            m_staticText_upgrading_info->SetLabel(_L("Checking version..."));
+        } else {
+            m_staticText_upgrading_info->SetLabel(_L("Updating"));
+        }
+
         m_staticText_upgrading_info->SetForegroundColour(TEXT_NORMAL_CLR);
         m_staticText_upgrading_percent->SetForegroundColour(TEXT_NORMAL_CLR);
         m_staticText_upgrading_percent->Show();
-    } else if (status == (int) MachineObject::UpgradingDisplayState::UpgradingFinished) {
+    } else if (status == (int) DevFirmwareUpgradeState::UpgradingFinished) {
         if (upgrade_status_str == "UPGRADE_FAIL") {
             m_staticText_upgrading_info->SetLabel(_L("Updating failed"));
             m_staticText_upgrading_info->SetForegroundColour(TEXT_FAILED_CLR);
@@ -1161,6 +1448,99 @@ void MachineInfoPanel::show_laszer(bool show)
     }
 }
 
+void MachineInfoPanel::show_extinguish(bool show)
+{
+    if (m_extinguish_version->IsShown() != show)
+    {
+        m_extinguish_img->Show(show);
+        m_extinguish_line_above->Show(show);
+        m_extinguish_version->Show(show);
+    }
+}
+
+void MachineInfoPanel::show_rotary(bool show)
+{
+    if (m_rotary_version->IsShown() != show) {
+        m_rotary_img->Show(show);
+        m_rotary_line_above->Show(show);
+        m_rotary_version->Show(show);
+    }
+}
+void MachineInfoPanel::show_amshub(bool show)
+{
+    if (m_amshub_version->IsShown() != show) {
+        m_amshub_img->Show(show);
+        m_amshub_line_above->Show(show);
+        m_amshub_version->Show(show);
+    }
+}
+
+void MachineInfoPanel::createFilaTrackSwitchWidgets(wxBoxSizer* main_left_sizer)
+{
+    m_filatrack_line_above = new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
+    m_filatrack_line_above->SetBackgroundColour(wxColour(206, 206, 206));
+    main_left_sizer->Add(m_filatrack_line_above, 0, wxEXPAND | wxLEFT, FromDIP(40));
+
+    m_filatrack_img = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxSize(FromDIP(200), FromDIP(200)));
+    m_filatrack_img->SetBitmap(m_img_filatrack.bmp());
+
+    auto        panel_filatrack  = new wxPanel(this);
+    wxBoxSizer *content_sizer_h = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *content_sizer_v = new wxBoxSizer(wxVERTICAL);
+
+    m_filatrack_version = new uiDeviceUpdateVersion(panel_filatrack, wxID_ANY);
+
+    content_sizer_h->Add(m_filatrack_version, 0, wxALIGN_CENTER, 0);
+    content_sizer_v->Add(content_sizer_h, 1, wxLEFT, 0);
+
+    panel_filatrack->SetSizer(content_sizer_v);
+
+    m_filatrack_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_filatrack_sizer->Add(m_filatrack_img, 0, wxALIGN_TOP | wxALL, FromDIP(5));
+    m_filatrack_sizer->Add(panel_filatrack, 1, wxEXPAND, 0);
+
+    main_left_sizer->Add(m_filatrack_sizer, 0, wxEXPAND, 0);
+}
+
+void MachineInfoPanel::update_filatrack(MachineObject* obj)
+{
+    if (obj && obj->filatrack_version_info.isValid()) {
+        m_filatrack_version->UpdateInfo(obj->filatrack_version_info);
+        show_filatrack(true);
+    } else {
+        show_filatrack(false);
+    }
+}
+
+void MachineInfoPanel::show_filatrack(bool show)
+{
+    if (m_filatrack_version->IsShown() != show) {
+        m_filatrack_img->Show(show);
+        m_filatrack_line_above->Show(show);
+        m_filatrack_version->Show(show);
+    }
+}
+
+void MachineInfoPanel::show_nozzle_rack(bool show)
+{
+    if (m_nozzle_rack_img->IsShown() != show) {
+        m_nozzle_rack_line_above->Show(show);
+        m_nozzle_rack_update_btn->Show(show);
+        m_nozzle_rack_img->Show(show);
+        m_nozzle_rack_text->Show(show);
+    }
+}
+
+void MachineInfoPanel::show_exhaustfan(bool show)
+{
+    if (m_exhaustfan_version->IsShown() != show) {
+        m_exhaustfan_img->Show(show);
+        m_exhaustfan_line_above->Show(show);
+        m_exhaustfan_version->Show(show);
+    }
+}
+
+
 void MachineInfoPanel::on_sys_color_changed()
 {
     if (m_obj) {
@@ -1170,22 +1550,25 @@ void MachineInfoPanel::on_sys_color_changed()
 
 void MachineInfoPanel::confirm_upgrade(MachineObject* obj)
 {
-    if (obj) {
-        obj->command_upgrade_confirm();
-        obj->upgrade_display_state = MachineObject::UpgradingDisplayState::UpgradingInProgress;
-        obj->upgrade_display_hold_count = HOLD_COUNT_MAX;
+    auto upgrade_ptr = m_obj ? m_obj->GetUpgrade().lock() : nullptr;
+    if (upgrade_ptr) {
+        upgrade_ptr->CtrlUpgradeConfirm();
+
         // enter in progress status first
-        this->show_status(MachineObject::UpgradingDisplayState::UpgradingInProgress);
+        this->show_status((int) DevFirmwareUpgradeState::UpgradingInProgress);
     }
 }
 
 void MachineInfoPanel::upgrade_firmware_internal() {
-    if (!m_obj)
+    auto upgrade_ptr = m_obj ? m_obj->GetUpgrade().lock() : nullptr;
+    if (!upgrade_ptr) {
         return;
+    }
+
     if (panel_type == ptOtaPanel) {
-        m_obj->command_upgrade_firmware(m_ota_info);
+        upgrade_ptr->CtrlUpgradeFirmware(m_ota_info);
     } else if (panel_type == ptAmsPanel) {
-        m_obj->command_upgrade_firmware(m_ams_info);
+        upgrade_ptr->CtrlUpgradeFirmware(m_ams_info);
     } else if (panel_type == ptPushPanel) {
         confirm_upgrade();
     }
@@ -1208,8 +1591,9 @@ void MachineInfoPanel::on_consisitency_upgrade_firmware(wxCommandEvent &event)
     if (confirm_dlg == nullptr) {
         confirm_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Update firmware"));
         confirm_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent& e) {
-            if (m_obj) {
-                m_obj->command_consistency_upgrade_confirm();
+            auto upgrade_ptr = m_obj ? m_obj->GetUpgrade().lock() : nullptr;
+            if (upgrade_ptr) {
+                upgrade_ptr->CtrlUpgradeConsistencyConfirm();
             }
         });
     }
@@ -1222,14 +1606,16 @@ void MachineInfoPanel::on_show_release_note(wxMouseEvent &event)
     DeviceManager *dev = wxGetApp().getDeviceManager();
     if (!dev) return;
 
+    auto upgrade_ptr = m_obj->GetUpgrade().lock();
+    if (!upgrade_ptr) return;
 
     wxString next_version_release_note;
     wxString now_version_release_note;
     std::string version_number            = "";
 
     for (auto iter : m_obj->firmware_list) {
-        if (iter.version == m_obj->ota_new_version_number) {
-            version_number            = m_obj->ota_new_version_number;
+        if (iter.version == upgrade_ptr->GetOtaNewVersion()) {
+            version_number            = upgrade_ptr->GetOtaNewVersion();
             next_version_release_note = wxString::FromUTF8(iter.description);
         }
         if (iter.version == m_obj->get_ota_version()) {
@@ -1239,7 +1625,7 @@ void MachineInfoPanel::on_show_release_note(wxMouseEvent &event)
     }
 
     ReleaseNoteDialog dlg;
-    if (!m_obj->ota_new_version_number.empty()) {
+    if (!upgrade_ptr->GetOtaNewVersion().empty()) {
         dlg.update_release_note(next_version_release_note, version_number);
         dlg.ShowModal();
         return;
@@ -1313,6 +1699,8 @@ void UpgradePanel::update(MachineObject *obj)
         refresh_version_and_firmware(obj);
     }
 
+    auto upgrade_ptr = obj ? obj->GetUpgrade().lock() : nullptr;
+
     Freeze();
     if (m_obj && m_need_update) {
         if (m_obj->is_firmware_info_valid()) {
@@ -1325,20 +1713,21 @@ void UpgradePanel::update(MachineObject *obj)
 
     //force upgrade
     //unlock hint
-    if (m_obj && (m_obj->upgrade_display_state == (int) MachineObject::UpgradingDisplayState::UpgradingFinished) && (last_forced_hint_status != m_obj->upgrade_display_state)) {
-        last_forced_hint_status = m_obj->upgrade_display_state;
+    if (upgrade_ptr && (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingFinished) && (last_forced_hint_status != upgrade_ptr->GetUpgradeState())) {
+        last_forced_hint_status = upgrade_ptr->GetUpgradeState();
         m_show_forced_hint = true;
     }
+
     if (m_obj && m_show_forced_hint) {
-        if (m_obj->upgrade_force_upgrade) {
+        auto upgrade_ptr = m_obj->GetUpgrade().lock();
+        if (upgrade_ptr && upgrade_ptr->IsUpgradeForceUpgrade()) {
             m_show_forced_hint = false;   //lock hint
             if (force_dlg == nullptr) {
                 force_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Update firmware"), SecondaryCheckDialog::ButtonStyle::CONFIRM_AND_CANCEL, wxDefaultPosition, wxDefaultSize);
                 force_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent& e) {
-                    if (m_obj) {
-                        m_obj->command_upgrade_confirm();
-                        m_obj->upgrade_display_state = MachineObject::UpgradingDisplayState::UpgradingInProgress;
-                        m_obj->upgrade_display_hold_count = HOLD_COUNT_MAX;
+                    auto upgrade_ptr = m_obj ? m_obj->GetUpgrade().lock() : nullptr;
+                    if (upgrade_ptr) {
+                        upgrade_ptr->CtrlUpgradeConfirm();
                     }
                 });
             }
@@ -1350,18 +1739,21 @@ void UpgradePanel::update(MachineObject *obj)
     }
 
     //consistency upgrade
-    if (m_obj && (m_obj->upgrade_display_state == (int) MachineObject::UpgradingDisplayState::UpgradingFinished) && (last_consistency_hint_status != m_obj->upgrade_display_state)) {
-        last_consistency_hint_status = m_obj->upgrade_display_state;
+    if (upgrade_ptr && (upgrade_ptr->GetUpgradeState() == DevFirmwareUpgradeState::UpgradingFinished) && (last_consistency_hint_status != upgrade_ptr->GetUpgradeState())) {
+        last_consistency_hint_status = upgrade_ptr->GetUpgradeState();
         m_show_consistency_hint = true;
     }
+
     if (m_obj && m_show_consistency_hint) {
-        if (m_obj->upgrade_consistency_request) {
+        auto upgrade_ptr = m_obj->GetUpgrade().lock();
+        if (upgrade_ptr && upgrade_ptr->IsUpgradeConsistencyRequest()) {
             m_show_consistency_hint = false;
             if (consistency_dlg == nullptr) {
                 consistency_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Update firmware"), SecondaryCheckDialog::ButtonStyle::CONFIRM_AND_CANCEL, wxDefaultPosition, wxDefaultSize);
                 consistency_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent& e) {
-                    if (m_obj) {
-                        m_obj->command_consistency_upgrade_confirm();
+                    auto upgrade_ptr = m_obj ? m_obj->GetUpgrade().lock() : nullptr;
+                    if (upgrade_ptr) {
+                        upgrade_ptr->CtrlUpgradeConsistencyConfirm();
                     }
                 });
             }
@@ -1415,7 +1807,7 @@ bool UpgradePanel::Show(bool show)
     if (show) {
         DeviceManager* dev = wxGetApp().getDeviceManager();
         if (dev) {
-            MachineObject* obj = dev->get_default_machine();
+            MachineObject* obj = dev->get_selected_machine();
             refresh_version_and_firmware(obj);
         }
     }
@@ -1436,6 +1828,10 @@ bool UpgradePanel::Show(bool show)
      ams_sizer->AddGrowableCol(1);
      ams_sizer->SetFlexibleDirection(wxHORIZONTAL);
      ams_sizer->SetNonFlexibleGrowMode(wxFLEX_GROWMODE_SPECIFIED);
+
+     m_staticText_ams_model_id = new wxStaticText(this, wxID_ANY, _L("Model:"), wxDefaultPosition, wxDefaultSize, 0);
+     m_staticText_ams_model_id->Wrap(-1);
+     m_staticText_ams_model_id->SetFont(Label::Head_14);
 
      m_staticText_ams = new wxStaticText(this, wxID_ANY, "-", wxDefaultPosition, wxDefaultSize, 0);
      m_staticText_ams->SetForegroundColour("#262E30");
@@ -1479,8 +1875,8 @@ bool UpgradePanel::Show(bool show)
      content_info->Add(m_staticText_ams_ver_val, 0, wxALL | wxEXPAND, FromDIP(5));
      content_info->Add(m_staticText_beta_version, 0, wxALL | wxEXPAND, FromDIP(5));
 
-     ams_sizer->Add(m_staticText_ams, 0, wxALIGN_RIGHT | wxALL, FromDIP(5));
-     ams_sizer->Add(0, 0, 1, wxEXPAND, 5);
+     ams_sizer->Add(m_staticText_ams_model_id, 0, wxALIGN_RIGHT | wxALL, FromDIP(5));
+     ams_sizer->Add(m_staticText_ams, 0,  wxALL, FromDIP(5));
      ams_sizer->Add(m_staticText_ams_sn, 0, wxALIGN_RIGHT | wxALL, FromDIP(5));
      ams_sizer->Add(m_staticText_ams_sn_val, 0, wxALL | wxEXPAND, FromDIP(5));
      ams_sizer->Add(m_ams_ver_sizer, 1, wxEXPAND, FromDIP(5));
@@ -1519,12 +1915,16 @@ bool UpgradePanel::Show(bool show)
      ext_sizer->SetFlexibleDirection(wxHORIZONTAL);
      ext_sizer->SetNonFlexibleGrowMode(wxFLEX_GROWMODE_SPECIFIED);
 
-     auto title_sizer = new wxBoxSizer(wxHORIZONTAL);
-     m_staticText_ext = new wxStaticText(this, wxID_ANY, _L("Extension Board"), wxDefaultPosition, wxDefaultSize, 0);
+
+     m_staticText_ext = new wxStaticText(this, wxID_ANY, _L("Model:"), wxDefaultPosition, wxDefaultSize, 0);
      m_staticText_ext->SetForegroundColour("#262E30");
-     m_staticText_ext->SetFont(Label::Head_14);
      m_staticText_ext->Wrap(-1);
-     title_sizer->Add(m_staticText_ext, 0, wxALL, FromDIP(5));
+     m_staticText_ext->SetFont(Label::Head_14);
+
+     m_staticText_ext_val = new wxStaticText(this, wxID_ANY, _L("Extension Board"), wxDefaultPosition, wxDefaultSize, 0);
+     m_staticText_ext_val->SetForegroundColour("#262E30");
+     m_staticText_ext_val->SetFont(Label::Head_14);
+     m_staticText_ext_val->Wrap(-1);
 
      auto m_staticText_ext_sn = new wxStaticText(this, wxID_ANY, _L("Serial:"), wxDefaultPosition, wxDefaultSize, 0);
      m_staticText_ext_sn->SetForegroundColour("#262E30");
@@ -1552,13 +1952,14 @@ bool UpgradePanel::Show(bool show)
      m_staticText_ext_ver_val->SetForegroundColour("#262E30");
      m_staticText_ext_ver_val->Wrap(-1);
 
+     ext_sizer->Add(m_staticText_ext, 0, wxALIGN_RIGHT | wxALL, FromDIP(5));
+     ext_sizer->Add(m_staticText_ext_val, 0, wxALL | wxEXPAND, FromDIP(5));
      ext_sizer->Add(m_staticText_ext_sn, 0, wxALIGN_RIGHT | wxALL, FromDIP(5));
      ext_sizer->Add(m_staticText_ext_sn_val, 0, wxALL | wxEXPAND, FromDIP(5));
      ext_sizer->Add(m_ext_ver_sizer, 1, wxEXPAND, FromDIP(5));
      ext_sizer->Add(m_staticText_ext_ver_val, 0, wxALL | wxEXPAND, FromDIP(5));
      ext_sizer->Add(0, 0, 1, wxEXPAND, 0);
 
-     top_sizer->Add(title_sizer);
      top_sizer->Add(ext_sizer);
      SetSizer(top_sizer);
      Layout();
@@ -1584,6 +1985,20 @@ bool UpgradePanel::Show(bool show)
      : AmsPanel(parent, id, pos, size, style)
  {
 
+ }
+
+
+
+ // removed duplicate update_nozzle_rack (defined earlier)
+
+ void MachineInfoPanel::on_nozzle_rack_update(wxCommandEvent &event)
+ {
+     if (!m_obj || !m_obj->GetNozzleSystem()) return;
+     auto rack = m_obj->GetNozzleSystem()->GetNozzleRack();
+     if (!rack) return;
+
+     wgtDeviceNozzleRackUpgradeDlg dlg(this, rack);
+     dlg.ShowModal();
  }
 
 }

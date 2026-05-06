@@ -40,7 +40,10 @@
 #include "ParamsPanel.hpp"
 #include "Widgets/RoundedRectangle.hpp"
 #include "Widgets/TextInput.hpp"
+#include "Widgets/SwitchButton.hpp"
 #include "UnsavedChangesDialog.hpp"
+#include "DeviceCore/DevDefs.h"
+#include "DeviceCore/DevNozzleSystem.h"
 
 class TabCtrl;
 class ComboBox;
@@ -54,6 +57,7 @@ namespace GUI {
 
 class TabPresetComboBox;
 class OG_CustomCtrl;
+//extern std::set<std::string> filament_options_with_variant;
 
 // Single Tab page containing a{ vsizer } of{ optgroups }
 // package Slic3r::GUI::Tab::Page;
@@ -246,6 +250,7 @@ protected:
     std::vector<Preset::Type>	m_dependent_tabs;
 	enum OptStatus { osSystemValue = 1, osInitValue = 2 };
 	std::map<std::string, int>	m_options_list;
+    std::map<std::string, int> m_all_extruder_options_status;
 	int							m_opt_status_value = 0;
 
 	bool				m_is_modified_values{ false };
@@ -278,7 +283,7 @@ protected:
     std::vector<std::string> m_cache_options;
 
 
-	bool				m_page_switch_running = false;
+    bool				m_page_switch_running = false;
 	bool				m_page_switch_planned = false;
 
     bool				m_is_timelapse_wipe_tower_already_prompted = false;
@@ -303,9 +308,15 @@ public:
 
     SwitchButton *m_mode_view = nullptr;
     wxSizer *       m_variant_sizer   = nullptr;
-    SwitchButton *  m_extruder_switch = nullptr;
+    MultiSwitchButton *  m_extruder_switch = nullptr;
+    MultiSwitchButton *  m_variant_combo   = nullptr;
+    wxSizer *       m_nozzle_status_sizer = nullptr;
+    wxStaticBitmap * m_wiki_bmp  = nullptr;
+	wxStaticText *  m_wiki_label = nullptr;
     ScalableButton *m_extruder_sync   = nullptr;
-    ComboBox *      m_variant_combo   = nullptr;
+	wxPanel *       m_extruder_sync_box  = nullptr;
+    std::vector<NozzleVolumeType> m_actual_nozzle_volumes;
+    std::unordered_map<std::string, int> m_multi_variant_status;
 
 public:
 	// BBS
@@ -357,10 +368,14 @@ public:
 	void		decorate();
 	void		update_changed_ui();
 	void		get_sys_and_mod_flags(const std::string& opt_key, bool& sys_page, bool& modified_page);
-	void		update_changed_tree_ui();
+    void        update_changed_tree_ui();
 	void		update_undo_buttons();
+    void        update_extruder_switch_colors();
+    void        update_all_extruder_options_status();
+    void        check_extruder_options_status(int index, bool &sys_extruder, bool &modified_extruder, const std::vector<PageShp>& pages_to_check);
+    bool        disable_arc_fitting();
 
-	void		on_roll_back_value(const bool to_sys = false);
+    void		on_roll_back_value(const bool to_sys = false);
 
 	PageShp		add_options_page(const wxString& title, const std::string& icon, bool is_extruder_pages = false);
 	static wxString translate_category(const wxString& title, Preset::Type preset_type);
@@ -392,6 +407,7 @@ public:
 	bool			current_preset_is_dirty() const;
 	bool			saved_preset_is_dirty() const;
 	void            update_saved_preset_from_current_preset();
+    void            update_pages_with_multi_variant();
 
 	DynamicPrintConfig*	get_config() { return m_config; }
     PresetCollection *  get_presets() { return m_presets; }
@@ -404,6 +420,12 @@ public:
     void			apply_searcher();
 	void			cache_config_diff(const std::vector<std::string>& selected_options);
 	void			apply_config_from_cache();
+
+private:
+    // when transfer modified options to a new printer, we may need do some work here
+    void remap_variant_cache();
+
+public:
     void            show_timelapse_warning_dialog();
 
 	const std::map<wxString, std::string>& get_category_icon_map() { return m_category_icon; }
@@ -422,6 +444,18 @@ public:
     void        update_extruder_variants(int extruder_id = -1, bool reload = true);
     void        switch_excluder(int extruder_id = -1, bool reload = true);
     void        sync_excluder();
+	void        update_nozzle_status_display();
+	void        parse_extruder_selection(int selection, int &extruder_id, NozzleVolumeType &nozzle_type);
+    int         calculate_selection_index_for_extruder(int extruder_id, NozzleVolumeType nozzle_type);
+	bool        get_extruder_sync_enable_state(int extruder_id);
+	int         get_current_active_extruder();
+    void        show_wiki();
+
+	std::vector<wxString>  generate_extruder_options();
+    std::vector<DevNozzle> collect_nozzles(int extruder_id, ExtruderType ext_type, NozzleFlowType flow_type, bool& connected);
+    NozzleVolumeType       get_actual_nozzle_volume_type(int extruder_id);
+    NozzleFlowType         get_actual_nozzle_flow_type(int selection);
+    ExtruderType           get_actual_extruder_type(int selection);
 
 protected:
 	void			create_line_with_widget(ConfigOptionsGroup* optgroup, const std::string& opt_key, const std::string& path, widget_t widget);
@@ -477,6 +511,9 @@ public:
 
 	bool has_model_config() const { return !m_object_configs.empty(); }
 
+	// 获取对象配置映射，用于支撑参数推荐等场景
+	const std::map<ObjectBase *, ModelConfig *>& get_object_configs() const { return m_object_configs; }
+
 	void update_model_config();
 
 	virtual void reset_model_config();
@@ -513,6 +550,8 @@ public:
 	~TabPrintPlate() {}
 	void build() override;
 	void reset_model_config() override;
+	void update_bed_type_list();
+    void update_mixed_filament_seq_state();
 	int show_spiral_mode_settings_dialog(bool is_object_config) { return m_config_manipulation.show_spiral_mode_settings_dialog(is_object_config); }
 
 protected:
@@ -585,15 +624,17 @@ class TabPrinter : public Tab
 private:
 	bool		m_has_single_extruder_MM_page = false;
 	bool		m_use_silent_mode = false;
-    bool        m_supports_travel_acceleration = false;
 	void		append_option_line(ConfigOptionsGroupShp optgroup, const std::string opt_key);
 	bool		m_rebuild_kinematics_page = false;
 
 	ogStaticText*	m_fff_print_host_upload_description_line {nullptr};
 	ogStaticText*	m_sla_print_host_upload_description_line {nullptr};
 
-    std::vector<PageShp>			m_pages_fff;
-    std::vector<PageShp>			m_pages_sla;
+    std::vector<PageShp> m_pages_fff;
+    std::vector<PageShp> m_pages_sla;
+    std::vector<int> 	 m_extruder_type;
+    std::string          m_base_preset_name;
+    std::string          m_base_preset_model;
 
 public:
 	ScalableButton*	m_reset_to_filament_color = nullptr;
@@ -603,7 +644,7 @@ public:
 	size_t		m_initial_extruders_count;
 	size_t		m_sys_extruders_count;
 	size_t		m_cache_extruder_count = 0;
-	std::string m_base_preset_name;
+	std::vector<std::string> m_extruder_variant_list;
 
     PrinterTechnology               m_printer_technology = ptFFF;
 
@@ -635,7 +676,7 @@ public:
 
 	wxSizer*	create_bed_shape_widget(wxWindow* parent);
 	void		cache_extruder_cnt();
-	bool		apply_extruder_cnt_from_cache();
+    bool        apply_extruder_cnt_from_cache();
 };
 
 class TabSLAMaterial : public Tab

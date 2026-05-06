@@ -1,4 +1,4 @@
-#ifndef NOFITPOLY_HPP
+﻿#ifndef NOFITPOLY_HPP
 #define NOFITPOLY_HPP
 
 #include <cassert>
@@ -258,6 +258,11 @@ template<class RawShape> class EdgeCache {
     inline Vertex coords(const ContourCache& cache, double distance) const {
         assert(distance >= .0 && distance <= 1.0);
         if (cache.distances.empty() || cache.emap.empty()) return Vertex{};
+        // Zero-perimeter contour (all edges collapsed to one point):
+        // angleToXaxis() below would be atan2(0,0) = NaN and propagate
+        // into INT32_MIN UB. The only well-defined point on such a
+        // "circumference" is that single point itself.
+        if (cache.full_distance <= 0.0) return cache.emap.front().first();
         if (distance > 1.0) distance = std::fmod(distance, 1.0);
 
         // distance is from 0.0 to 1.0, we scale it up to the full length of
@@ -639,8 +644,44 @@ private:
         });
 
         RawShape innerNfp = nfpInnerRectBed(bed, trsh.transformedShape()).first;
-        Shapes finalNFP = nfp::subtract({ innerNfp }, nfps);
-        return finalNFP;
+        if (innerNfp.empty()) {
+            return {};
+        }
+
+        // Degenerate inner NFP: rotated item's bbox matches the bed
+        // inner rect on one or both axes. Treat point and segment
+        // collapse separately so the result fed to EdgeCache never
+        // has a zero-length edge (which would yield atan2(0,0) -> NaN
+        // -> INT32_MIN UB and the ~21km fly-away placement).
+        if (innerNfp.area() == 0) {
+            auto innerBB = sl::boundingBox(innerNfp);
+            auto minCorner = innerBB.minCorner();
+            auto maxCorner = innerBB.maxCorner();
+
+            // NFP collapsed to a single point.
+            if (getX(minCorner) == getX(maxCorner) && getY(minCorner) == getY(maxCorner)) {
+                for (const RawShape& nfp : nfps) {
+                    if (sl::isInside(minCorner, nfp)) return {};
+                }
+                return { innerNfp };
+            }
+
+            // NFP collapsed to an axis-aligned segment.
+            Slic3r::Polylines lines = Slic3r::diff_pl(
+                Slic3r::Polylines{ Slic3r::Polyline(minCorner, maxCorner) }, nfps);
+            Shapes NFP;
+            NFP.reserve(lines.size());
+            for (Slic3r::Polyline& line : lines) {
+                if (line.points.size() < 2) continue;
+                if (line.points.front() == line.points.back()) continue;
+                Slic3r::ExPolygon expoly;
+                expoly.contour.points = std::move(line.points);
+                NFP.push_back(std::move(expoly));
+            }
+            return NFP;
+        }
+
+        return nfp::subtract({ innerNfp }, nfps);
     }
 
     Shapes calcnfp(const RawShape &sliding, const Shapes &stationarys, const Box &bed, Lvl<nfp::NfpLevel::CONVEX_ONLY>)
@@ -657,6 +698,37 @@ private:
         });
 
         RawShape innerNfp = nfpInnerRectBed(bed, sliding).first;
+        if (innerNfp.empty()) {
+            return {};
+        }
+
+        // See the Item-based overload above for the degeneracy rationale.
+        if (innerNfp.area() == 0) {
+            auto innerBB = sl::boundingBox(innerNfp);
+            auto minCorner = innerBB.minCorner();
+            auto maxCorner = innerBB.maxCorner();
+
+            if (getX(minCorner) == getX(maxCorner) && getY(minCorner) == getY(maxCorner)) {
+                for (const RawShape& nfp : nfps) {
+                    if (sl::isInside(minCorner, nfp)) return {};
+                }
+                return { innerNfp };
+            }
+
+            Slic3r::Polylines lines = Slic3r::diff_pl(
+                Slic3r::Polylines{ Slic3r::Polyline(minCorner, maxCorner) }, nfps);
+            Shapes NFP;
+            NFP.reserve(lines.size());
+            for (Slic3r::Polyline& line : lines) {
+                if (line.points.size() < 2) continue;
+                if (line.points.front() == line.points.back()) continue;
+                Slic3r::ExPolygon expoly;
+                expoly.contour.points = std::move(line.points);
+                NFP.push_back(std::move(expoly));
+            }
+            return NFP;
+        }
+
         return nfp::subtract({innerNfp}, nfps);
     }
 
@@ -719,8 +791,10 @@ private:
 
         auto initial_tr = item.translation();
         auto initial_rot = item.rotation();
+        auto initial_infl = item.inflation();
         Vertex final_tr = {0, 0};
         Radians final_rot = initial_rot;
+        Coord   final_infl  = item.inflation();
         Shapes nfps;
 
         auto& bin = bin_;
@@ -775,53 +849,11 @@ private:
                                      .str());
         }
 
-        bool first_object = std::all_of(items_.begin(), items_.end(), [&](const Item &rawShape) { return rawShape.is_virt_object && !rawShape.is_wipe_tower; });
-
-        if (first_object) {
-            setInitialPosition(item);
-            auto best_tr = item.translation();
-            auto best_rot = item.rotation();
-            best_overfit = std::numeric_limits<double>::max();
-
-            // try normal inflation first, then 0 inflation if not fit. See STUDIO-5566.
-            // Note for by-object printing, bed is expanded by -config_.bed_shrink.x().
-            Coord inflation_back = item.inflation();
-            Coord inflations[2]={inflation_back, 0};
-            for (size_t i = 0; i < 2; i++) {
-                item.inflation(inflations[i]);
-                for (auto rot : item.allowed_rotations) {
-                    item.translation(initial_tr);
-                    item.rotation(initial_rot + rot);
-                    setInitialPosition(item);
-                    if (!overlapWithVirtObject(item, binbb)) {
-                        double of = overfit(item.transformedShape(), bin_);
-                        if (of < best_overfit) {
-                            best_overfit = of;
-                            best_tr      = item.translation();
-                            best_rot     = item.rotation();
-                            if (best_overfit <= 0) {
-                                config_.progressFunc("First object " + item.name + " can fit with rot=" + std::to_string(rot));
-                                break;
-                            }
-                        }
-                    }
-                }
-                can_pack = best_overfit <= 0;
-                if(can_pack) break;
-            }
-            item.inflation(inflation_back);
-
-            if (can_pack)
-                global_score = 0.2;
-            item.rotation(best_rot);
-            item.translation(best_tr);
-        }
-        if (can_pack == false) {
+        {
 
             Pile merged_pile = merged_pile_;
-
-            for(auto rot : item.allowed_rotations) {
-
+            for (auto [rot, infl] : item.allowed_rotations) {
+                item.inflation(infl);
                 item.translation(initial_tr);
                 item.rotation(initial_rot + rot);
                 item.boundingBox(); // fill the bb cache
@@ -829,9 +861,11 @@ private:
                 // place the new item outside of the print bed to make sure
                 // it is disjunct from the current merged pile
                 placeOutsideOfBin(item);
-
                 nfps = calcnfp(item, binbb, Lvl<MaxNfpLevel::value>());
 
+                if (nfps.empty()) {
+                    continue;
+                }
 
                 auto iv = item.referenceVertex();
 
@@ -858,27 +892,6 @@ private:
                 {
                     return opt.hidx < 0? ecache[opt.nfpidx].coords(opt.relpos) :
                             ecache[opt.nfpidx].coords(opt.hidx, opt.relpos);
-                };
-
-                auto alignment = config_.alignment;
-
-                auto boundaryCheck = [alignment, &merged_pile, &getNfpPoint,
-                        &item, &bin, &iv, &startpos] (const Optimum& o)
-                {
-                    auto v = getNfpPoint(o);
-                    auto d = (v - iv) + startpos;
-                    item.translation(d);
-
-                    merged_pile.emplace_back(item.transformedShape());
-                    auto chull = sl::convexHull(merged_pile);
-                    merged_pile.pop_back();
-
-                    double miss = 0;
-                    if(alignment == Config::Alignment::DONT_ALIGN)
-                       miss = sl::isInside(chull, bin) ? -1.0 : 1.0;
-                    else miss = overfit(chull, bin);
-
-                    return miss;
                 };
 
                 Optimum optimum(0, 0);
@@ -929,23 +942,16 @@ private:
                         }
                     }, policy);
 
-                    auto resultcomp =
-                            []( const OptResult& r1, const OptResult& r2 ) {
+                    auto resultcomp = []( const OptResult& r1, const OptResult& r2 ) {
                         return r1.score < r2.score;
                     };
 
-                    auto mr = *std::min_element(results.begin(), results.end(),
-                                                resultcomp);
+                    auto mr = *std::min_element(results.begin(), results.end(), resultcomp);
 
                     if(mr.score < best_score) {
                         Optimum o(std::get<0>(mr.optimum), ch, -1);
-                        double miss = boundaryCheck(o);
-                        if(miss <= 0) {
-                            best_score = mr.score;
-                            optimum = o;
-                        } else {
-                            best_overfit = std::min(miss, best_overfit);
-                        }
+                        best_score = mr.score;
+                        optimum = o;
                     }
 
                     for(unsigned hidx = 0; hidx < cache.holeCount(); ++hidx) {
@@ -981,20 +987,12 @@ private:
                             }
                         }, policy);
 
-                        auto hmr = *std::min_element(results.begin(),
-                                                    results.end(),
-                                                    resultcomp);
+                        auto hmr = *std::min_element(results.begin(), results.end(), resultcomp);
 
                         if(hmr.score < best_score) {
-                            Optimum o(std::get<0>(hmr.optimum),
-                                      ch, hidx);
-                            double miss = boundaryCheck(o);
-                            if(miss <= 0.0) {
-                                best_score = hmr.score;
-                                optimum = o;
-                            } else {
-                                best_overfit = std::min(miss, best_overfit);
-                            }
+                            Optimum o(std::get<0>(hmr.optimum), ch, hidx);
+                            best_score = hmr.score;
+                            optimum = o;
                         }
                     }
                 }
@@ -1003,24 +1001,28 @@ private:
                     auto d = (getNfpPoint(optimum) - iv) + startpos;
                     final_tr = d;
                     final_rot = initial_rot + rot;
+                    final_infl   = infl;
                     can_pack = true;
                     global_score = best_score;
-                    break;
                 }
             }
-
-            item.translation(final_tr);
-            item.rotation(final_rot);
         }
 
         if (config_.save_svg) saveSVG(binbb, nfps, item, global_score, can_pack);
 
         if(can_pack) {
+            if (initial_infl != item.inflation()) {
+                item.inflation(initial_infl);
+            }
+            item.translation(final_tr);
+            item.rotation(final_rot);
             ret = PackResult(item);
             ret.score_ = global_score;
-            //merged_pile_ = nfp::merge(merged_pile_, item.transformedShape());
         } else {
-            ret = PackResult(best_overfit);
+            item.inflation(initial_infl);
+            item.translation(initial_tr);
+            item.rotation(initial_rot);
+            ret = PackResult(std::numeric_limits<double>::max());
         }
 
         return ret;
@@ -1038,6 +1040,7 @@ private:
         auto    initial_rot = item.rotation();
         Vertex  final_tr    = initial_tr;
         Radians final_rot   = initial_rot;
+        Coord   final_infl  = item.inflation();
         Shapes  nfps;
 
         auto   binbb  = sl::boundingBox(bin_);
@@ -1047,9 +1050,10 @@ private:
                                   unscale_(it.get().translation()[1]) % plateID())
                                      .str());
         }
-       
+
         {
-            for (auto rot : item.allowed_rotations) {
+            for (auto [rot,infl] : item.allowed_rotations) {
+                item.inflation(infl);
                 item.translation(initial_tr);
                 item.rotation(initial_rot + rot);
 
@@ -1057,11 +1061,13 @@ private:
                     can_pack     = true;
                     final_tr     = initial_tr;
                     final_rot    = initial_rot + rot;
+                    final_infl   = infl;
                     global_score = 0.3;
                     break;
                 }
             }
 
+            item.inflation(final_infl);
             item.translation(final_tr);
             item.rotation(final_rot);
         }
@@ -1096,9 +1102,9 @@ private:
         std::stringstream ss;
         ss.setf(std::ios::fixed | std::ios::showpoint);
         ss.precision(1);
-        ss << "t=" << round(item.translation().x() / 1e6) << ","
-           << round(item.translation().y() / 1e6)
-           //<< "-rot=" << round(item.rotation().toDegrees())
+        ss << "t=" << round(unscale_( item.translation().x() )) << ","
+           << round(unscale_(item.translation().y()))
+           << "-rot=" << round(item.rotation())
            << "-sco=" << round(global_score);
         svgwriter.draw_text(20, 20, ss.str(), "blue", 10);
         ss.str("");

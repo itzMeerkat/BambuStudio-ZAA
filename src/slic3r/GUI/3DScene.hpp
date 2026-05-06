@@ -332,6 +332,8 @@ protected:
     Geometry::Transformation m_volume_transformation;
     // BBS
     Vec3d m_offset_to_assembly{ 0.0, 0.0, 0.0 };
+    // Origin mesh or vertice render flag//true mean mesh render//false mean vertice render
+    bool m_origin_mesh_or_vertice_render = true;
 
     // Shift in z required by sla supports+pad
     double        m_sla_shift_z;
@@ -591,7 +593,8 @@ public:
                         const std::vector<std::array<float, 4>>& colors,
                         Model &            model,
                         bool               with_outline = false,
-                        const std::array<float, 4> &body_color = {1.0f, 1.0f, 1.0f, 1.0f} ) const;
+                        const std::array<float, 4> &body_color = {1.0f, 1.0f, 1.0f, 1.0f},
+                        bool               disable_mmu_colors = false ) const;
 
     //BBS: add simple render function for thumbnail
     void simple_render(const std::shared_ptr<GLShaderProgram>& shader, ModelObjectPtrs& model_objects, std::vector<std::array<float, 4>>& extruder_colors,bool ban_light =false) const;
@@ -607,6 +610,12 @@ public:
     bool                is_sinking() const;
     bool                is_below_printbed() const;
     void                render_sinking_contours(const GUI::Camera &camera,Model& model);
+
+    // Origin mesh or vertice render control
+    void set_origin_mesh_render_type(bool is_mesh){
+        m_origin_mesh_or_vertice_render = is_mesh;
+    }
+    bool get_origin_mesh_or_vertice_render() {return m_origin_mesh_or_vertice_render;}
 
     // Return an estimate of the memory consumed by this class.
     size_t 				cpu_memory_used() const {
@@ -626,7 +635,8 @@ public:
                 const std::vector<std::array<float, 4>> & colors,
                 Model &                                  model,
                 bool                        with_outline = false,
-                const std::array<float, 4> & body_color  = {1.0f, 1.0f, 1.0f, 1.0f}) const override;
+                const std::array<float, 4> & body_color  = {1.0f, 1.0f, 1.0f, 1.0f},
+                bool                        disable_mmu_colors = false) const override;
 
     std::vector<GLIndexedVertexArray> iva_per_colors;
     bool                              IsTransparent();
@@ -669,10 +679,19 @@ private:
     PrintVolume m_render_volume;
 
     // z range for clipping in shaders
-    float m_z_range[2];
+    std::array<float, 2> m_z_range;
 
     // plane coeffs for clipping in shaders
-    float m_clipping_plane[4];
+    std::array<float, 4> m_clipping_plane;
+    // plane coeffs for render volumes with different colors in shaders
+    // used by cut gizmo
+    std::array<float, 4>    m_color_clip_plane;
+    bool                     m_use_color_clip_plane{false};
+    std::array<ColorRGBA, 2> m_color_clip_plane_colors{ColorRGBA::RED(), ColorRGBA::BLUE()};
+
+    // Volume-based color override for gizmos (e.g., mesh boolean)
+    bool m_use_volume_color_override{false};
+    std::unordered_map<unsigned int, std::array<float, 4>> m_volume_color_overrides;
 
     struct Slope
     {
@@ -782,6 +801,40 @@ public:
         m_clipping_plane[1] = coeffs[1];
         m_clipping_plane[2] = coeffs[2];
         m_clipping_plane[3] = coeffs[3];
+    }
+
+    const std::array<float, 2> & get_z_range() const { return m_z_range; }
+    const std::array<float, 4> &get_clipping_plane() const { return m_clipping_plane; }
+
+    void set_use_color_clip_plane(bool use) { m_use_color_clip_plane = use; }
+    void set_color_clip_plane(const Vec3d &cp_normal, double offset)
+    {
+        for (int i = 0; i < 3; ++i) m_color_clip_plane[i] = -cp_normal[i];
+        m_color_clip_plane[3] = offset;
+    }
+    void set_color_clip_plane_colors(const std::array<ColorRGBA, 2> &colors) { m_color_clip_plane_colors = colors; }
+
+    // Volume color override methods (similar to color_clip_plane methods)
+    void set_use_volume_color_override(bool use) { m_use_volume_color_override = use; }
+    void set_volume_color_override(unsigned int volume_idx, const std::array<float, 4>& color) {
+        m_volume_color_overrides[volume_idx] = color;
+    }
+    void set_volumes_color_override(const std::vector<unsigned int>& volume_indices, const std::array<float, 4>& color) {
+        for (unsigned int idx : volume_indices) {
+            m_volume_color_overrides[idx] = color;
+        }
+    }
+    void clear_volume_color_override(unsigned int volume_idx) {
+        m_volume_color_overrides.erase(volume_idx);
+    }
+    void clear_all_volume_color_overrides() {
+        m_volume_color_overrides.clear();
+        m_use_volume_color_override = false;
+    }
+    const std::array<float, 4>& get_volume_render_color(unsigned int volume_idx, const std::array<float, 4>& default_color) const {
+        if (!m_use_volume_color_override) return default_color;
+        auto it = m_volume_color_overrides.find(volume_idx);
+        return (it != m_volume_color_overrides.end()) ? it->second : default_color;
     }
 
     bool is_slope_GlobalActive() const { return m_slope.isGlobalActive; }

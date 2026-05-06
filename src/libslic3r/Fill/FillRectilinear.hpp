@@ -133,6 +133,8 @@ public:
     void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) override;
     bool is_self_crossing() override { return false; }
 
+    float gap_compensation_ratio{0.0};
+
 protected:
     Fill* clone() const override { return new FillMonotonicLineWGapFill(*this); };
     bool no_sort() const override { return true; }
@@ -165,7 +167,8 @@ public:
     Fill *clone() const override { return new FillLockedZag(*this); }
     ~FillLockedZag() override = default;
     LockRegionParam lock_param;
-
+    InfillPattern   skin_pattern     = InfillPattern(0);
+    InfillPattern   skeleton_pattern = InfillPattern(0);
     void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) override;
 
     bool has_consistent_pattern() const override { return true; }
@@ -173,6 +176,26 @@ public:
     void fill_surface_locked_zag(const Surface *                          surface,
                                   const FillParams &                       params,
                                   std::vector<std::pair<Polylines, Flow>> &multi_width_polyline);
+    void      get_skin_and_skeleton_area(ExPolygons &skin, ExPolygons &skeleton, const Surface &surface);
+    Polylines generate_skeleton_pattern(FillParams params, Surface surface, const ExPolygons &skeleton);
+    Polylines generate_skin_pattern(FillParams params, Surface surface, const ExPolygons &skin);
+
+    void set_skin_and_skeleton_pattern(const InfillPattern &skin_pattern, const InfillPattern &skeleton_pattern){
+        this->skin_pattern = skin_pattern;
+        this->skeleton_pattern = skeleton_pattern;
+    };
+};
+
+class Fill2DLattice : public FillRectilinear
+{
+public:
+    Fill *clone() const override { return new Fill2DLattice(*this); }
+    ~Fill2DLattice() override = default;
+    Polylines fill_surface(const Surface *surface, const FillParams &params) override;
+
+protected:
+    // The grid fill will keep the angle constant between the layers, see the implementation of Slic3r::Fill.
+    float _layer_angle(size_t idx) const override { return 0.f; }
 };
 
 Points sample_grid_pattern(const ExPolygon &expolygon, coord_t spacing, const BoundingBox &global_bounding_box);

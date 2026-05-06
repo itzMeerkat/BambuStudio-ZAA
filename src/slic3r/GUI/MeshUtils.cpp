@@ -46,23 +46,37 @@ void MeshClipper::set_limiting_plane(const ClippingPlane& plane)
     }
 }
 
-void MeshClipper::set_mesh(const TriangleMesh& mesh)
+void MeshClipper::set_mesh(const indexed_triangle_set &mesh)
 {
-    if (m_mesh != &mesh) {
+    if (m_mesh.get() != &mesh) {
         m_mesh = &mesh;
-        reset();
+        m_result.reset();
     }
 }
 
-void MeshClipper::set_negative_mesh(const TriangleMesh& mesh)
+void MeshClipper::set_mesh(AnyPtr<const indexed_triangle_set> &&ptr)
 {
-    if (m_negative_mesh != &mesh) {
-        m_negative_mesh = &mesh;
-        reset();
+    if (m_mesh.get() != ptr.get()) {
+        m_mesh = std::move(ptr);
+        m_result.reset();
     }
 }
 
+void MeshClipper::set_negative_mesh(const indexed_triangle_set &mesh)
+{
+    if (m_negative_mesh.get() != &mesh) {
+        m_negative_mesh = &mesh;
+        m_result.reset();
+    }
+}
 
+void MeshClipper::set_negative_mesh(AnyPtr<const indexed_triangle_set> &&ptr)
+{
+    if (m_negative_mesh.get() != ptr.get()) {
+        m_negative_mesh = std::move(ptr);
+        m_result.reset();
+    }
+}
 
 void MeshClipper::set_transformation(const Geometry::Transformation& trafo)
 {
@@ -208,10 +222,10 @@ void MeshClipper::recalculate_triangles()
 
     // if (m_csgmesh.empty()) {
     if (m_mesh) {
-        expolys = union_ex(slice_mesh(m_mesh->its, height_mesh, slicing_params));
+        expolys = union_ex(slice_mesh(*m_mesh, height_mesh, slicing_params));
     }
     if (m_negative_mesh && !m_negative_mesh->empty()) {
-        const ExPolygons neg_expolys = union_ex(slice_mesh(m_negative_mesh->its, height_mesh, slicing_params));
+        const ExPolygons neg_expolys = union_ex(slice_mesh(*m_negative_mesh, height_mesh, slicing_params));
         expolys                      = diff_ex(expolys, neg_expolys);
     }
 
@@ -243,10 +257,11 @@ void MeshClipper::recalculate_triangles()
             pt.x() = -plane_offset / normal_old.x();
         pt                  = tr.inverse() * pt;
         const double offset = -(normal_new.dot(pt));
+        const bool   is_bottom_view = m_plane.get_normal().normalized().dot(Vec3d(0.f, 0.f, -1.f)) > 0.99;
 
         if (std::abs(normal_old.dot(m_plane.get_normal().normalized())) > 0.99) {
             // The cuts are parallel, show all or nothing.
-            if (normal_old.dot(m_plane.get_normal().normalized()) < 0.0 && offset < height_mesh) expolys.clear();
+            if (normal_old.dot(m_plane.get_normal().normalized()) < 0.0 && offset < height_mesh && !is_bottom_view) expolys.clear();
         } else {
             // The cut is a horizontal plane defined by z=height_mesh.
             // ax+by+e=0 is the line of intersection with the limiting plane.

@@ -27,8 +27,6 @@
 #include "UnsavedChangesDialog.hpp"
 #include "Widgets/SideButton.hpp"
 #include "Widgets/SideMenuPopup.hpp"
-#include "FilamentGroupPopup.hpp"
-
 
 // BBS
 #include "BBLTopbar.hpp"
@@ -52,6 +50,8 @@ class PrintHostQueueDialog;
 class Plater;
 class MainFrame;
 class ParamsDialog;
+class FilamentGroupPopup;
+class DeviceWebPage;
 
 enum QuickSlice
 {
@@ -210,6 +210,7 @@ public:
 #ifdef __APPLE__
     bool get_mac_full_screen() { return m_mac_fullscreen; }
 #endif
+    DeviceWebPage* web_device() const { return m_web_device; }
     //BBS GUI refactor
     enum TabPosition
     {
@@ -219,9 +220,11 @@ public:
         tpMonitor       = 3,
         tpMultiDevice   = 4,
         tpProject       = 5,
-        tpCalibration   = 6,
-        tpAuxiliary     = 7,
-        toDebugTool     = 8,
+        tpCalibration      = 6,
+        tpAuxiliary        = 7,
+        toDebugTool        = 8,
+        tpFilamentManager  = 9,
+        tpWebDevice        = 10,
     };
 
     //BBS: add slice&&print status update logic
@@ -265,7 +268,7 @@ public:
     void        update_title();
     void        set_max_recent_count(int max);
 
-    void        show_calibration_button(bool show);
+    void        show_calibration_button(bool show, bool is_BBL);
 
 	void        update_title_colour_after_set_title();
     void        show_option(bool show);
@@ -282,6 +285,7 @@ public:
     bool        check_bbl_farm_client_installed();
     void        init_menubar_as_gcodeviewer();
     void        update_menubar();
+    void        update_calibration_button_status();
     // Open item in menu by menu and item name (in actual language)
     void        open_menubar_item(const wxString& menu_name,const wxString& item_name);
 #ifdef _WIN32
@@ -328,6 +332,7 @@ public:
     void        request_select_tab(TabPosition pos);
     int         get_calibration_curr_tab();
     void        select_view(const std::string& direction);
+    void        view_zoom_to_fit() const;
     // Propagate changed configuration from the Tab to the Plater and save changes to the AppConfig
     void        on_config_changed(DynamicPrintConfig* cfg) const ;
     void        set_print_button_to_default(PrintSelectType select_type);
@@ -377,6 +382,7 @@ public:
     ProjectPanel*         m_project{ nullptr };
 
     CalibrationPanel*     m_calibration{ nullptr };
+    DeviceWebPage*        m_web_device{ nullptr };
     WebViewPanel*         m_webview { nullptr };
     PrinterWebView*       m_printer_view{nullptr};
     wxLogWindow*          m_log_window { nullptr };
@@ -400,6 +406,12 @@ public:
     SideButton* m_print_btn{ nullptr };
     SideButton* m_print_option_btn{ nullptr };
 
+    wxWindowID expand_program_id = wxNewId();
+    wxWindowID expand_helio_id = wxNewId();
+
+    wxStaticBitmap* split_line_icon{nullptr};
+    ExpandButtonHolder* expand_program_holder{nullptr};
+
     SidePopup*  m_slice_option_pop_up{ nullptr };
 
     FilamentGroupPopup* m_filament_group_popup{ nullptr };
@@ -421,6 +433,8 @@ public:
     void*				m_hDeviceNotify { nullptr };
     uint32_t  			m_ulSHChangeNotifyRegister { 0 };
 	static constexpr int WM_USER_MEDIACHANGED { 0x7FFF }; // WM_USER from 0x0400 to 0x7FFF, picking the last one to not interfere with wxWidgets allocation
+    bool                m_is_in_move_or_resize { false };
+    ULONGLONG           m_last_resize_layout_ms { 0 };
 #endif // _WIN32
 };
 
@@ -430,7 +444,6 @@ wxDECLARE_EVENT(EVT_USER_LOGIN_HANDLE, wxCommandEvent);
 wxDECLARE_EVENT(EVT_CHECK_PRIVACY_VER, wxCommandEvent);
 wxDECLARE_EVENT(EVT_CHECK_PRIVACY_SHOW, wxCommandEvent);
 wxDECLARE_EVENT(EVT_SHOW_IP_DIALOG, wxCommandEvent);
-wxDECLARE_EVENT(EVT_SET_SELECTED_MACHINE, wxCommandEvent);
 wxDECLARE_EVENT(EVT_UPDATE_MACHINE_LIST, wxCommandEvent);
 wxDECLARE_EVENT(EVT_UPDATE_PRESET_CB, SimpleEvent);
 

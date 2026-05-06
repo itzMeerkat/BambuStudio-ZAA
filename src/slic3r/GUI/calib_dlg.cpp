@@ -9,7 +9,7 @@
 #include "libslic3r/PrintConfig.hpp"
 
 namespace Slic3r { namespace GUI {
-    
+
 wxBoxSizer* create_item_checkbox(wxString title, wxWindow* parent, bool* value, CheckBox*& checkbox)
 {
     wxBoxSizer* m_sizer_checkbox = new wxBoxSizer(wxHORIZONTAL);
@@ -41,23 +41,32 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
 {
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
-	wxBoxSizer* choice_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    // BBS: get from printer preset
-    //wxString m_rbExtruderTypeChoices[] = { _L("DDE"), _L("Bowden") };
-	//int m_rbExtruderTypeNChoices = sizeof(m_rbExtruderTypeChoices) / sizeof(wxString);
-	//m_rbExtruderType = new wxRadioBox(this, wxID_ANY, _L("Extruder type"), wxDefaultPosition, wxDefaultSize, m_rbExtruderTypeNChoices, m_rbExtruderTypeChoices, 2, wxRA_SPECIFY_COLS);
-	//m_rbExtruderType->SetSelection(0);
-	//choice_sizer->Add(m_rbExtruderType, 0, wxALL, 5);
-	//choice_sizer->Add(FromDIP(5), 0, 0, wxEXPAND, 5);
+    Preset &printer_preset = wxGetApp().preset_bundle->printers.get_edited_preset();
+    auto *extruder_types = printer_preset.config.option<ConfigOptionEnumsGeneric>("extruder_type");
+    if (extruder_types) {
+        for (int i = 0; i < (int) extruder_types->values.size(); ++i) {
+            if ((ExtruderType) extruder_types->values[i] == ExtruderType::etBowden) {
+                m_hasBowdenExtruder = true;
+                m_bowdenExtruderId  = i;
+                break;
+            }
+        }
+    }
+
+    if (m_hasBowdenExtruder) {
+        wxString rbExtruderTypeChoices[] = { _L("Direct Drive"), _L("Bowden") };
+        int rbExtruderTypeNChoices = sizeof(rbExtruderTypeChoices) / sizeof(wxString);
+        m_rbExtruderType = new wxRadioBox(this, wxID_ANY, _L("Extruder type"), wxDefaultPosition, wxDefaultSize, rbExtruderTypeNChoices, rbExtruderTypeChoices, 2, wxRA_SPECIFY_COLS);
+        m_rbExtruderType->SetSelection(0);
+        v_sizer->Add(m_rbExtruderType, 0, wxLEFT | wxRIGHT | wxTOP, 5);
+    }
 
 	wxString m_rbMethodChoices[] = { _L("PA Tower"), _L("PA Line"), _L("PA Pattern") };
 	int m_rbMethodNChoices = sizeof(m_rbMethodChoices) / sizeof(wxString);
-	m_rbMethod = new wxRadioBox(this, wxID_ANY, _L("Method"), wxDefaultPosition, wxDefaultSize, m_rbMethodNChoices, m_rbMethodChoices, 2, wxRA_SPECIFY_COLS);
+	m_rbMethod = new wxRadioBox(this, wxID_ANY, _L("Method"), wxDefaultPosition, wxDefaultSize, m_rbMethodNChoices, m_rbMethodChoices, 3, wxRA_SPECIFY_COLS);
 	m_rbMethod->SetSelection(0);
-	choice_sizer->Add(m_rbMethod, 0, wxALL, 5);
-
-	v_sizer->Add(choice_sizer);
+	v_sizer->Add(m_rbMethod, 0, wxLEFT | wxRIGHT | wxTOP, 5);
 
     // Settings
     //
@@ -86,7 +95,7 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
     auto end_PA_sizer = new wxBoxSizer(wxHORIZONTAL);
     auto end_pa_text = new wxStaticText(this, wxID_ANY, end_pa_str, wxDefaultPosition, st_size, wxALIGN_LEFT);
     m_tiEndPA = new TextInput(this, "", "", "", wxDefaultPosition, ti_size, wxTE_CENTRE | wxTE_PROCESS_ENTER);
-    m_tiStartPA->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
+    m_tiEndPA->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     end_PA_sizer->Add(end_pa_text, 0, wxALL | wxALIGN_CENTER_VERTICAL, 2);
     end_PA_sizer->Add(m_tiEndPA, 0, wxALL | wxALIGN_CENTER_VERTICAL, 2);
     settings_sizer->Add(end_PA_sizer);
@@ -95,7 +104,7 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
     auto PA_step_sizer = new wxBoxSizer(wxHORIZONTAL);
     auto PA_step_text = new wxStaticText(this, wxID_ANY, PA_step_str, wxDefaultPosition, st_size, wxALIGN_LEFT);
     m_tiPAStep = new TextInput(this, "", "", "", wxDefaultPosition, ti_size, wxTE_CENTRE | wxTE_PROCESS_ENTER);
-    m_tiStartPA->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
+    m_tiPAStep->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     PA_step_sizer->Add(PA_step_text, 0, wxALL | wxALIGN_CENTER_VERTICAL, 2);
     PA_step_sizer->Add(m_tiPAStep, 0, wxALL | wxALIGN_CENTER_VERTICAL, 2);
     settings_sizer->Add(PA_step_sizer);
@@ -123,22 +132,11 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
     PA_Calibration_Dlg::reset_params();
 
     // Connect Events
-    //m_rbExtruderType->Connect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_extruder_type_changed), NULL, this);
+    if (m_rbExtruderType)
+        m_rbExtruderType->Connect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_extruder_type_changed), NULL, this);
     m_rbMethod->Connect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_method_changed), NULL, this);
     this->Connect(wxEVT_SHOW, wxShowEventHandler(PA_Calibration_Dlg::on_show));
     //wxGetApp().UpdateDlgDarkUI(this);
-
-    Preset &printer_preset = wxGetApp().preset_bundle->printers.get_edited_preset();
-    int extruder_type  = printer_preset.config.opt_enum("extruder_type", 0);
-    if (extruder_type == ExtruderType::etBowden) {
-        m_tiEndPA->GetTextCtrl()->SetValue(wxString::FromDouble(1.0));
-        m_tiStartPA->GetTextCtrl()->SetValue(wxString::FromDouble(0.0));
-        m_tiPAStep->GetTextCtrl()->SetValue(wxString::FromDouble(0.02));
-    } else {
-        m_tiEndPA->GetTextCtrl()->SetValue(wxString::FromDouble(0.1));
-        m_tiStartPA->GetTextCtrl()->SetValue(wxString::FromDouble(0.0));
-        m_tiPAStep->GetTextCtrl()->SetValue(wxString::FromDouble(0.002));
-    }
 
     Layout();
     Fit();
@@ -146,15 +144,16 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
 
 PA_Calibration_Dlg::~PA_Calibration_Dlg() {
     // Disconnect Events
-    //m_rbExtruderType->Disconnect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_extruder_type_changed), NULL, this);
+    if (m_rbExtruderType)
+        m_rbExtruderType->Disconnect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_extruder_type_changed), NULL, this);
     m_rbMethod->Disconnect(wxEVT_COMMAND_RADIOBOX_SELECTED, wxCommandEventHandler(PA_Calibration_Dlg::on_method_changed), NULL, this);
     m_btnStart->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(PA_Calibration_Dlg::on_start), NULL, this);
 }
 
 void PA_Calibration_Dlg::reset_params() {
-    Preset &printer_preset = wxGetApp().preset_bundle->printers.get_edited_preset();
-    int     extruder_type  = printer_preset.config.opt_enum("extruder_type", 0);
-    bool isDDE =extruder_type == 0 ? true : false;
+    bool isDDE = true;
+    if (m_rbExtruderType && m_rbExtruderType->GetSelection() == 1)
+        isDDE = false;
     int method = m_rbMethod->GetSelection();
 
     m_tiStartPA->GetTextCtrl()->SetValue(wxString::FromDouble(0.0));
@@ -185,7 +184,7 @@ void PA_Calibration_Dlg::reset_params() {
 
     if (!isDDE) {
         m_tiEndPA->GetTextCtrl()->SetValue(wxString::FromDouble(1.0));
-        
+
         if (m_params.mode == CalibMode::Calib_PA_Pattern) {
             m_tiPAStep->GetTextCtrl()->SetValue(wxString::FromDouble(0.05));
         } else {
@@ -194,16 +193,14 @@ void PA_Calibration_Dlg::reset_params() {
     }
 }
 
-void PA_Calibration_Dlg::on_start(wxCommandEvent& event) { 
+void PA_Calibration_Dlg::on_start(wxCommandEvent& event) {
     bool read_double = false;
     read_double = m_tiStartPA->GetTextCtrl()->GetValue().ToDouble(&m_params.start);
     read_double = read_double && m_tiEndPA->GetTextCtrl()->GetValue().ToDouble(&m_params.end);
     read_double = read_double && m_tiPAStep->GetTextCtrl()->GetValue().ToDouble(&m_params.step);
-    if (!read_double || m_params.start < 0 || m_params.step < EPSILON || m_params.end < m_params.start + m_params.step) {
-        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nStart PA: >= 0.0\nEnd PA: > Start PA\nPA step: >= 0.001)"), wxEmptyString, wxICON_WARNING | wxOK);
-        msg_dlg.ShowModal();
+
+    if (!is_pa_params_valid(m_params))
         return;
-    }
 
     switch (m_rbMethod->GetSelection()) {
         case 1:
@@ -218,21 +215,27 @@ void PA_Calibration_Dlg::on_start(wxCommandEvent& event) {
 
     m_params.print_numbers = m_cbPrintNum->GetValue();
 
+    m_params.has_bowden_extruder = m_hasBowdenExtruder;
+    if (m_hasBowdenExtruder && m_rbExtruderType && m_rbExtruderType->GetSelection() == 1 && m_bowdenExtruderId >= 0)
+        m_params.extruder_id = m_bowdenExtruderId;
+    else
+        m_params.extruder_id = 0;
+
     m_plater->calib_pa(m_params);
     EndModal(wxID_OK);
 
 }
-void PA_Calibration_Dlg::on_extruder_type_changed(wxCommandEvent& event) { 
+void PA_Calibration_Dlg::on_extruder_type_changed(wxCommandEvent& event) {
     PA_Calibration_Dlg::reset_params();
-    event.Skip(); 
+    event.Skip();
 }
-void PA_Calibration_Dlg::on_method_changed(wxCommandEvent& event) { 
+void PA_Calibration_Dlg::on_method_changed(wxCommandEvent& event) {
     PA_Calibration_Dlg::reset_params();
-    event.Skip(); 
+    event.Skip();
 }
 
 void PA_Calibration_Dlg::on_dpi_changed(const wxRect& suggested_rect) {
-    this->Refresh(); 
+    this->Refresh();
     Fit();
 }
 
@@ -247,7 +250,9 @@ enum FILAMENT_TYPE : int
     tPLA = 0,
     tABS_ASA,
     tPETG,
+    tPCTG,
     tTPU,
+    tTPU_AMS,
     tPA_CF,
     tPET_CF,
     tCustom
@@ -363,7 +368,7 @@ Temp_Calibration_Dlg::Temp_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plat
         e.Skip();
         });
 
-    
+
 }
 
 Temp_Calibration_Dlg::~Temp_Calibration_Dlg() {
@@ -379,7 +384,7 @@ void Temp_Calibration_Dlg::on_start(wxCommandEvent& event) {
     read_long = read_long && m_tiEnd->GetTextCtrl()->GetValue().ToULong(&end);
 
     if (!read_long || start > 350 || end < 180  || end > (start - 5)) {
-        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nStart temp: <= 350\nEnd temp: >= 180\nStart temp > End temp + 5)"), wxEmptyString, wxICON_WARNING | wxOK);
+        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nStart temp: <= 350\nEnd temp: >= 180\nStart temp >= End temp + 5)"), wxEmptyString, wxICON_WARNING | wxOK);
         msg_dlg.ShowModal();
         return;
     }
@@ -404,7 +409,12 @@ void Temp_Calibration_Dlg::on_filament_type_changed(wxCommandEvent& event) {
             start = 250;
             end = 230;
             break;
+        case tPCTG:
+            start = 280;
+            end   = 240;
+            break;
         case tTPU:
+        case tTPU_AMS:
             start = 240;
             end = 210;
             break;
@@ -422,7 +432,7 @@ void Temp_Calibration_Dlg::on_filament_type_changed(wxCommandEvent& event) {
             end = 190;
             break;
     }
-    
+
     m_tiEnd->GetTextCtrl()->SetValue(std::to_string(end));
     m_tiStart->GetTextCtrl()->SetValue(std::to_string(start));
     event.Skip();
@@ -521,7 +531,7 @@ void MaxVolumetricSpeed_Test_Dlg::on_start(wxCommandEvent& event) {
     read_double = read_double && m_tiStep->GetTextCtrl()->GetValue().ToDouble(&m_params.step);
 
     if (!read_double || m_params.start <= 0 || m_params.step <= 0 || m_params.end < (m_params.start + m_params.step)) {
-        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 0 step >= 0\nend > start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
+        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 0 step >= 0\nend >= start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
         msg_dlg.ShowModal();
         return;
     }
@@ -628,7 +638,7 @@ void VFA_Test_Dlg::on_start(wxCommandEvent& event)
     read_double = read_double && m_tiStep->GetTextCtrl()->GetValue().ToDouble(&m_params.step);
 
     if (!read_double || m_params.start <= 10 || m_params.step <= 0 || m_params.end < (m_params.start + m_params.step)) {
-        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 10 step >= 0\nend > start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
+        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 10 step >= 0\nend >= start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
         msg_dlg.ShowModal();
         return;
     }
@@ -732,7 +742,7 @@ void Retraction_Test_Dlg::on_start(wxCommandEvent& event) {
     read_double = read_double && m_tiStep->GetTextCtrl()->GetValue().ToDouble(&m_params.step);
 
     if (!read_double || m_params.start < 0 || m_params.step <= 0 || m_params.end < (m_params.start + m_params.step)) {
-        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 0 step >= 0\nend > start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
+        MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 0 step >= 0\nend >= start + step)"), wxEmptyString, wxICON_WARNING | wxOK);
         msg_dlg.ShowModal();
         return;
     }

@@ -85,7 +85,7 @@ void wxMediaCtrl2::Load(wxURI url)
         wxString clsid;
         if (key2.Exists())
             key2.QueryRawValue("Source Filter", clsid);
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": clsid %1% path %2%") % clsid % path;
+        //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": clsid %1% path %2%") % clsid % path;
 
         std::string             data_dir_str = Slic3r::data_dir();
         boost::filesystem::path data_dir_path(data_dir_str);
@@ -198,7 +198,9 @@ void wxMediaCtrl2::Stop()
 {
     wxMediaCtrl::Stop(); }
 
-void wxMediaCtrl2::SetIdleImage(wxString const &image) {}
+void wxMediaCtrl2::SetIdleImage(wxString const &image, wxString const &watermark_text) {}
+
+void wxMediaCtrl2::SetIdleImage(const wxImage &image, wxString const &watermark_text) {}
 
 #ifdef __LINUX__
 extern "C" int gst_bambu_last_error;
@@ -263,7 +265,7 @@ WXLRESULT wxMediaCtrl2::MSWWindowProc(WXUINT   nMsg,
                 wxPostEvent(this, evt);
             }
         }
-        BOOST_LOG_TRIVIAL(info) << msg.ToUTF8().data();
+        //BOOST_LOG_TRIVIAL(info) << msg.ToUTF8().data();
         return 0;
     }
     return wxMediaCtrl::MSWWindowProc(nMsg, wParam, lParam);

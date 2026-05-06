@@ -8,7 +8,9 @@
 #include "MsgDialog.hpp"
 #include "DownloadProgressDialog.hpp"
 
-#include <boost/filesystem/string_file.hpp>
+#include "slic3r/Utils/BBLUtil.hpp"
+#include "slic3r/Utils/FileTransferObject.hpp"
+
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
@@ -27,6 +29,8 @@
 
 #include <wx/clipbrd.h>
 #include "wx/evtloop.h"
+#include <wx/dcgraph.h>
+#include <wx/mstream.h>
 
 static std::map<int, std::string> error_messages = {
     {1, L("The device cannot handle more conversations. Please retry later.")},
@@ -34,8 +38,8 @@ static std::map<int, std::string> error_messages = {
     {100, L("The player is not loaded, please click \"play\" button to retry.")},
     {101, L("The player is not loaded, please click \"play\" button to retry.")},
     {102, L("The player is not loaded, please click \"play\" button to retry.")},
-    {103, L("The player is not loaded, please click \"play\" button to retry.")}
-};
+    {103, L("The player is not loaded, please click \"play\" button to retry.")},
+    {-2, L("Plugin library failed to load. Click here to view the solution.")}};
 
 namespace Slic3r {
 namespace GUI {
@@ -135,6 +139,7 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
 
     m_lan_user = "bblp";
     m_lan_passwd = "bblp";
+    m_image_transfer = std::make_shared<FileTransferObject>();
 }
 
 MediaPlayCtrl::~MediaPlayCtrl()
@@ -147,23 +152,27 @@ MediaPlayCtrl::~MediaPlayCtrl()
     while (!m_thread.try_join_for(boost::chrono::milliseconds(10))) {
         wxEventLoopBase::GetActive()->Yield();
     }
+
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": " << this;
 }
 
 void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
 {
-    std::string machine = obj ? obj->dev_id : "";
+    std::string machine = obj ? obj->get_dev_id() : "";
     if (obj) {
         m_camera_exists  = obj->has_ipcam;
+        m_support_liveview_preview = obj->is_support_liveview_preview;
         m_dev_ver        = obj->get_ota_version();
         m_lan_mode       = obj->is_lan_mode_printer();
         m_lan_proto      = obj->liveview_local;
         m_remote_proto   = obj->get_liveview_remote();
-        m_lan_ip         = obj->dev_ip;
+        m_lan_ip         = obj->get_dev_ip();
         m_lan_passwd     = obj->get_access_code();
         m_device_busy    = obj->is_camera_busy_off();
         m_tutk_state     = obj->tutk_state;
     } else {
         m_camera_exists = false;
+        m_support_liveview_preview = false;
         m_lan_mode = false;
         m_lan_proto = MachineObject::LVL_None;
         m_lan_ip.clear();
@@ -203,10 +212,11 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
         return;
     }
     m_machine = machine;
-    BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl switch machine: " << m_machine;
+    BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl switch machine: " << BBLCrossTalk::Crosstalk_DevId(m_machine);
     m_disable_lan = false;
     m_failed_retry = 0;
     m_last_failed_codes.clear();
+    m_image_last_machine.clear();
     m_last_user_play = wxDateTime::Now();
     std::string stream_url;
     if (get_stream_url(&stream_url)) {
@@ -220,6 +230,8 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
         m_next_retry = wxDateTime::Now() + wxTimeSpan::Seconds(2);
     else
         SetStatus("", false);
+
+    start_device_image_flow();
 }
 
 wxString hide_id_middle_string(wxString const &str, size_t offset = 0, size_t length = -1)
@@ -315,7 +327,11 @@ void MediaPlayCtrl::Play()
         url += "&dev_ver=" + m_dev_ver;
         url += "&cli_id=" + wxGetApp().app_config->get("slicer_uuid");
         url += "&cli_ver=" + std::string(SLIC3R_VERSION);
+
+#if !BBL_RELEASE_TO_PUBLIC
         BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl: " << hide_passwd(hide_id_middle_string(url, url.find(m_lan_ip), m_lan_ip.length()), {m_lan_passwd});
+#endif
+
         m_url = url;
         load();
         m_button_play->SetIcon("media_stop");
@@ -355,7 +371,12 @@ void MediaPlayCtrl::Play()
     if (agent) {
         std::string protocols[] = {"", "\"tutk\"", "\"agora\"", "\"tutk\",\"agora\""};
         agent->get_camera_url(m_machine + "|" + m_dev_ver + "|" + protocols[m_remote_proto],
-                [this, m = m_machine, v = agent_version, dv = m_dev_ver](std::string url) {
+                [this, m = m_machine, v = agent_version, dv = m_dev_ver, token = std::weak_ptr(m_token)](std::string url) {
+            if (token.expired()) {
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": token has been expired";
+                return;
+            }
+
             if (boost::algorithm::starts_with(url, "bambu:///")) {
                 url += "&device=" + into_u8(m);
                 url += "&net_ver=" + v;
@@ -364,11 +385,14 @@ void MediaPlayCtrl::Play()
                 url += "&cli_id=" + wxGetApp().app_config->get("slicer_uuid");
                 url += "&cli_ver=" + std::string(SLIC3R_VERSION);
             }
-            BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl: " << hide_passwd(url,
-                    {"?uid=", "authkey=", "passwd=", "license=", "token="});
+
+#if !BBL_RELEASE_TO_PUBLIC
+            BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl: " << hide_passwd(url, {"?uid=", "channel=", "authkey=", "passwd=", "license=", "token="});
+#endif
+
             CallAfter([this, m, url] {
                 if (m != m_machine) {
-                    BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl drop late ttcode for machine: " << m;
+                    BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl drop late ttcode for machine: " << BBLCrossTalk::Crosstalk_DevId(m);
                     return;
                 }
                 if (m_last_state == MEDIASTATE_INITIALIZING) {
@@ -413,7 +437,7 @@ void MediaPlayCtrl::Stop(wxString const &msg, wxString const &msg2)
                 : _L(iter->second.c_str());
             if (m_failed_code == 1) {
                 if (m_last_state == wxMEDIASTATE_PLAYING)
-                    msg2 = _L("The printer has been logged out and cannot connect.");
+                    msg2 = _L("Multi-device/client simultaneous liveview is not supported. Please close the liveview on other devices/clients and try again.");
             }
 #if !BBL_RELEASE_TO_PUBLIC && defined(__WINDOWS__)
             if (m_failed_code < 0)
@@ -426,7 +450,7 @@ void MediaPlayCtrl::Stop(wxString const &msg, wxString const &msg2)
             SetStatus(_L("Video Stopped."), false);
         m_last_state = MEDIASTATE_IDLE;
         bool auto_retry = wxGetApp().app_config->get("liveview", "auto_retry") != "false";
-        if (!auto_retry || m_failed_code >= 100 || m_failed_code == 1) // not keep retry on local error or EOS
+        if (!auto_retry || m_failed_code >= 100 || m_failed_code == 1 || m_failed_code == -2) // not keep retry on local error or EOS
             m_next_retry = wxDateTime();
     } else if (!msg.IsEmpty()) {
         SetStatus(msg, false);
@@ -444,8 +468,9 @@ void MediaPlayCtrl::Stop(wxString const &msg, wxString const &msg2)
             && (m_user_triggered || m_failed_retry > 3)) {
         json j;
         j["stage"]          = last_state;
-        j["dev_id"]         = m_machine;
-        j["dev_ip"]         = m_lan_ip;
+        //j["dev_id"]         = m_machine;
+        j["dev_id"]         = "";
+        j["dev_ip"]         = "";
         j["result"]         = "failed";
         j["user_triggered"] = m_user_triggered;
         j["failed_retry"]   = m_failed_retry;
@@ -467,8 +492,9 @@ void MediaPlayCtrl::Stop(wxString const &msg, wxString const &msg2)
 
     if (last_state == wxMEDIASTATE_PLAYING && m_stat.size() == 4) {
         json j;
-        j["dev_id"]         = m_machine;
-        j["dev_ip"]         = m_lan_ip;
+        //j["dev_id"]         = m_machine;
+        j["dev_id"]         = "";
+        j["dev_ip"]         = "";
         j["result"]         = m_failed_code ? "failed" : "success";
         j["tunnel"]         = tunnel;
         j["code"]           = m_failed_code;
@@ -483,6 +509,10 @@ void MediaPlayCtrl::Stop(wxString const &msg, wxString const &msg2)
 
     m_url.clear();
     ++m_failed_retry;
+
+    // Set idle image after video stops
+    m_media_ctrl->SetIdleImage(from_u8(resources_dir() + "/images/live_stream_default.png"));
+
     bool local = tunnel == "local" || tunnel == "rtsp" ||
                  tunnel == "rtsps";
     if (m_failed_code < 0 && last_state != wxMEDIASTATE_PLAYING && local && (m_failed_retry > 1 || m_user_triggered)) {
@@ -587,7 +617,11 @@ void MediaPlayCtrl::ToggleStream()
             url = "bambu:///rtsp___" + m_lan_user + ":" + m_lan_passwd + "@" + m_lan_ip + "/streaming/live/1?proto=rtsp";
         url += "&device=" + into_u8(m_machine);
         url += "&dev_ver=" + m_dev_ver;
+
+#if !BBL_RELEASE_TO_PUBLIC
         BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::ToggleStream: " << hide_passwd(hide_id_middle_string(url, url.find(m_lan_ip), m_lan_ip.length()), {m_lan_passwd});
+#endif
+
         std::string             file_url = data_dir() + "/cameratools/url.txt";
         boost::nowide::ofstream file(file_url);
         auto                    url2 = encode_path(url.c_str());
@@ -599,7 +633,9 @@ void MediaPlayCtrl::ToggleStream()
     NetworkAgent *agent = wxGetApp().getAgent();
     if (!agent) return;
     std::string protocols[] = {"", "\"tutk\"", "\"agora\"", "\"tutk\",\"agora\""};
-    agent->get_camera_url(m_machine + "|" + m_dev_ver + "|" + protocols[m_remote_proto],
+
+    agent->get_camera_url_for_golive(m_machine + "|" + m_dev_ver + "|" + protocols[m_remote_proto],
+            wxGetApp().app_config->get("slicer_uuid") + "-golive",
             [this, m = m_machine, v = agent->get_version(), dv = m_dev_ver](std::string url) {
         if (boost::algorithm::starts_with(url, "bambu:///")) {
             url += "&device=" + m;
@@ -609,8 +645,11 @@ void MediaPlayCtrl::ToggleStream()
             url += "&cli_id=" + wxGetApp().app_config->get("slicer_uuid");
             url += "&cli_ver=" + std::string(SLIC3R_VERSION);
         }
-        BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::ToggleStream: " << hide_passwd(url,
-                {"?uid=", "authkey=", "passwd=", "license=", "token="});
+
+#if !BBL_RELEASE_TO_PUBLIC
+        BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::ToggleStream: " << hide_passwd(url,{"?uid=", "authkey=", "passwd=", "license=", "token="});
+#endif
+
         CallAfter([this, m, url] {
             if (m != m_machine) return;
             if (url.empty() || !boost::algorithm::starts_with(url, "bambu:///")) {
@@ -619,9 +658,23 @@ void MediaPlayCtrl::ToggleStream()
                     .ShowModal();
                 return;
             }
+            std::string url_alt = url;
+            if (url.find("agora") != std::string::npos) {
+                wxGetApp().start_http_server();
+                url_alt += "&auxiliary_enable=1";
+                if (wxGetApp().app_config->get("not_show_agora_tips") != "1") {
+                    MessageDialog msg_dlg(this->GetParent(),
+                                        _L("The live streaming feature relies on Bambu Studio to run,and the stream will end some time after the app is closed."),
+                                        _L("Information"), wxOK | wxICON_INFORMATION);
+                    msg_dlg.show_dsa_button();
+                    msg_dlg.ShowModal();
+                    if (msg_dlg.get_checkbox_state()) wxGetApp().app_config->set("not_show_agora_tips", "1");
+                }
+            }
+
             std::string             file_url = data_dir() + "/cameratools/url.txt";
             boost::nowide::ofstream file(file_url);
-            auto                    url2 = encode_path(url.c_str());
+            auto                    url2 = encode_path(url_alt.c_str());
             file.write(url2.c_str(), url2.size());
             file.close();
             m_streaming = true;
@@ -638,6 +691,186 @@ void MediaPlayCtrl::jump_to_play()
     if (m_last_state != MEDIASTATE_IDLE)
         return;
     TogglePlay();
+}
+
+void MediaPlayCtrl::RequestFileSystemUrl(std::function<void(std::string url)> cb, bool lan_mode)
+{
+    if (!cb) return;
+
+    if (lan_mode && !m_lan_ip.empty() && !m_lan_passwd.empty()) {
+        std::string url = "bambu:///local/" + m_lan_ip + "?port=6000&user=" + m_lan_user + "&passwd=" + m_lan_passwd;
+        cb(url);
+        return;
+    }
+
+    NetworkAgent *agent = wxGetApp().getAgent();
+    std::string  agent_version = agent ? agent->get_version() : "";
+
+    if (!agent || !m_remote_proto) {
+        BOOST_LOG_TRIVIAL(info) << "RequestFileSystemUrl: agent not available or remote protocol not supported" << lan_mode << " " << m_remote_proto;
+        cb("");
+        return;
+    }
+
+    std::string protocols[] = {"", "\"tutk\"", "\"agora\"", "\"tutk\",\"agora\""};
+    agent->get_camera_url(m_machine + "|" + m_dev_ver + "|" + protocols[m_remote_proto],
+            [this, v = agent_version, dv = m_dev_ver, cb = std::move(cb)](std::string url) mutable {
+        if (boost::algorithm::starts_with(url, "bambu:///")) {
+            url += "&device=" + into_u8(m_machine);
+            url += "&net_ver=" + v;
+            url += "&dev_ver=" + dv;
+            url += "&refresh_url=" + boost::lexical_cast<std::string>(&refresh_agora_url);
+            url += "&cli_id=" + wxGetApp().app_config->get("slicer_uuid");
+            url += "&cli_ver=" + std::string(SLIC3R_VERSION);
+        }
+
+        CallAfter([cb = std::move(cb), url = std::move(url)]() mutable { cb(std::move(url)); });
+    });
+}
+
+void MediaPlayCtrl::start_device_image_flow()
+{
+    if (!m_support_liveview_preview) {
+        m_media_ctrl->SetIdleImage(from_u8(resources_dir() + "/images/live_stream_default.png"));
+        BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: skipped, liveview preview not supported";
+        return;
+    }
+
+    // if liveview is playing, do not request the image
+    if (m_last_state == wxMEDIASTATE_PLAYING) {
+        BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: skipped, liveview is playing";
+        return;
+    }
+
+    // If we already have a valid cached image for this machine fetched within 30s, skip
+    auto now = std::chrono::steady_clock::now();
+    if (!m_machine.empty() && m_image_last_machine == m_machine
+        && m_image_last_success_time.time_since_epoch().count() > 0
+        && std::chrono::duration_cast<std::chrono::seconds>(now - m_image_last_success_time).count() < 30) {
+        BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: skipped, using cached image (fetched "
+            << std::chrono::duration_cast<std::chrono::seconds>(now - m_image_last_success_time).count() << "s ago)";
+        return;
+    }
+
+    BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: begin requesting device image";
+
+    // Only reset to default image if we don't have a cached preview for this machine
+    if (m_image_last_machine != m_machine) {
+        m_media_ctrl->SetIdleImage(from_u8(resources_dir() + "/images/live_stream_default.png"));
+    }
+
+    // Reset transfer object completely to avoid stale state after CancelAll
+    if (m_image_transfer) {
+        m_image_transfer->CancelAll();
+    }
+    m_image_transfer = std::make_shared<FileTransferObject>();
+
+    if (!IsEnabled()) {
+        m_image_token = std::make_shared<int>(0);
+        return;
+    }
+
+    m_image_token = std::make_shared<int>(0);
+    auto image_token = std::weak_ptr<int>(m_image_token);
+    std::string request_machine = m_machine;
+
+    enum class DownloadMode {
+        DOWNLOAD_MODE_LOCAL,
+        DOWNLOAD_MODE_REMOTE
+    };
+
+    auto mode_to_string = [](DownloadMode mode) -> const char* {
+        return mode == DownloadMode::DOWNLOAD_MODE_LOCAL ? "LAN" : "Remote";
+    };
+
+    // Helper: Process downloaded image data
+    auto process_image_data = [this, request_machine, mode_to_string](const std::vector<std::byte> &data, DownloadMode mode) -> bool {
+        if (data.empty()) {
+            BOOST_LOG_TRIVIAL(warning) << "DeviceImageFlow: received empty data (" << mode_to_string(mode) << ")";
+            return false;
+        }
+
+        wxMemoryInputStream stream(data.data(), data.size());
+        wxImage image(stream, wxBITMAP_TYPE_ANY);
+
+        if (!image.IsOk()) {
+            BOOST_LOG_TRIVIAL(warning) << "DeviceImageFlow: failed to parse image data (" << mode_to_string(mode) << ")";
+            return false;
+        }
+
+        std::string mode_str = mode_to_string(mode);
+        // Generate watermark text at image fetch time, not at paint time
+        time_t fetch_time = time(nullptr);
+        std::tm *local_tm = std::localtime(&fetch_time);
+        char time_buf[32];
+        strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", local_tm);
+        wxString watermark = _L("Printer Preview") + wxString::Format("  %s", time_buf);
+        CallAfter([this, img = std::move(image), request_machine, mode_str, watermark]() {
+            if (request_machine != m_machine) {
+                BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: machine changed, skip display";
+                return;
+            }
+            if (m_media_ctrl) {
+                m_media_ctrl->SetIdleImage(img, watermark);
+                m_image_last_success_time = std::chrono::steady_clock::now();
+                m_image_last_machine = m_machine;
+                BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: successfully received and displayed device image (" << mode_str << ")";
+            }
+        });
+        return true;
+    };
+
+    auto download_image = [this, image_token, request_machine, process_image_data, mode_to_string](DownloadMode mode, std::function<void()> on_failure = nullptr) {
+        bool lan_mode = (mode == DownloadMode::DOWNLOAD_MODE_LOCAL);
+        RequestFileSystemUrl([this, image_token, request_machine, mode, process_image_data, on_failure, mode_to_string](std::string url) {
+            if (image_token.expired() || url.empty()) return;
+
+            if (request_machine != m_machine) {
+                BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: machine changed during URL request, skip";
+                return;
+            }
+
+            SetDeviceImageUrl(url);
+
+            m_image_transfer->DownloadMemFile("mem:/26", "", [this, image_token, mode, process_image_data, on_failure, mode_to_string]
+                (int ec, int resp_ec, std::string json, std::vector<std::byte> data) {
+                if (image_token.expired()) return;
+
+                if (ec != 0) {
+                    BOOST_LOG_TRIVIAL(warning) << "DeviceImageFlow: download failed (" << mode_to_string(mode) << "), error code: " << ec;
+                    if (on_failure) {
+                        CallAfter([on_failure, image_token]() {
+                            if (!image_token.expired())
+                                on_failure();
+                        });
+                    }
+                    return;
+                }
+
+                process_image_data(data, mode);
+            });
+        }, lan_mode);
+    };
+
+    // Try LAN mode first, fallback to remote mode if failed
+    download_image(DownloadMode::DOWNLOAD_MODE_LOCAL, [this, download_image, image_token]() {
+        if (image_token.expired()) {
+            BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: token expired, download cancelled";
+            return;
+        }
+        if (!m_remote_proto) {
+            BOOST_LOG_TRIVIAL(info) << "DeviceImageFlow: no remote protocol, giving up";
+            return;
+        }
+        BOOST_LOG_TRIVIAL(warning) << "DeviceImageFlow: LAN failed, trying remote mode";
+        download_image(DownloadMode::DOWNLOAD_MODE_REMOTE);
+    });
+}
+
+void MediaPlayCtrl::SetDeviceImageUrl(std::string url)
+{
+    if (!m_image_transfer) m_image_transfer = std::make_shared<FileTransferObject>();
+    m_image_transfer->SetTunnelUrl(std::move(url));
 }
 
 void MediaPlayCtrl::onStateChanged(wxMediaEvent &event)
@@ -675,8 +908,9 @@ void MediaPlayCtrl::onStateChanged(wxMediaEvent &event)
             // track event
             json j;
             j["stage"] =  std::to_string(m_last_state);
-            j["dev_id"] = m_machine;
-            j["dev_ip"] = m_lan_ip;
+            //j["dev_id"] = m_machine;
+            j["dev_id"] = "";
+            j["dev_ip"] = "";
             j["result"] = "success";
             j["code"] = 0;
             auto tunnel = into_u8(wxURI(m_url).GetPath()).substr(1);
@@ -700,6 +934,8 @@ void MediaPlayCtrl::onStateChanged(wxMediaEvent &event)
         } else if (event.GetId()) {
             if (m_failed_code == 0)
                 m_failed_code = 2;
+            else if (m_failed_code == -2)
+                SetStatus(_L("DLL load error"));
             Stop();
         }
     } else {
@@ -714,7 +950,23 @@ void MediaPlayCtrl::SetStatus(wxString const &msg2, bool hyperlink)
         int state2 = m_last_state >= MEDIASTATE_IDLE ? m_last_state - MEDIASTATE_IDLE :
                                                        m_last_state + MEDIASTATE_BUFFERING - MEDIASTATE_IDLE;
         msg += wxString::Format(" [%d:%d]", state2, m_failed_code);
-        msg += wxDateTime::Now().Format(_T(" <%m-%d %H:%M>"));
+
+        time_t now = time(nullptr);
+        std::tm *local_tm = std::localtime(&now);
+        if (local_tm == nullptr)
+        {
+            msg += wxDateTime::Now().Format(_T(" <%m-%d %H:%M>"));
+        }
+        else
+        {
+            bool use_12h_format = wxGetApp().app_config->get("use_12h_time_format") == "true";
+            std::string time_str = Slic3r::format_time_hm(local_tm, use_12h_format);
+
+            msg += wxString::Format(_T(" <%02d-%02d %s>"),
+                                local_tm->tm_mon + 1,
+                                local_tm->tm_mday,
+                                time_str);
+        }
     }
     BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::SetStatus: " << msg.ToUTF8().data() << " tutk_state: " << m_tutk_state;
 #ifdef __WXMSW__
@@ -722,8 +974,22 @@ void MediaPlayCtrl::SetStatus(wxString const &msg2, bool hyperlink)
     OutputDebugStringA(msg.ToUTF8().data());
     OutputDebugStringA("\n");
 #endif // __WXMSW__
-    m_label_status->SetLabel(msg);
-    m_label_status->Wrap(GetSize().GetWidth() - 120 - m_label_stat->GetSize().GetWidth());
+
+    wxGCDC dc;
+    wxSize msg_size = dc.GetTextExtent(msg);
+    int blank_width = FromDIP(GetSize().GetWidth() - 120 - m_label_stat->GetSize().GetWidth() - m_button_play->GetSize().GetWidth());
+    int max_status_width = std::min(blank_width, FromDIP(600));
+
+    wxString display_text = msg;
+    if (msg_size.x > max_status_width) {
+        display_text = wxControl::Ellipsize(msg, dc, wxELLIPSIZE_END, max_status_width);
+        m_label_status->SetToolTip(msg);
+    } else {
+        m_label_status->SetToolTip(wxEmptyString);
+    }
+
+    m_label_status->SetLabel(display_text);
+
     long style = m_label_status->GetWindowStyle() & ~LB_HYPERLINK;
     if (hyperlink) {
         style |= LB_HYPERLINK;
@@ -761,7 +1027,12 @@ void MediaPlayCtrl::on_show_hide(wxShowEvent &evt)
     m_failed_retry = 0;
     if (m_next_retry.IsValid()) // Try open 2 seconds later, to avoid quick play/stop
         m_next_retry = wxDateTime::Now() + wxTimeSpan::Seconds(2);
-    IsShownOnScreen() ? Play() : Stop();
+    if (IsShownOnScreen()) {
+        Play();
+        start_device_image_flow();
+    } else {
+        Stop();
+    }
 }
 
 void MediaPlayCtrl::media_proc()
@@ -773,7 +1044,10 @@ void MediaPlayCtrl::media_proc()
         }
         wxString url = m_tasks.front();
         if (m_tasks.size() >= 2 && !url.IsEmpty() && url[0] != '<' && m_tasks[1] == "<stop>") {
+
+#if !BBL_RELEASE_TO_PUBLIC
             BOOST_LOG_TRIVIAL(trace) << "MediaPlayCtrl: busy skip url: " << url;
+#endif
             m_tasks.pop_front();
             m_tasks.pop_front();
             continue;
@@ -832,7 +1106,7 @@ bool MediaPlayCtrl::start_stream_service(bool *need_install)
     file_url2 = wxURI(file_url2).BuildURI();
     try {
         std::string configs;
-        boost::filesystem::load_string_file(file_ff_cfg, configs);
+        load_string_file(file_ff_cfg, configs);
         std::vector<std::string> configss;
         boost::algorithm::split(configss, configs, boost::algorithm::is_any_of("\r\n"));
         configss.erase(std::remove(configss.begin(), configss.end(), std::string()), configss.end());
@@ -840,7 +1114,7 @@ bool MediaPlayCtrl::start_stream_service(bool *need_install)
         boost::filesystem::path start_dir(boost::filesystem::path(data_dir()) / "plugins");
 #ifdef __WXMSW__
         auto plugins_dir = boost::nowide::widen(data_dir()) + L"\\plugins\\";
-        for (auto dll : {L"BambuSource.dll", L"live555.dll"}) {
+        for (auto dll : {L"BambuSource.dll", L"live555.dll", L"agora_rtc_sdk.dll", L"libaosl.dll", L"libagora-ffmpeg.dll", L"libagora-soundtouch.dll"}) {
             auto file_dll  = tools_dir + dll;
             auto file_dll2 = plugins_dir + dll;
             if (!boost::filesystem::exists(file_dll) || boost::filesystem::last_write_time(file_dll) != boost::filesystem::last_write_time(file_dll2))
@@ -861,7 +1135,10 @@ bool MediaPlayCtrl::start_stream_service(bool *need_install)
         process_source.detach();
         process_ffmpeg.detach();
     } catch (std::exception &e) {
+#if !BBL_RELEASE_TO_PUBLIC
         BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl failed to start camera stream: " << decode_path(e.what());
+#endif
+
         return false;
     }
     return true;

@@ -4,6 +4,20 @@
 #include "Widgets/Label.hpp"
 #include "MsgDialog.hpp"
 #include "libslic3r/Print.hpp"
+#include "BBLUtil.hpp"
+
+#include "DeviceCore/DevConfig.h"
+#include "DeviceCore/DevExtruderSystem.h"
+#include "DeviceCore/DevFilaBlackList.h"
+#include "DeviceCore/DevFilaSystem.h"
+#include "DeviceCore/DevStorage.h"
+#include "DeviceCore/DevNozzleSystem.h"
+#include "DeviceCore/DevNozzleRack.h"
+#include "DeviceCore/DevConfigUtil.h"
+#include "DeviceCore/DevUpgrade.h"
+
+#include "DeviceCore/DevManager.h"
+#include "DeviceCore/DevFilaSystem.h"
 
 #define CALIBRATION_LABEL_SIZE wxSize(FromDIP(150), FromDIP(24))
 #define SYNC_BUTTON_SIZE (wxSize(FromDIP(50), FromDIP(50)))
@@ -12,13 +26,24 @@
 #define LEFT_EXTRUDER_ID  1
 #define RIGHT_EXTRUDER_ID 0
 
+#define MAX_SLOT_NUM 4
+
 namespace Slic3r { namespace GUI {
 static int PA_LINE = 0;
 static int PA_PATTERN = 1;
 
-static bool is_virtual_slot(int ams_id)
-{
-    return ams_id == VIRTUAL_TRAY_MAIN_ID || ams_id == VIRTUAL_TRAY_DEPUTY_ID;
+static std::vector<NozzleVolumeType> volumes = { nvtStandard, nvtHighFlow, nvtTPUHighFlow, nvtHybrid};
+
+static DynamicPrintConfig get_empty_dynamic_print_config() {
+    DynamicPrintConfig empty_config;
+    empty_config.set_key_value("filament_id", new ConfigOptionStrings{""});
+    empty_config.set_key_value("tag_uid", new ConfigOptionStrings{""});
+    empty_config.set_key_value("filament_type", new ConfigOptionStrings{""});
+    empty_config.set_key_value("tray_name", new ConfigOptionStrings{""});
+    empty_config.set_key_value("filament_colour", new ConfigOptionStrings{""});
+    empty_config.set_key_value("filament_exist", new ConfigOptionBools{false});
+
+    return empty_config;
 }
 
 CaliPresetCaliStagePanel::CaliPresetCaliStagePanel(
@@ -78,14 +103,14 @@ void CaliPresetCaliStagePanel::create_panel(wxWindow* parent)
     m_top_sizer->AddSpacer(PRESET_GAP);
     // events
     m_complete_radioBox->Bind(wxEVT_RADIOBUTTON, [this](auto& e) {
-        m_stage_panel_parent->get_current_object()->flow_ratio_calibration_type = COMPLETE_CALIBRATION;
+        m_stage_panel_parent->get_current_object()->GetCalib()->SetFlowRatioCalibType(COMPLETE_CALIBRATION);
         input_panel->Show(false);
         m_stage = CALI_MANUAL_STAGE_1;
         GetParent()->Layout();
         GetParent()->Fit();
         });
     m_fine_radioBox->Bind(wxEVT_RADIOBUTTON, [this](auto& e) {
-        m_stage_panel_parent->get_current_object()->flow_ratio_calibration_type = FINE_CALIBRATION;
+        m_stage_panel_parent->get_current_object()->GetCalib()->SetFlowRatioCalibType(FINE_CALIBRATION);
         input_panel->Show();
         m_stage = CALI_MANUAL_STAGE_2;
         GetParent()->Layout();
@@ -533,7 +558,7 @@ void CalibrationPresetPage::msw_rescale()
         ams_item->msw_rescale();
     for (AMSPreview *ams_item : m_deputy_ams_preview_list)
         ams_item->msw_rescale();
-    for (AMSPreview *ams_item : m_ams_preview_list)
+    for (AMSPreview *ams_item : m_single_ams_preview_list)
         ams_item->msw_rescale();
 
     m_cali_stage_panel->msw_rescale();
@@ -544,15 +569,6 @@ void CalibrationPresetPage::on_sys_color_changed()
 {
     CalibrationWizardPage::on_sys_color_changed();
     m_ams_sync_button->msw_rescale();
-}
-
-int CalibrationPresetPage::get_extruder_id(int ams_id)
-{
-    if (m_ams_id_to_extruder_id_map.find(ams_id) != m_ams_id_to_extruder_id_map.end()) {
-        return m_ams_id_to_extruder_id_map[ams_id];
-    }
-
-    return 0;
 }
 
 void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
@@ -583,16 +599,16 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
             return;
         }
         BOOST_LOG_TRIVIAL(info) << "CalibrationPresetPage: sync_nozzle_info - machine object status:"
-                                << " dev_id = " << curr_obj->dev_id
+                                << " dev_id = " << BBLCrossTalk::Crosstalk_DevId(curr_obj->get_dev_id())
                                 << ", print_type = " << curr_obj->printer_type
                                 << ", printer_status = " << curr_obj->print_status
-                                << ", cali_finished = " << curr_obj->cali_finished
-                                << ", cali_version = " << curr_obj->cali_version
-                                << ", cache_flow_ratio = " << curr_obj->cache_flow_ratio
+                                << ", cali_finished = " << curr_obj->GetCalib()->GetStashCalibFinished()
+                                << ", cali_version = " << curr_obj->GetCalib()->GetCalibVersion()
+                                << ", cache_flow_ratio = " << curr_obj->GetCalib()->GetStashFlowRatio()
                                 << ", sub_task_name = " << curr_obj->subtask_name
                                 << ", gcode_file_name = " << curr_obj->m_gcode_file;
 
-        for (const CaliPresetInfo &preset_info : curr_obj->selected_cali_preset) {
+        for (const CaliPresetInfo &preset_info : curr_obj->GetCalib()->GetSelectedCalibPreset()) {
             BOOST_LOG_TRIVIAL(info) << "CalibrationPresetPage: sync_nozzle_info - selected preset: "
                                     << "tray_id = " << preset_info.tray_id
                                     << ", nozzle_diameter = " << preset_info.nozzle_diameter
@@ -601,10 +617,16 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
                                     << ", name = " << preset_info.name;
         }
 
-        for (auto extruder : curr_obj->m_extder_data.extders) {
-            if (extruder.current_nozzle_type == NozzleType::ntUndefine) {
-                wxString name = _L("left");
-                if (extruder.id == 0) { name = _L("right"); }
+        for (const auto& extruder : curr_obj->GetExtderSystem()->GetExtruders()) {
+            if (extruder.GetNozzleType() == NozzleType::ntUndefine) {
+                if(extruder.GetExtId() == MAIN_EXTRUDER_ID) {
+                    auto rack = curr_obj->GetNozzleRack();
+                    if( rack && rack->IsSupported() && rack->GetRackNozzles().size() > 0) {
+                        continue;
+                    }
+                }
+
+                wxString name = _L(DevPrinterConfigUtil::get_toolhead_display_name(curr_obj->printer_type, extruder.GetExtId(), ToolHeadComponent::Extruder, ToolHeadNameCase::LowerCase, true));
                 wxString msg = wxString::Format(_L("Printer %s nozzle information has not been set. Please configure it before proceeding with the calibration."), name);
                 MessageDialog msg_dlg(nullptr, msg, wxEmptyString, wxICON_WARNING | wxOK);
                 msg_dlg.ShowModal();
@@ -645,6 +667,19 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
         single_nozzle_sizer->Add(m_nozzle_diameter_tips, 0, wxALL, 0);
         single_nozzle_sizer->AddSpacer(PRESET_GAP);
 
+        auto nozzle_volume_type_text = new Label(m_single_nozzle_info_panel, _L("Nozzle Flow"));
+        nozzle_volume_type_text->SetFont(Label::Head_14);
+        nozzle_volume_type_text->Wrap(-1);
+
+        m_comboBox_nozzle_volume = new ComboBox(m_single_nozzle_info_panel, wxID_ANY, "", wxDefaultPosition, CALIBRATION_COMBOX_SIZE, 0, nullptr, wxCB_READONLY);
+        m_comboBox_nozzle_volume->Disable();
+
+        single_nozzle_sizer->Add(nozzle_volume_type_text, 0, wxALL, 0);
+        single_nozzle_sizer->AddSpacer(FromDIP(5));
+        single_nozzle_sizer->Add(m_comboBox_nozzle_volume, 0, wxALL, 0);
+        single_nozzle_sizer->AddSpacer(FromDIP(5));
+        single_nozzle_sizer->AddSpacer(PRESET_GAP);
+
         m_single_nozzle_info_panel->SetSizer(single_nozzle_sizer);
         panel_sizer->Add(m_single_nozzle_info_panel);
     }
@@ -661,7 +696,8 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
         //nozzle_volume_sizer->AddSpacer(FromDIP(10));
 
         wxBoxSizer *      type_sizer  = new wxBoxSizer(wxHORIZONTAL);
-        m_left_nozzle_volume_type_sizer  = new wxStaticBoxSizer(wxVERTICAL, m_multi_nozzle_info_panel, _L("Left Nozzle"));
+        std::string cwp_pt = curr_obj ? curr_obj->printer_type : wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
+        m_left_nozzle_volume_type_sizer  = new wxStaticBoxSizer(wxVERTICAL, m_multi_nozzle_info_panel, _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
         {
             //wxBoxSizer *nozzle_diameter_sizer = new wxBoxSizer(wxHORIZONTAL);
             auto        nozzle_diameter_text  = new Label(m_multi_nozzle_info_panel, _L("Nozzle Diameter"));
@@ -695,7 +731,7 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
             //m_left_nozzle_volume_type_sizer->Add(nozzle_volume_sizer);
         }
 
-        m_right_nozzle_volume_type_sizer = new wxStaticBoxSizer(wxVERTICAL, m_multi_nozzle_info_panel, _L("Right Nozzle"));
+        m_right_nozzle_volume_type_sizer = new wxStaticBoxSizer(wxVERTICAL, m_multi_nozzle_info_panel, _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
         {
             //wxBoxSizer *nozzle_diameter_sizer = new wxBoxSizer(wxHORIZONTAL);
             auto        nozzle_diameter_text  = new Label(m_multi_nozzle_info_panel, _L("Nozzle Diameter"));
@@ -703,6 +739,7 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
             nozzle_diameter_text->Wrap(-1);
 
             m_right_comboBox_nozzle_dia = new ComboBox(m_multi_nozzle_info_panel, wxID_ANY, "", wxDefaultPosition, CALIBRATION_FILAMENT_COMBOX_SIZE, 0, nullptr, wxCB_READONLY);
+            m_right_comboBox_nozzle_dia->Bind(wxEVT_COMMAND_COMBOBOX_SELECTED, &CalibrationPresetPage::on_select_nozzle, this);
             m_right_comboBox_nozzle_dia->Disable();
 
             m_right_nozzle_volume_type_sizer->AddSpacer(FromDIP(5));
@@ -717,6 +754,7 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
             nozzle_volume_type_text->Wrap(-1);
 
             m_right_comboBox_nozzle_volume = new ComboBox(m_multi_nozzle_info_panel, wxID_ANY, "", wxDefaultPosition, CALIBRATION_FILAMENT_COMBOX_SIZE, 0, nullptr, wxCB_READONLY);
+            m_right_comboBox_nozzle_volume->Bind(wxEVT_COMMAND_COMBOBOX_SELECTED, &CalibrationPresetPage::on_select_nozzle, this);
             m_right_comboBox_nozzle_volume->Disable();
 
             m_right_nozzle_volume_type_sizer->Add(nozzle_volume_type_text, 0, wxLEFT | wxRIGHT, 10);
@@ -785,18 +823,45 @@ void CalibrationPresetPage::create_selection_panel(wxWindow* parent)
     m_comboBox_bed_type->Bind(wxEVT_COMBOBOX, &CalibrationPresetPage::on_select_plate_type, this);
 }
 
-#define NOZZLE_LIST_COUNT       4
-#define NOZZLE_LIST_DEFAULT     1
-float nozzle_diameter_list[NOZZLE_LIST_COUNT] = {0.2, 0.4, 0.6, 0.8 };
+static std::vector<NozzleDiameterType> nozzle_diameters = {
+    NozzleDiameterType::NOZZLE_DIAMETER_0_2,
+    NozzleDiameterType::NOZZLE_DIAMETER_0_4,
+    NozzleDiameterType::NOZZLE_DIAMETER_0_6,
+    NozzleDiameterType::NOZZLE_DIAMETER_0_8,
+};
+
+template<typename T>
+bool switch_combox_to_target(ComboBox* combox, const T& target)
+{
+    for(unsigned int i=0; i < combox->GetCount(); i++) {
+        if(combox->GetClientData(i) != nullptr && target == T(*(int*)combox->GetClientData(i))) {
+            combox->SetSelection(i);
+            return true;
+        }
+    }
+    combox->SetSelection(-1);
+    return false;
+}
 
 void CalibrationPresetPage::init_selection_values()
 {
-    // init nozzle diameter
-    m_comboBox_nozzle_dia->Clear();
-    for (int i = 0; i < NOZZLE_LIST_COUNT; i++) {
-        m_comboBox_nozzle_dia->AppendString(wxString::Format("%1.1f mm", nozzle_diameter_list[i]));
+    // init nozzle diameter and nozzle volume
+    {
+        m_comboBox_nozzle_dia->Clear();
+        for (auto diameter : nozzle_diameters) {
+            m_comboBox_nozzle_dia->Append(wxString::Format("%1.1f mm", DevNozzle::ToNozzleDiameterFloat(diameter)), wxNullBitmap, new int{diameter});
+        }
+        switch_combox_to_target(m_comboBox_nozzle_dia, NozzleDiameterType::NOZZLE_DIAMETER_0_4);
+
+        m_comboBox_nozzle_volume->Clear();
+
+        auto volume_diamters_map = CalibUtils::get_supported_nozzle_volume_and_diameters(curr_obj);
+        for(const auto & [volume_type, diameters] : volume_diamters_map) {
+            m_comboBox_nozzle_volume->Append(DevNozzle::GetNozzleVolumeTypeStr(volume_type), wxNullBitmap, new int{volume_type});
+        }
+
+        switch_combox_to_target(m_comboBox_nozzle_volume, NozzleVolumeType::nvtStandard);
     }
-    m_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
 
     Preset* cur_printer_preset = get_printer_preset(curr_obj, 0.4);
 
@@ -835,47 +900,69 @@ void CalibrationPresetPage::init_selection_values()
     // left
     {
         m_left_comboBox_nozzle_dia->Clear();
-        for (int i = 0; i < NOZZLE_LIST_COUNT; i++) {
-            m_left_comboBox_nozzle_dia->AppendString(wxString::Format("%1.1f mm", nozzle_diameter_list[i]));
+        for (auto diameter : nozzle_diameters) {
+            m_left_comboBox_nozzle_dia->Append(wxString::Format("%1.1f mm", DevNozzle::ToNozzleDiameterFloat(diameter)), wxNullBitmap, new int{diameter});
         }
-        m_left_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
+        switch_combox_to_target(m_left_comboBox_nozzle_dia, NozzleDiameterType::NOZZLE_DIAMETER_0_4);
 
         m_left_comboBox_nozzle_volume->Clear();
-        const ConfigOptionDef *nozzle_volume_type_def = print_config_def.get("nozzle_volume_type");
-        if (nozzle_volume_type_def && nozzle_volume_type_def->enum_keys_map) {
-            for (auto item : nozzle_volume_type_def->enum_labels) {
-                m_left_comboBox_nozzle_volume->AppendString(_L(item));
-            }
+
+        auto volume_diameters_map = CalibUtils::get_supported_nozzle_volume_and_diameters(curr_obj);
+        for(const auto & [volume_type, diameters] : volume_diameters_map) {
+            m_left_comboBox_nozzle_volume->Append(DevNozzle::GetNozzleVolumeTypeStr(volume_type), wxNullBitmap, new int{volume_type});
         }
 
-        m_left_comboBox_nozzle_volume->SetSelection(int(NozzleVolumeType::nvtStandard));
+        switch_combox_to_target(m_left_comboBox_nozzle_volume, NozzleVolumeType::nvtStandard);
     }
 
     // right
     {
         m_right_comboBox_nozzle_dia->Clear();
-        for (int i = 0; i < NOZZLE_LIST_COUNT; i++) {
-            m_right_comboBox_nozzle_dia->AppendString(wxString::Format("%1.1f mm", nozzle_diameter_list[i]));
+        for (auto diameter : nozzle_diameters) {
+            m_right_comboBox_nozzle_dia->Append(wxString::Format("%1.1f mm", DevNozzle::ToNozzleDiameterFloat(diameter)), wxNullBitmap, new int{diameter});
         }
-        m_right_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
+        switch_combox_to_target(m_right_comboBox_nozzle_dia, NozzleDiameterType::NOZZLE_DIAMETER_0_4);
 
         m_right_comboBox_nozzle_volume->Clear();
-        const ConfigOptionDef *nozzle_volume_type_def = print_config_def.get("nozzle_volume_type");
-        if (nozzle_volume_type_def && nozzle_volume_type_def->enum_keys_map) {
-            for (auto item : nozzle_volume_type_def->enum_labels) {
-                m_right_comboBox_nozzle_volume->AppendString(_L(item));
-            }
+
+        auto volume_diameters_map = CalibUtils::get_supported_nozzle_volume_and_diameters(curr_obj);
+        for(const auto & [volume_type, diameters] : volume_diameters_map) {
+            m_right_comboBox_nozzle_volume->Append(DevNozzle::GetNozzleVolumeTypeStr(volume_type), wxNullBitmap, new int{volume_type});
         }
 
-        m_right_comboBox_nozzle_volume->SetSelection(int(NozzleVolumeType::nvtStandard));
+        switch_combox_to_target(m_right_comboBox_nozzle_volume, NozzleVolumeType::nvtStandard);
     }
+}
+
+
+void CalibrationPresetPage::init_filament_list_tips(){
+    std::string pt = curr_obj ? curr_obj->printer_type :
+        wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
+    wxString main_nozzle_name = _L(DevPrinterConfigUtil::get_toolhead_display_name(pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase));
+    wxString deputy_nozzle_name = _L(DevPrinterConfigUtil::get_toolhead_display_name(pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase));
+    m_tips_map["base"] = std::make_pair(true, _L("Tips for calibration material: \n- Materials that can share same hot bed temperature\n- Different filament brand and family(Brand = Bambu, Family = Basic, Matte)\n"));
+    m_tips_map["bowden_right"] = std::make_pair(false, wxString::Format("- %s " + _L("(Aux) does not support automatic flow calibration."), main_nozzle_name));
+    m_tips_map["bowden_left"] = std::make_pair(false, wxString::Format("- %s " + _L("(Aux) does not support automatic flow calibration."), deputy_nozzle_name));
+    m_tips_map["rack"] = std::make_pair(false, _L("- Note: The hotend's number is tied to the holder. When the hotend is moved to a new holder, its number will update automatically.\n"));
+}
+
+wxString CalibrationPresetPage::get_filament_tips(){
+    wxString tips;
+    for(auto &item : m_tips_map){
+        if(item.second.first){
+            tips += item.second.second;
+        }
+    }
+    return tips;
 }
 
 void CalibrationPresetPage::create_filament_list_panel(wxWindow* parent)
 {
     auto panel_sizer = new wxBoxSizer(wxVERTICAL);
 
-    m_filament_list_tips = new Label(parent, _L("Tips for calibration material: \n- Materials that can share same hot bed temperature\n- Different filament brand and family(Brand = Bambu, Family = Basic, Matte)"));
+    init_filament_list_tips();
+
+    m_filament_list_tips = new Label(parent, get_filament_tips());
     m_filament_list_tips->Hide();
     m_filament_list_tips->SetFont(Label::Body_13);
     m_filament_list_tips->SetForegroundColour(wxColour(145, 145, 145));
@@ -883,64 +970,16 @@ void CalibrationPresetPage::create_filament_list_panel(wxWindow* parent)
     panel_sizer->Add(m_filament_list_tips, 0, wxBOTTOM, FromDIP(10));
 
     // Preview item
-    m_multi_ams_panel = new wxPanel(parent);
-    auto multi_ams_sizer = new wxBoxSizer(wxVERTICAL);
-    auto ams_items_sizer = new wxBoxSizer(wxHORIZONTAL);
-    for (int i = 0; i < 5; i++) {
-        AMSModel ams_type  = AMSModel::GENERIC_AMS;
-        AMSinfo temp_info = AMSinfo{ std::to_string(i), std::vector<Caninfo>{} };
-        if (i == 4) {
-            temp_info.ams_type = AMSModel::EXT_AMS;
-            ams_type           = AMSModel::EXT_AMS;
-        }
-        auto amsitem = new AMSPreview(m_multi_ams_panel, wxID_ANY, temp_info, ams_type);
-        amsitem->Bind(wxEVT_LEFT_DOWN, [this, amsitem](wxMouseEvent& e) {
-            update_filament_combobox(amsitem->get_ams_id());
-            e.Skip();
-            });
-        m_ams_preview_list.push_back(amsitem);
-        ams_items_sizer->Add(amsitem, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(6));
-    }
-    multi_ams_sizer->Add(ams_items_sizer, 0);
-    multi_ams_sizer->AddSpacer(FromDIP(10));
-    m_multi_ams_panel->SetSizer(multi_ams_sizer);
+    m_single_ams_preview_panel = new wxPanel(parent);
+    panel_sizer->Add(m_single_ams_preview_panel);
 
-    panel_sizer->Add(m_multi_ams_panel);
+    m_single_ams_items_panel   = new wxPanel(parent);
+    m_single_ams_items_panel->SetSizer(create_slot_items_sizer(m_single_ams_items_panel, m_filament_comboBox_list, ExtruderRole::SINGLE_EXTRUDER));
 
-    auto filament_fgSizer = new wxFlexGridSizer(2, 2, FromDIP(10), CALIBRATION_FGSIZER_HGAP);
-    for (int i = 0; i < 4; i++) {
-        auto filament_comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
-        wxRadioButton* radio_btn = new wxRadioButton(m_filament_list_panel, wxID_ANY, "");
-        CheckBox* check_box = new CheckBox(m_filament_list_panel);
-        check_box->SetBackgroundColour(*wxWHITE);
-        FilamentComboBox* fcb = new FilamentComboBox(m_filament_list_panel);
-        fcb->SetRadioBox(radio_btn);
-        fcb->SetCheckBox(check_box);
-        fcb->set_select_mode(CalibrationFilamentMode::CALI_MODEL_SINGLE);
-        filament_comboBox_sizer->Add(radio_btn, 0, wxALIGN_CENTER);
-        filament_comboBox_sizer->Add(check_box, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(8));
-        filament_comboBox_sizer->Add(fcb, 0, wxALIGN_CENTER);
-        filament_fgSizer->Add(filament_comboBox_sizer, 0);
+    // set default selelected
+    m_filament_comboBox_list[0]->GetRadioBox()->SetValue(true);
 
-        fcb->Bind(EVT_CALI_TRAY_CHANGED, &CalibrationPresetPage::on_select_tray, this);
-
-        radio_btn->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent& evt) {
-            wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-            event.SetEventObject(this);
-            wxPostEvent(this, event);
-            });
-        check_box->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent& evt) {
-            wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-            event.SetEventObject(this);
-            wxPostEvent(this, event);
-            evt.Skip();
-            });
-        m_filament_comboBox_list.push_back(fcb);
-
-        if (i == 0)
-            radio_btn->SetValue(true);
-    }
-    panel_sizer->Add(filament_fgSizer, 0);
+    panel_sizer->Add(m_single_ams_items_panel, 0);
 
     parent->SetSizer(panel_sizer);
     panel_sizer->Fit(parent);
@@ -954,39 +993,136 @@ float CalibrationPresetPage::get_nozzle_diameter(int extruder_id) const
 
     if (curr_obj->is_multi_extruders()) {
         if (extruder_id == LEFT_EXTRUDER_ID) {
-            if (m_left_comboBox_nozzle_dia->GetSelection() >= 0 && m_left_comboBox_nozzle_dia->GetSelection() < NOZZLE_LIST_COUNT) {
-                nozzle_dia = nozzle_diameter_list[m_left_comboBox_nozzle_dia->GetSelection()];
+            auto sel = m_left_comboBox_nozzle_dia->GetSelection();
+            if(sel != wxNOT_FOUND) {
+                NozzleDiameterType diameter = NozzleDiameterType(*(int*)m_left_comboBox_nozzle_dia->GetClientData(sel));
+                nozzle_dia = DevNozzle::ToNozzleDiameterFloat(diameter);
             }
         } else if (extruder_id == RIGHT_EXTRUDER_ID) {
-            if (m_right_comboBox_nozzle_dia->GetSelection() >= 0 && m_right_comboBox_nozzle_dia->GetSelection() < NOZZLE_LIST_COUNT) {
-                nozzle_dia = nozzle_diameter_list[m_right_comboBox_nozzle_dia->GetSelection()];
+            auto sel = m_right_comboBox_nozzle_dia->GetSelection();
+            if(sel != wxNOT_FOUND) {
+                NozzleDiameterType diameter = NozzleDiameterType(*(int*)m_right_comboBox_nozzle_dia->GetClientData(sel));
+                nozzle_dia = DevNozzle::ToNozzleDiameterFloat(diameter);
             }
         }
     }
-    else if (m_comboBox_nozzle_dia->GetSelection() >= 0 && m_comboBox_nozzle_dia->GetSelection() < NOZZLE_LIST_COUNT) {
-        nozzle_dia = nozzle_diameter_list[m_comboBox_nozzle_dia->GetSelection()];
+    else if (m_comboBox_nozzle_dia->GetSelection() != wxNOT_FOUND) {
+        auto sel = m_comboBox_nozzle_dia->GetSelection();
+        NozzleDiameterType diameter = NozzleDiameterType(*(int*)m_comboBox_nozzle_dia->GetClientData(sel));
+        nozzle_dia = DevNozzle::ToNozzleDiameterFloat(diameter);
     }
 
     return nozzle_dia;
 }
 
-NozzleVolumeType CalibrationPresetPage::get_nozzle_volume_type(int extruder_id) const
+NozzleVolumeType CalibrationPresetPage::get_nozzle_volume_type(int nozzle_pos_id) const
 {
-    if (extruder_id == LEFT_EXTRUDER_ID) {
-        return NozzleVolumeType(m_left_comboBox_nozzle_volume->GetSelection());
-    }
-    else if (extruder_id == RIGHT_EXTRUDER_ID) {
-        return NozzleVolumeType(m_right_comboBox_nozzle_volume->GetSelection());
+    if (curr_obj) {
+        auto nozzle = curr_obj->get_nozzle_by_id_code(nozzle_pos_id);
+        return DevNozzle::ToNozzleVolumeType(nozzle.GetNozzleFlowType());
     }
     return NozzleVolumeType::nvtStandard;
 }
 
 ExtruderType CalibrationPresetPage::get_extruder_type(int extruder_id) const
 {
-    if (m_extrder_types.size() > extruder_id)
-        return ExtruderType(m_extrder_types[extruder_id]);
-    else {
-        return ExtruderType::etDirectDrive;
+    if (curr_obj) {
+        int extruder_idx = 0;
+        if (curr_obj->is_multi_extruders()) {
+            if (extruder_id == RIGHT_EXTRUDER_ID) {
+                extruder_idx = 1;
+            }
+        }
+        if (m_extrder_types.size() > extruder_idx)
+            return m_extrder_types[extruder_idx];
+    }
+    return ExtruderType::etDirectDrive;
+}
+
+wxSizer* CalibrationPresetPage::create_ams_items_sizer(wxPanel* ams_preview_panel, std::vector<AMSPreview*> &ams_preview_list, std::vector<AMSinfo> &ams_info, ExtruderRole role){
+    /* clear ams_preview_list */
+    for (auto &item : ams_preview_list) {
+        delete item;
+    }
+    ams_preview_list.clear();
+
+    /* create ams_preview_list */
+    auto ams_items_sizer = new wxBoxSizer(wxHORIZONTAL);
+    for (auto &info : ams_info) {
+        auto preview_ams_item = new AMSPreview(ams_preview_panel, wxID_ANY, info);
+        preview_ams_item->Update(info);
+        preview_ams_item->Open();
+        ams_preview_list.push_back(preview_ams_item);
+        std::string ams_id = preview_ams_item->get_ams_id();
+        preview_ams_item->Bind(wxEVT_LEFT_DOWN, [this, ams_id, role](wxMouseEvent &e) {
+            update_extruder_filament_combobox(role, ams_id);
+            e.Skip();
+        });
+        ams_items_sizer->Add(preview_ams_item, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(6));
+    }
+    return ams_items_sizer;
+}
+
+wxSizer* CalibrationPresetPage::create_slot_items_sizer(wxPanel* slot_items_panel, FilamentComboBoxList& filament_comboBox_list, ExtruderRole extuder_role){
+    wxSizer* slot_ams_items_sizer;
+    if(extuder_role == ExtruderRole::SINGLE_EXTRUDER){
+        slot_ams_items_sizer = new wxFlexGridSizer(2, 2, FromDIP(10), CALIBRATION_FGSIZER_HGAP);
+    }else if(extuder_role == ExtruderRole::MAIN_EXTRUDER || extuder_role == ExtruderRole::DEPUTY_EXTRUDER){
+        slot_ams_items_sizer = new wxBoxSizer(wxVERTICAL);
+    }
+
+    for (int i = 0; i < MAX_SLOT_NUM; i++) { // 4 slots
+        auto           filament_comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
+
+        wxRadioButton *radio_btn               = new wxRadioButton(slot_items_panel, wxID_ANY, "");
+        CheckBox *     check_box               = new CheckBox(slot_items_panel);
+        check_box->SetBackgroundColour(*wxWHITE);
+
+        int index = extuder_role == ExtruderRole::MAIN_EXTRUDER ? (i + 4) : i;
+        FilamentComboBox *fcb = new FilamentComboBox(slot_items_panel, index);
+        fcb->SetRadioBox(radio_btn);
+        fcb->SetCheckBox(check_box);
+        fcb->SetExtuderRole(extuder_role);
+        fcb->set_select_mode(CalibrationFilamentMode::CALI_MODEL_SINGLE);
+
+        filament_comboBox_sizer->Add(radio_btn, 0, wxALIGN_CENTER);
+        filament_comboBox_sizer->Add(check_box, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(8));
+        filament_comboBox_sizer->Add(fcb, 0, wxALIGN_CENTER);
+        slot_ams_items_sizer->Add(filament_comboBox_sizer, 0);
+
+        fcb->Bind(EVT_CALI_TRAY_CHANGED, &CalibrationPresetPage::on_select_tray, this);
+
+        radio_btn->Bind(wxEVT_RADIOBUTTON, [this, extuder_role](wxCommandEvent &evt) {
+            wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
+            event.SetEventObject(this);
+            wxPostEvent(this, event);
+
+            /* note: radio button is only used for manual cali mode */
+            manage_filament_radio_btn(extuder_role);
+        });
+
+        check_box->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent &evt) {
+            wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
+            event.SetEventObject(this);
+            wxPostEvent(this, event);
+            evt.Skip();
+        });
+
+        filament_comboBox_list.emplace_back(fcb);
+    }
+    return slot_ams_items_sizer;
+}
+
+/*main radio and deputy radio is incompatible in manual cali mode*/
+void CalibrationPresetPage::manage_filament_radio_btn(ExtruderRole extuder_role){
+    if(extuder_role == ExtruderRole::MAIN_EXTRUDER) {
+        for(auto &fcb : m_deputy_filament_comboBox_list) {
+            fcb->GetRadioBox()->SetValue(false);
+        }
+    } else if(extuder_role == ExtruderRole::DEPUTY_EXTRUDER) {
+        for(auto &fcb : m_main_filament_comboBox_list) {
+            fcb->GetRadioBox()->SetValue(false);
+        }
     }
 }
 
@@ -1004,144 +1140,56 @@ void CalibrationPresetPage::create_multi_extruder_filament_list_panel(wxWindow *
     m_multi_extruder_ams_panel_sizer->Add(m_filament_list_tips, 0, wxBOTTOM, FromDIP(10));
 
     {
+        m_main_filament_cali_panel = new wxPanel(parent);
         // 1. Preview item
-        m_main_sizer              = new wxStaticBoxSizer(wxVERTICAL, parent, "Main");
-        m_main_ams_preview_panel  = new wxPanel(parent);
-        auto ams_items_sizer      = new wxBoxSizer(wxHORIZONTAL);
-        for (int i = 0; i < 5; i++) {  // most connect 4 ams(multi + single)
-            AMSModel ams_type = AMSModel::GENERIC_AMS;
-            AMSinfo temp_info     = AMSinfo{std::to_string(i), std::vector<Caninfo>{}};
-            if (i == 4) {
-                temp_info.ams_type = AMSModel::EXT_AMS;
-                ams_type           = AMSModel::EXT_AMS;
-            }
-            auto preview_ams_item = new AMSPreview(m_main_ams_preview_panel, wxID_ANY, temp_info, ams_type);
-            m_main_ams_preview_list.push_back(preview_ams_item);
-            size_t index = m_main_ams_preview_list.size() - 1;
-            preview_ams_item->Bind(wxEVT_LEFT_DOWN, [this, index](wxMouseEvent &e) {
-                update_multi_extruder_filament_combobox(m_main_ams_preview_list[index]->get_ams_id(), 0);
-                e.Skip();
-            });
-            ams_items_sizer->Add(preview_ams_item, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(6));
-        }
-        m_main_ams_preview_panel->SetSizer(ams_items_sizer);
+        m_main_sizer              = new wxStaticBoxSizer(wxVERTICAL, m_main_filament_cali_panel, "Main");
+        m_main_ams_preview_panel  = new wxPanel(m_main_filament_cali_panel);
         m_main_sizer->Add(m_main_ams_preview_panel);
+        m_main_filament_cali_panel->SetSizer(m_main_sizer);
 
         // 2. AMS item
-        m_main_ams_items_sizer = new wxBoxSizer(wxVERTICAL);
-        for (int i = 0; i < 4; i++) { // 4 slots
-            auto           filament_comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
-            wxRadioButton *radio_btn               = new wxRadioButton(m_multi_exutrder_filament_list_panel, wxID_ANY, "");
-            CheckBox *     check_box               = new CheckBox(m_multi_exutrder_filament_list_panel);
-            check_box->SetBackgroundColour(*wxWHITE);
-            FilamentComboBox *fcb = new FilamentComboBox(m_multi_exutrder_filament_list_panel);
-            fcb->SetRadioBox(radio_btn);
-            fcb->SetCheckBox(check_box);
-            fcb->set_select_mode(CalibrationFilamentMode::CALI_MODEL_SINGLE);
-            filament_comboBox_sizer->Add(radio_btn, 0, wxALIGN_CENTER);
-            filament_comboBox_sizer->Add(check_box, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(8));
-            filament_comboBox_sizer->Add(fcb, 0, wxALIGN_CENTER);
-            m_main_ams_items_sizer->Add(filament_comboBox_sizer, 0);
+        m_main_ams_items_panel    = new wxPanel(m_main_filament_cali_panel);
+        m_main_ams_items_panel->SetSizer(create_slot_items_sizer(m_main_ams_items_panel, m_main_filament_comboBox_list, ExtruderRole::MAIN_EXTRUDER));
 
-            fcb->Bind(EVT_CALI_TRAY_CHANGED, &CalibrationPresetPage::on_select_tray, this);
-            m_main_filament_comboBox_list.emplace_back(fcb);
+        // set default selelected
+        m_main_filament_comboBox_list[0]->GetRadioBox()->SetValue(true);
 
-            radio_btn->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &evt) {
-                wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-                event.SetEventObject(this);
-                wxPostEvent(this, event);
-            });
-            check_box->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent &evt) {
-                wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-                event.SetEventObject(this);
-                wxPostEvent(this, event);
-                evt.Skip();
-            });
-
-            if (i == 0)
-                radio_btn->SetValue(true);
-        }
-
-        m_main_sizer->Add(m_main_ams_items_sizer, 1, wxEXPAND | wxALL, 10);
+        m_main_sizer->Add(m_main_ams_items_panel, 0, wxALL, 10);
     }
 
     {
+        m_deputy_filament_cali_panel = new wxPanel(parent);
         // 1. Preview item
-        m_deputy_sizer             = new wxStaticBoxSizer(wxVERTICAL, parent, "Deputy");
-        m_deputy_ams_preview_panel = new wxPanel(parent);
-        auto ams_items_sizer     = new wxBoxSizer(wxHORIZONTAL);
-        for (int i = 0; i < 5; i++) { // most connect 4 ams(multi + single) + 1 vt_slot
-            AMSModel ams_type  = AMSModel::GENERIC_AMS;
-            AMSinfo temp_info        = AMSinfo{std::to_string(i), std::vector<Caninfo>{}};
-            if (i == 4) {
-                temp_info.ams_type = AMSModel::EXT_AMS;
-                ams_type           = AMSModel::EXT_AMS;
-            }
-            auto preview_ams_item = new AMSPreview(m_deputy_ams_preview_panel, wxID_ANY, temp_info, ams_type);
-            m_deputy_ams_preview_list.push_back(preview_ams_item);
-            size_t index = m_deputy_ams_preview_list.size() - 1;
-            preview_ams_item->Bind(wxEVT_LEFT_DOWN, [this, index](wxMouseEvent &e) {
-                update_multi_extruder_filament_combobox(m_deputy_ams_preview_list[index]->get_ams_id(), 1);
-                e.Skip();
-            });
-            ams_items_sizer->Add(preview_ams_item, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(6));
-        }
-
-        m_deputy_ams_preview_panel->SetSizer(ams_items_sizer);
+        m_deputy_sizer             = new wxStaticBoxSizer(wxVERTICAL, m_deputy_filament_cali_panel, "Deputy");
+        m_deputy_ams_preview_panel = new wxPanel(m_deputy_filament_cali_panel);
         m_deputy_sizer->Add(m_deputy_ams_preview_panel);
+        m_deputy_filament_cali_panel->SetSizer(m_deputy_sizer);
 
         // 2. AMS item
-        m_deputy_ams_items_sizer = new wxBoxSizer(wxVERTICAL);
-        for (int i = 0; i < 4; ++i) {  // 4 slots
-            auto           filament_comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
-            wxRadioButton *radio_btn               = new wxRadioButton(m_multi_exutrder_filament_list_panel, wxID_ANY, "");
-            CheckBox *     check_box               = new CheckBox(m_multi_exutrder_filament_list_panel);
-            check_box->SetBackgroundColour(*wxWHITE);
-            FilamentComboBox *fcb = new FilamentComboBox(m_multi_exutrder_filament_list_panel);
-            fcb->SetRadioBox(radio_btn);
-            fcb->SetCheckBox(check_box);
-            fcb->set_select_mode(CalibrationFilamentMode::CALI_MODEL_SINGLE);
-            filament_comboBox_sizer->Add(radio_btn, 0, wxALIGN_CENTER);
-            filament_comboBox_sizer->Add(check_box, 0, wxALIGN_CENTER | wxRIGHT, FromDIP(8));
-            filament_comboBox_sizer->Add(fcb, 0, wxALIGN_CENTER);
-            m_deputy_ams_items_sizer->Add(filament_comboBox_sizer, 0);
-
-            fcb->Bind(EVT_CALI_TRAY_CHANGED, &CalibrationPresetPage::on_select_tray, this);
-            m_deputy_filament_comboBox_list.emplace_back(fcb);
-
-            radio_btn->Bind(wxEVT_RADIOBUTTON, [this](wxCommandEvent &evt) {
-                wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-                event.SetEventObject(this);
-                wxPostEvent(this, event);
-            });
-            check_box->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent &evt) {
-                wxCommandEvent event(EVT_CALI_TRAY_CHANGED);
-                event.SetEventObject(this);
-                wxPostEvent(this, event);
-                evt.Skip();
-            });
-        }
-
-        m_deputy_sizer->Add(m_deputy_ams_items_sizer, 1, wxEXPAND | wxALL, 10);
+        m_deputy_ams_items_panel = new wxPanel(m_deputy_filament_cali_panel);
+        m_deputy_ams_items_panel->SetSizer(create_slot_items_sizer(m_deputy_ams_items_panel, m_deputy_filament_comboBox_list, ExtruderRole::DEPUTY_EXTRUDER));
+        m_deputy_sizer->Add(m_deputy_ams_items_panel, 0, wxEXPAND | wxALL, 10);
     }
 
+    std::string cwp_pt = curr_obj ? curr_obj->printer_type : wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
     m_multi_exturder_ams_sizer = new wxBoxSizer(wxHORIZONTAL);
     if (m_main_extruder_on_left) {
-        m_main_sizer->GetStaticBox()->SetLabel(_L("Left Nozzle"));
-        m_deputy_sizer->GetStaticBox()->SetLabel(_L("Right Nozzle"));
-        m_multi_exturder_ams_sizer->Add(m_main_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
-        m_multi_exturder_ams_sizer->Add(m_deputy_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+        m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        m_multi_exturder_ams_sizer->Add(m_main_filament_cali_panel, 0, wxALL | wxALIGN_BOTTOM, 10);
+        m_multi_exturder_ams_sizer->Add(m_deputy_filament_cali_panel, 0, wxALL | wxALIGN_BOTTOM, 10);
     }
     else {
-        m_main_sizer->GetStaticBox()->SetLabel(_L("Right Nozzle"));
-        m_deputy_sizer->GetStaticBox()->SetLabel(_L("Left Nozzle"));
-        m_multi_exturder_ams_sizer->Add(m_deputy_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
-        m_multi_exturder_ams_sizer->Add(m_main_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+        m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        m_multi_exturder_ams_sizer->Add(m_deputy_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+        m_multi_exturder_ams_sizer->Add(m_main_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
     }
     m_multi_extruder_ams_panel_sizer->Add(m_multi_exturder_ams_sizer);
 
     parent->SetSizer(m_multi_extruder_ams_panel_sizer);
     m_multi_extruder_ams_panel_sizer->Fit(parent);
+    // Layout();
 }
 
 void CalibrationPresetPage::create_page(wxWindow* parent)
@@ -1206,6 +1254,7 @@ void CalibrationPresetPage::create_page(wxWindow* parent)
     m_sending_panel->get_sending_progress_bar()->set_cancel_callback_fina([this]() {
         on_cali_cancel_job();
         });
+    m_sending_panel->Bind(EVT_SHOW_ERROR_FAIL_SEND, [this](auto &event){on_cali_cancel_job();});
     m_sending_panel->Hide();
 
     m_custom_range_panel = new CaliPresetCustomRangePanel(parent);
@@ -1219,7 +1268,8 @@ void CalibrationPresetPage::create_page(wxWindow* parent)
     m_top_sizer->Add(m_selection_panel, 0);
     m_top_sizer->Add(m_filament_list_panel, 0);
     m_top_sizer->Add(m_multi_exutrder_filament_list_panel, 0);
-    m_top_sizer->Add(m_pa_cali_method_combox, 0);
+    if (m_pa_cali_method_combox)
+        m_top_sizer->Add(m_pa_cali_method_combox, 0);
     m_top_sizer->Add(m_custom_range_panel, 0);
     m_top_sizer->AddSpacer(FromDIP(15));
     m_top_sizer->Add(m_warning_panel, 0);
@@ -1347,14 +1397,14 @@ void CalibrationPresetPage::on_choose_ext_spool(wxCommandEvent& event)
 void CalibrationPresetPage::on_select_tray(wxCommandEvent& event)
 {
     check_filament_compatible();
-
+    set_cali_method(m_cali_method);
     on_recommend_input_value();
 }
 
 void CalibrationPresetPage::on_switch_ams(std::string ams_id)
 {
-    for (auto i = 0; i < m_ams_preview_list.size(); i++) {
-        AMSPreview *item = m_ams_preview_list[i];
+    for (auto i = 0; i < m_single_ams_preview_list.size(); i++) {
+        AMSPreview *item = m_single_ams_preview_list[i];
         if (item->get_ams_id() == ams_id) {
             item->OnSelected();
         } else {
@@ -1362,7 +1412,7 @@ void CalibrationPresetPage::on_switch_ams(std::string ams_id)
         }
     }
 
-    update_filament_combobox(ams_id);
+    update_extruder_filament_combobox(ExtruderRole::SINGLE_EXTRUDER, ams_id);
 
     select_default_compatible_filament();
 
@@ -1372,7 +1422,7 @@ void CalibrationPresetPage::on_switch_ams(std::string ams_id)
 void CalibrationPresetPage::on_recommend_input_value()
 {
     //TODO fix this
-    std::map<int, Preset *> selected_filaments = get_selected_filaments();
+    std::vector<CaliFilamentInfo> selected_filaments = get_selected_filaments();
     if (selected_filaments.empty())
         return;
 
@@ -1380,7 +1430,7 @@ void CalibrationPresetPage::on_recommend_input_value()
 
     }
     else if (m_cali_mode == CalibMode::Calib_Flow_Rate && m_cali_stage_panel) {
-        Preset *selected_filament_preset = selected_filaments.begin()->second;
+        Preset *selected_filament_preset = selected_filaments.begin()->filament_preset;
         if (selected_filament_preset) {
             const ConfigOptionFloatsNullable* flow_ratio_opt = selected_filament_preset->config.option<ConfigOptionFloatsNullable>("filament_flow_ratio");
             if (flow_ratio_opt) {
@@ -1389,7 +1439,7 @@ void CalibrationPresetPage::on_recommend_input_value()
         }
     }
     else if (m_cali_mode == CalibMode::Calib_Vol_speed_Tower) {
-        Preset* selected_filament_preset = selected_filaments.begin()->second;
+        Preset* selected_filament_preset = selected_filaments.begin()->filament_preset;
         if (selected_filament_preset) {
             if (m_custom_range_panel) {
                 const ConfigOptionFloatsNullable* speed_opt = selected_filament_preset->config.option<ConfigOptionFloatsNullable>("filament_max_volumetric_speed");
@@ -1432,14 +1482,14 @@ void CalibrationPresetPage::check_nozzle_diameter_for_auto_cali()
 
 void CalibrationPresetPage::check_filament_compatible()
 {
-    std::map<int, Preset*> selected_filaments = get_selected_filaments();
+    std::vector<CaliFilamentInfo> selected_filaments = get_selected_filaments();
     std::string incompatiable_filament_name;
     std::string error_tips;
     int bed_temp = 0;
 
-    std::vector<Preset *> selected_filaments_list;
-    for (auto &item : selected_filaments)
-        selected_filaments_list.push_back(item.second);
+    std::vector<Preset*> selected_filaments_list;
+    for (auto& item: selected_filaments)
+        selected_filaments_list.push_back(item.filament_preset);
 
     check_filament_cali_reliability(selected_filaments_list);
 
@@ -1464,7 +1514,7 @@ void CalibrationPresetPage::check_filament_compatible()
     Layout();
 }
 
-bool CalibrationPresetPage::is_filaments_compatiable(const std::map<int, Preset*>& prests)
+bool CalibrationPresetPage::is_filaments_compatiable(const std::vector<CaliFilamentInfo>& prests)
 {
     std::string incompatiable_filament_name;
     std::string error_tips;
@@ -1483,34 +1533,56 @@ bool CalibrationPresetPage::is_filament_in_blacklist(int tray_id, Preset* preset
     get_tray_ams_and_slot_id(curr_obj, tray_id, ams_id, slot_id, out_tray_id);
 
     if (wxGetApp().app_config->get("skip_ams_blacklist_check") != "true") {
-        bool in_blacklist = false;
-        std::string action;
-        wxString info;
-        std::string filamnt_type;
-        preset->get_filament_type(filamnt_type);
+        DevFilaBlacklist::CheckResult result;
+        DevFilaBlacklist::CheckFilamentInfo check_info;
+        check_info.dev_id = curr_obj->get_dev_id();
+        check_info.model_id = curr_obj->printer_type;
+        check_info.fila_id = preset->filament_id;
+        preset->get_filament_type(check_info.fila_type);
+        check_info.ams_id = ams_id;
+        check_info.slot_id = slot_id;
+        check_info.nozzle_flow = curr_obj->GetFilaSystem()->GetNozzleFlowStringByAmsId(std::to_string(ams_id)); // NOTE: to be fixed
+        check_info.fila_name = preset->alias;
+        check_info.has_filament_switch = curr_obj->GetFilaSwitch()->IsInstalled();
+
+        if (!curr_obj->GetNozzleRack()->IsSupported()) {
+            int extruder_id = curr_obj->GetFilaSystem()->GetExtruderIdByAmsId(std::to_string(ams_id));
+            check_info.nozzle_diameter = curr_obj->GetExtderSystem()->GetNozzleDiameter(extruder_id);
+        }
+
+        if (m_cali_method == CalibrationMethod::CALI_METHOD_AUTO || m_cali_method == CalibrationMethod::CALI_METHOD_NEW_AUTO)
+            check_info.calib_mode = "auto_pa";
 
         auto vendor = dynamic_cast<ConfigOptionStrings*> (preset->config.option("filament_vendor"));
         if (vendor && (vendor->values.size() > 0)) {
-            std::string vendor_name = vendor->values[0];
-            DeviceManager::check_filaments_in_blacklist(curr_obj->printer_type, vendor_name, filamnt_type, preset->filament_id, ams_id, slot_id, "", in_blacklist, action, info);
+            check_info.fila_vendor = vendor->values[0];
+        }
+        result = DevFilaBlacklist::check_filaments_in_blacklist(check_info);
+
+        if (const auto& prohibition_items = result.get_items_by_action("prohibition"); !prohibition_items.empty()) {
+            wxString combined_msg;
+            for (auto item : prohibition_items) {
+                combined_msg += item.info_msg + "\n";
+            }
+
+            error_tips = combined_msg.ToUTF8().data();
+            return false;
         }
 
-        if (in_blacklist) {
-            error_tips = info.ToUTF8().data();
-            if (action == "prohibition") {
-                return false;
+        if (const auto& warning_items = result.get_items_by_action("warning"); !warning_items.empty()) {
+            wxString combined_msg;
+            for (auto item : warning_items) {
+                combined_msg += item.info_msg + "\n";
             }
-            else if (action == "warning") {
-                return true;
-            }
-        }
-        else {
-            error_tips = "";
+
+            error_tips = combined_msg.ToUTF8().data();
             return true;
         }
+
+        return true;
     }
-    if (is_virtual_slot(ams_id)) {
-        if (m_cali_mode == CalibMode::Calib_PA_Line && m_cali_method == CalibrationMethod::CALI_METHOD_AUTO) {
+    if (devPrinterUtil::IsVirtualSlot(ams_id)) {
+        if (m_cali_mode == CalibMode::Calib_PA_Line && (m_cali_method == CalibrationMethod::CALI_METHOD_AUTO || m_cali_method == CalibrationMethod::CALI_METHOD_NEW_AUTO)) {
             std::string filamnt_type;
             preset->get_filament_type(filamnt_type);
             if (filamnt_type == "TPU") {
@@ -1522,7 +1594,7 @@ bool CalibrationPresetPage::is_filament_in_blacklist(int tray_id, Preset* preset
     return true;
 }
 
-bool CalibrationPresetPage::is_filaments_compatiable(const std::map<int, Preset*> &prests,
+bool CalibrationPresetPage::is_filaments_compatiable(const std::vector<CaliFilamentInfo> &prests,
     int& bed_temp,
     std::string& incompatiable_filament_name,
     std::string& error_tips)
@@ -1532,7 +1604,7 @@ bool CalibrationPresetPage::is_filaments_compatiable(const std::map<int, Preset*
     bed_temp = 0;
     std::vector<std::string> filament_types;
     for (auto &item : prests) {
-        const auto& item_preset = item.second;
+        const auto& item_preset = item.filament_preset;
         if (!item_preset)
             continue;
 
@@ -1560,7 +1632,7 @@ bool CalibrationPresetPage::is_filaments_compatiable(const std::map<int, Preset*
         filament_types.push_back(item_preset->config.get_filament_type(display_filament_type, 0));
 
         // check is it in the filament blacklist
-        if (!is_filament_in_blacklist(item.first, item_preset, error_tips))
+        if (!is_filament_in_blacklist(item.tray_id, item_preset, error_tips))
             return false;
     }
 
@@ -1636,7 +1708,7 @@ void CalibrationPresetPage::update_combobox_filaments(MachineObject* obj)
 
     //step 1: update combobox filament list
     float nozzle_value = get_nozzle_value();
-    obj->cali_selected_nozzle_dia = nozzle_value;
+    obj->GetCalib()->SetSelectedNozzleDiameter(DevNozzle::ToNozzleDiameterType(nozzle_value));
     if (nozzle_value < 1e-3) {
         return;
     }
@@ -1679,7 +1751,7 @@ bool CalibrationPresetPage::is_blocking_printing()
     auto target_model = obj_->printer_type;
 
     if (source_model != target_model) {
-        std::vector<std::string> compatible_machine = dev->get_compatible_machine(target_model);
+        std::vector<std::string> compatible_machine = obj_->get_compatible_machine();
         vector<std::string>::iterator it = find(compatible_machine.begin(), compatible_machine.end(), source_model);
         if (it == compatible_machine.end()) {
             return true;
@@ -1725,9 +1797,9 @@ void CalibrationPresetPage::update_sync_button_status()
     if (curr_obj->is_multi_extruders()) {
         std::vector<CaliNozzleInfo> machine_obj_nozzle_infos;
         machine_obj_nozzle_infos.resize(2);
-        for (Extder extruder : curr_obj->m_extder_data.extders) {
-            machine_obj_nozzle_infos[extruder.id].nozzle_diameter = extruder.current_nozzle_diameter;
-            machine_obj_nozzle_infos[extruder.id].nozzle_volume_type = int(extruder.current_nozzle_flow_type) - 1;
+        for (const DevExtder& extruder : curr_obj->GetExtderSystem()->GetExtruders()) {
+            machine_obj_nozzle_infos[extruder.GetExtId()].nozzle_diameter = extruder.GetNozzleDiameter();
+            machine_obj_nozzle_infos[extruder.GetExtId()].nozzle_volume_type = int(extruder.GetNozzleFlowType()) - 1;
         }
 
         std::vector<CaliNozzleInfo> cali_nozzle_infos;
@@ -1737,20 +1809,11 @@ void CalibrationPresetPage::update_sync_button_status()
             cali_nozzle_infos[extruder_id].nozzle_volume_type = int(get_nozzle_volume_type(extruder_id));
         }
 
-        if (machine_obj_nozzle_infos == cali_nozzle_infos) {
-            set_status(true);
-        }
-        else {
-            set_status(false);
-        }
+        set_status(machine_obj_nozzle_infos == cali_nozzle_infos);
     }
     else {
-        if (abs(curr_obj->m_extder_data.extders[0].current_nozzle_diameter - get_nozzle_diameter(0)) < EPSILON) {
-            set_status(true);
-        }
-        else {
-            set_status(false);
-        }
+        bool is_equal = is_approx(curr_obj->GetExtderSystem()->GetNozzleDiameter(0), get_nozzle_diameter(0));
+        set_status(is_equal);
     }
 }
 
@@ -1779,13 +1842,14 @@ void CalibrationPresetPage::update_show_status()
         }
     }
 
-    if (wxGetApp().app_config) {
-        if (obj_->upgrade_force_upgrade) {
-            show_status(CaliPresetPageStatus::CaliPresetStatusNeedForceUpgrading);
+    auto upgrade_ptr = obj_->GetUpgrade().lock();
+    if (upgrade_ptr) {
+        if (upgrade_ptr->IsUpgradeForceUpgrade()) {
+            show_status(CaliPresetStatusNeedForceUpgrading);
             return;
         }
 
-        if (obj_->upgrade_consistency_request) {
+        if (upgrade_ptr->IsUpgradeConsistencyRequest()) {
             show_status(CaliPresetStatusNeedConsistencyUpgrading);
             return;
         }
@@ -1813,31 +1877,32 @@ void CalibrationPresetPage::update_show_status()
         return;
     }
 
-    if (obj_->is_multi_extruders()) {
-        float diameter = obj_->m_extder_data.extders[0].current_nozzle_diameter;
-        bool  is_same_diameter = std::all_of(obj_->m_extder_data.extders.begin(), obj_->m_extder_data.extders.end(),
-           [diameter](const Extder& extruder) {
-                return std::fabs(extruder.current_nozzle_diameter - diameter) < EPSILON;
-           });
-        if (!is_same_diameter) {
-            show_status(CaliPresetPageStatus::CaliPresetStatusDifferentNozzleDiameters);
-            return;
-        }
-    }
+    //if (obj_->is_multi_extruders()) {
+    //    float diameter = obj_->m_extder_data.extders[0].current_nozzle_diameter;
+    //    bool  is_same_diameter = std::all_of(obj_->m_extder_data.extders.begin(), obj_->m_extder_data.extders.end(),
+    //       [diameter](const Extder& extruder) {
+    //            return std::fabs(extruder.current_nozzle_diameter - diameter) < EPSILON;
+    //       });
+    //    if (!is_same_diameter) {
+    //        show_status(CaliPresetPageStatus::CaliPresetStatusDifferentNozzleDiameters);
+    //        return;
+    //    }
+    //}
 
     // check sdcard when if lan mode printer
     if (obj_->is_lan_mode_printer()) {
-        if (obj_->get_sdcard_state() == MachineObject::SdcardState::NO_SDCARD) {
+        if (obj_->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD
+            && !obj_->is_support_print_with_emmc) {
             show_status(CaliPresetPageStatus::CaliPresetStatusLanModeNoSdcard);
             return;
-        }
-        else if (obj_->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_ABNORMAL
-            || obj_->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_READONLY) {
+        } else if (obj_->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_ABNORMAL ||
+                   obj_->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_READONLY) {
             show_status(CaliPresetPageStatus::CaliPresetStatusLanModeSDcardNotAvailable);
             return;
         }
     }
-    else if (!obj_->is_support_print_without_sd && (obj_->get_sdcard_state() == MachineObject::SdcardState::NO_SDCARD)) {
+    else if (!obj_->GetConfig()->SupportPrintWithoutSD() && (obj_->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD))
+    {
         show_status(CaliPresetPageStatus::CaliPresetStatusNoSdcard);
         return;
     }
@@ -1887,8 +1952,9 @@ void CalibrationPresetPage::show_status(CaliPresetPageStatus status)
         return;
 
     if (m_page_status != status)
-        //BOOST_LOG_TRIVIAL(info) << "CalibrationPresetPage: show_status = " << status << "(" << get_print_status_info(status) << ")";
-    m_page_status = status;
+        m_page_status = status;
+    else
+        return;
 
     // other
     if (status == CaliPresetPageStatus::CaliPresetStatusInit) {
@@ -1965,7 +2031,10 @@ void CalibrationPresetPage::show_status(CaliPresetPageStatus status)
         Enable_Send_Button(false);
     }
     else if (status == CaliPresetPageStatus::CaliPresetStatusDifferentNozzleDiameters) {
-        wxString msg_text = _L("Calibration only supports cases where the left and right nozzle diameters are identical.");
+        std::string cwp_msg_pt = curr_obj ? curr_obj->printer_type : wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
+        wxString msg_text = wxString::Format(_L("Calibration only supports cases where the %s and %s diameters are identical."),
+            _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_msg_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::LowerCase)),
+            _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_msg_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::LowerCase)));
         update_print_status_msg(msg_text, true);
         Enable_Send_Button(false);
     }
@@ -1981,12 +2050,11 @@ void CalibrationPresetPage::Enable_Send_Button(bool enable)
 float CalibrationPresetPage::get_nozzle_value()
 {
     double nozzle_value = 0.0;
-    wxString nozzle_value_str = m_comboBox_nozzle_dia->GetValue();
-    try {
-        nozzle_value_str.ToDouble(&nozzle_value);
-    }
-    catch (...) {
-        ;
+
+    auto sel = m_comboBox_nozzle_dia->GetSelection();
+    if (sel != wxNOT_FOUND) {
+        auto diameter = NozzleDiameterType(*(int*)m_comboBox_nozzle_dia->GetClientData(sel));
+        nozzle_value = DevNozzle::ToNozzleDiameterFloat(diameter);
     }
 
     return nozzle_value;
@@ -2019,8 +2087,7 @@ void CalibrationPresetPage::set_cali_filament_mode(CalibrationFilamentMode mode)
 
     if (mode == CALI_MODEL_MULITI) {
         m_filament_list_tips->Show();
-    }
-    else {
+    } else {
         m_filament_list_tips->Hide();
     }
 }
@@ -2063,9 +2130,25 @@ void CalibrationPresetPage::set_cali_method(CalibrationMethod method)
                 wxArrayString values;
                 ExtruderType extruder_type  = ExtruderType::etDirectDrive;
                 Preset* printer_preset = get_printer_preset(curr_obj, get_nozzle_value());
-                if (printer_preset) {
-                    extruder_type = ExtruderType(printer_preset->config.opt_enum("extruder_type", 0));
+                std::vector<FilamentComboBox *> selected_filament = get_selected_filament_combobox();
+                if (!selected_filament.empty() && printer_preset) {
+                    int tray_id     = selected_filament[0]->get_tray_id();
+                    int out_tray_id = tray_id;
+                    int ams_id      = 0;
+                    int slot_id     = 0;
+                    get_tray_ams_and_slot_id(curr_obj, tray_id, ams_id, slot_id, out_tray_id);
+                    int              extruder_id            = selected_filament[0]->GetExtuderRole() == ExtruderRole::DEPUTY_EXTRUDER ? DEPUTY_EXTRUDER_ID : MAIN_EXTRUDER_ID;
+                    std::vector<int> physical_extruder_maps = dynamic_cast<ConfigOptionInts *>(printer_preset->config.option("physical_extruder_map"))->values;
+                    int              extruder_count         = dynamic_cast<ConfigOptionFloatsNullable *>(printer_preset->config.option("nozzle_diameter"))->values.size();
+                    int              extruder_idx           = extruder_id;
+                    for (size_t index = 0; index < extruder_count; ++index) {
+                        if (physical_extruder_maps[index] == extruder_id) {
+                            extruder_idx = index;
+                        }
+                    }
+                    extruder_type = ExtruderType(printer_preset->config.opt_enum("extruder_type", extruder_idx));
                 }
+
                 if (extruder_type == ExtruderType::etBowden) {
                     values.push_back(wxString::Format(wxT("%.0f"), 0));
                     values.push_back(wxString::Format(wxT("%.1f"), 0.5));
@@ -2149,29 +2232,12 @@ void CalibrationPresetPage::init_with_machine(MachineObject* obj)
 {
     if (!obj) return;
 
-    auto get_nozzle_diameter_list_index = [&obj](int extruder_id) -> int {
-        for (int i = 0; i < NOZZLE_LIST_COUNT; i++) {
-            if (abs(obj->m_extder_data.extders[extruder_id].current_nozzle_diameter - nozzle_diameter_list[i]) < 1e-3) {
-                return i;
-            }
-        }
-        return -1;
-    };
-
     //set flow ratio calibration type
-    m_cali_stage_panel->set_flow_ratio_calibration_type(obj->flow_ratio_calibration_type);
+    m_cali_stage_panel->set_flow_ratio_calibration_type(obj->GetCalib()->GetFlowRatioCalibType());
     // set nozzle value from machine
-    bool nozzle_is_set = false;
-    for (int i = 0; i < NOZZLE_LIST_COUNT; i++) {
-        if (abs(obj->m_extder_data.extders[0].current_nozzle_diameter - nozzle_diameter_list[i]) < 1e-3) {
-            if (m_comboBox_nozzle_dia->GetCount() > i) {
-                m_comboBox_nozzle_dia->SetSelection(i);
-                nozzle_is_set = true;
-            }
-        }
-    }
+    auto diameter = obj->GetExtderSystem()->GetNozzleDiameterType(0);
 
-    if (nozzle_is_set) {
+    if (switch_combox_to_target(m_comboBox_nozzle_dia, diameter)) {
         wxCommandEvent event(wxEVT_COMBOBOX);
         event.SetEventObject(this);
         wxPostEvent(m_comboBox_nozzle_dia, event);
@@ -2179,74 +2245,77 @@ void CalibrationPresetPage::init_with_machine(MachineObject* obj)
     } else {
         m_comboBox_nozzle_dia->SetToolTip(wxEmptyString);
         // set default to 0.4
-        if (m_comboBox_nozzle_dia->GetCount() > NOZZLE_LIST_DEFAULT)
-            m_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
+        switch_combox_to_target(m_comboBox_nozzle_dia, NozzleDiameterType::NOZZLE_DIAMETER_0_4);
     }
 
+    std::map<int, ComboBox*> nozzle_diameter_combox_map {
+        {MAIN_EXTRUDER_ID, m_right_comboBox_nozzle_dia},
+        {DEPUTY_EXTRUDER_ID, m_left_comboBox_nozzle_dia}
+    };
+
+    std::map<int, ComboBox*> nozzle_volume_combox_map {
+        {MAIN_EXTRUDER_ID, m_right_comboBox_nozzle_volume},
+        {DEPUTY_EXTRUDER_ID, m_left_comboBox_nozzle_volume}
+    };
+
     if (obj->is_multi_extruders()) {
-        for (size_t i = 0; i < obj->m_extder_data.extders.size(); ++i) {
-            if (i == LEFT_EXTRUDER_ID) {
-                int index = get_nozzle_diameter_list_index(LEFT_EXTRUDER_ID);
-                if ((index != -1) && m_left_comboBox_nozzle_dia->GetCount() > index) {
-                    m_left_comboBox_nozzle_dia->SetSelection(index);
-                    wxCommandEvent event(wxEVT_COMBOBOX);
-                    event.SetEventObject(this);
-                    wxPostEvent(m_left_comboBox_nozzle_dia, event);
-                    m_left_comboBox_nozzle_dia->SetToolTip(_L("The nozzle diameter has been synchronized from the printer Settings"));
-                }
-                else {
-                    m_left_comboBox_nozzle_dia->SetToolTip(wxEmptyString);
-                    if (m_left_comboBox_nozzle_dia->GetCount() > NOZZLE_LIST_DEFAULT)
-                        m_left_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
-                }
-
-                if (obj->m_extder_data.extders[i].current_nozzle_flow_type != NozzleFlowType::NONE_FLOWTYPE) {
-                    m_left_comboBox_nozzle_volume->SetSelection(obj->m_extder_data.extders[i].current_nozzle_flow_type - 1);
-                } else {
-                    m_left_comboBox_nozzle_volume->SetSelection(0);
-                }
+        for (size_t i = 0; i < obj->GetExtderSystem()->GetTotalExtderCount(); ++i) {
+            auto diameter = obj->GetExtderSystem()->GetNozzleDiameterType(i);
+            if (switch_combox_to_target(nozzle_diameter_combox_map[i], diameter)) {
+                wxCommandEvent event(wxEVT_COMBOBOX);
+                event.SetEventObject(this);
+                wxPostEvent(nozzle_diameter_combox_map[i], event);
+                nozzle_diameter_combox_map[i]->SetToolTip(_L("The nozzle diameter has been synchronized from the printer Settings"));
+            } else {
+                nozzle_diameter_combox_map[i]->SetToolTip(wxEmptyString);
+                switch_combox_to_target(nozzle_diameter_combox_map[i], NozzleDiameterType::NOZZLE_DIAMETER_0_4);
             }
-            else if (i == RIGHT_EXTRUDER_ID) {
-                int index = get_nozzle_diameter_list_index(RIGHT_EXTRUDER_ID);
-                if ((index != -1) && m_right_comboBox_nozzle_dia->GetCount() > index) {
-                    m_right_comboBox_nozzle_dia->SetSelection(index);
-                    wxCommandEvent event(wxEVT_COMBOBOX);
-                    event.SetEventObject(this);
-                    wxPostEvent(m_right_comboBox_nozzle_dia, event);
-                    m_right_comboBox_nozzle_dia->SetToolTip(_L("The nozzle diameter has been synchronized from the printer Settings"));
-                } else {
-                    m_right_comboBox_nozzle_dia->SetToolTip(wxEmptyString);
-                    if (m_right_comboBox_nozzle_dia->GetCount() > NOZZLE_LIST_DEFAULT)
-                        m_right_comboBox_nozzle_dia->SetSelection(NOZZLE_LIST_DEFAULT);
-                }
 
-                if (obj->m_extder_data.extders[i].current_nozzle_flow_type != NozzleFlowType::NONE_FLOWTYPE) {
-                    m_right_comboBox_nozzle_volume->SetSelection(obj->m_extder_data.extders[i].current_nozzle_flow_type - 1);
-                } else {
-                    m_right_comboBox_nozzle_volume->SetSelection(0);
-                }
+            if (obj->GetExtderSystem()->GetNozzleFlowType(i) != NozzleFlowType::NONE_FLOWTYPE) {
+                auto volume_type = DevNozzle::ToNozzleVolumeType(obj->GetExtderSystem()->GetNozzleFlowType(i));
+                switch_combox_to_target(nozzle_volume_combox_map[i], volume_type);
+            } else {
+                nozzle_volume_combox_map[i]->SetSelection(0);
             }
         }
 
+        std::string cwp_swap_pt = obj->printer_type;
+        // Refresh Nozzle Info box labels with connected printer type
+        if (m_left_nozzle_volume_type_sizer) {
+            m_left_nozzle_volume_type_sizer->GetStaticBox()->SetLabel(
+                _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        }
+        if (m_right_nozzle_volume_type_sizer) {
+            m_right_nozzle_volume_type_sizer->GetStaticBox()->SetLabel(
+                _L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        }
+        // Refresh Filament For Calibration box labels unconditionally
+        if (obj->is_main_extruder_on_left()) {
+            m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        } else {
+            m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+        }
         if (!obj->is_main_extruder_on_left() && m_main_extruder_on_left) {
-            m_multi_exturder_ams_sizer->Detach(m_main_sizer);
-            m_multi_exturder_ams_sizer->Detach(m_deputy_sizer);
+            m_multi_exturder_ams_sizer->Detach(m_main_filament_cali_panel);
+            m_multi_exturder_ams_sizer->Detach(m_deputy_filament_cali_panel);
 
-            m_main_sizer->GetStaticBox()->SetLabel(_L("Right Nozzle"));
-            m_deputy_sizer->GetStaticBox()->SetLabel(_L("Left Nozzle"));
-            m_multi_exturder_ams_sizer->Add(m_deputy_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
-            m_multi_exturder_ams_sizer->Add(m_main_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+            m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_multi_exturder_ams_sizer->Add(m_deputy_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+            m_multi_exturder_ams_sizer->Add(m_main_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
 
             m_main_extruder_on_left = false;
         }
         else if (obj->is_main_extruder_on_left() && !m_main_extruder_on_left) {
-            m_multi_exturder_ams_sizer->Detach(m_main_sizer);
-            m_multi_exturder_ams_sizer->Detach(m_deputy_sizer);
+            m_multi_exturder_ams_sizer->Detach(m_main_filament_cali_panel);
+            m_multi_exturder_ams_sizer->Detach(m_deputy_filament_cali_panel);
 
-            m_main_sizer->GetStaticBox()->SetLabel(_L("Left Nozzle"));
-            m_deputy_sizer->GetStaticBox()->SetLabel(_L("Right Nozzle"));
-            m_multi_exturder_ams_sizer->Add(m_main_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
-            m_multi_exturder_ams_sizer->Add(m_deputy_sizer, 1, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+            m_main_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_deputy_sizer->GetStaticBox()->SetLabel(_L(DevPrinterConfigUtil::get_toolhead_display_name(cwp_swap_pt, MAIN_EXTRUDER_ID, ToolHeadComponent::Nozzle, ToolHeadNameCase::TitleCase)));
+            m_multi_exturder_ams_sizer->Add(m_main_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
+            m_multi_exturder_ams_sizer->Add(m_deputy_filament_cali_panel, 0, wxEXPAND | wxALL | wxALIGN_BOTTOM, 10);
 
             m_main_extruder_on_left = true;
         }
@@ -2257,6 +2326,20 @@ void CalibrationPresetPage::init_with_machine(MachineObject* obj)
         m_filament_list_panel->Hide();
     }
     else {
+
+        if ((obj->GetExtderSystem()->GetTotalExtderCount() > 0) && (obj->GetExtderSystem()->GetNozzleFlowType(0) != NozzleFlowType::NONE_FLOWTYPE))
+        {
+            auto volume_type = DevNozzle::ToNozzleVolumeType(obj->GetExtderSystem()->GetNozzleFlowType(0));
+            for(unsigned int i=0; i < m_comboBox_nozzle_volume->GetCount(); i++) {
+                if(volume_type == NozzleVolumeType(*(int*)m_comboBox_nozzle_volume->GetClientData(i))) {
+                    m_comboBox_nozzle_volume->SetSelection(i);
+                    break;
+                }
+            }
+        } else {
+            m_comboBox_nozzle_volume->SetSelection(0);
+        }
+
         m_single_nozzle_info_panel->Show();
         m_multi_nozzle_info_panel->Hide();
         m_multi_exutrder_filament_list_panel->Hide();
@@ -2272,8 +2355,8 @@ void CalibrationPresetPage::init_with_machine(MachineObject* obj)
 void CalibrationPresetPage::sync_ams_info(MachineObject* obj)
 {
     if (!obj) return;
-
-    std::map<int, DynamicPrintConfig> old_full_filament_ams_list = wxGetApp().sidebar().build_filament_ams_list(obj);
+    // read ams slot info from printer, then save to DynamicPrintConfig
+    std::map<int, DynamicPrintConfig> old_full_filament_ams_list = build_filament_ams_list(obj);
     std::map<int, DynamicPrintConfig> full_filament_ams_list;
     for (auto ams_item : old_full_filament_ams_list) {
         int key = ams_item.first & 0x0FFFF;
@@ -2283,183 +2366,247 @@ void CalibrationPresetPage::sync_ams_info(MachineObject* obj)
         full_filament_ams_list[key] = std::move(ams_item.second);
     }
 
-    // sync filament_ams_list from obj ams list
-    filament_ams_list.clear();
-    for (auto& ams_item : obj->amsList) {
-        for (auto& tray_item: ams_item.second->trayList) {
-            int tray_id = -1;
-            if (!tray_item.second->id.empty()) {
-                try {
-                    tray_id = stoi(tray_item.second->id) + stoi(ams_item.second->id) * 4;
+    // sync m_filament_ams_list from obj ams list
+    m_filament_ams_list.clear();
+    for (auto& ams_item : obj->GetFilaSystem()->GetAmsList()) {
+        for (auto& tray_item: ams_item.second->GetTrays()) {
+            try {
+                int ams_id  = std::stoi(ams_item.second->GetAmsId());
+                int slot_id = std::stoi(tray_item.second->id);
+                int tray_id =  obj->GetFilaSystem()->GetTrayIdByAmsSlotId(ams_id, slot_id);
+
+                if (auto it = full_filament_ams_list.find(tray_id); it != full_filament_ams_list.end()) {
+                    m_filament_ams_list[tray_id] = it->second;
                 }
-                catch (...) {
-                    ;
-                }
-            }
-            auto filament_ams = full_filament_ams_list.find(tray_id);
-            if (filament_ams != full_filament_ams_list.end()) {
-                filament_ams_list[tray_id] = filament_ams->second;
+            } catch(...) {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "invalid ams_id:"<< ams_item.second->GetAmsId() << " or slot_id:" << tray_item.second->id;
             }
         }
     }
+    if (!obj->GetFilaSwitch()->IsInstalled()) {
+        // init virtual tray info
+        if (full_filament_ams_list.find(VIRTUAL_TRAY_MAIN_ID) != full_filament_ams_list.end()) {
+            m_filament_ams_list[VIRTUAL_TRAY_MAIN_ID] = full_filament_ams_list[VIRTUAL_TRAY_MAIN_ID];
+        }
 
-    // init virtual tray info
-    if (full_filament_ams_list.find(VIRTUAL_TRAY_MAIN_ID) != full_filament_ams_list.end()) {
-        filament_ams_list[VIRTUAL_TRAY_MAIN_ID] = full_filament_ams_list[VIRTUAL_TRAY_MAIN_ID];
+        if (full_filament_ams_list.find(VIRTUAL_TRAY_DEPUTY_ID) != full_filament_ams_list.end()) {
+            m_filament_ams_list[VIRTUAL_TRAY_DEPUTY_ID] = full_filament_ams_list[VIRTUAL_TRAY_DEPUTY_ID];
+        }
+    } else {
+        DynamicPrintConfig empty_config = get_empty_dynamic_print_config();
+        m_filament_ams_list[VIRTUAL_TRAY_MAIN_ID] = empty_config;
+        m_filament_ams_list[VIRTUAL_TRAY_DEPUTY_ID] = empty_config;
     }
 
-    if (full_filament_ams_list.find(VIRTUAL_TRAY_DEPUTY_ID) != full_filament_ams_list.end()) {
-        filament_ams_list[VIRTUAL_TRAY_DEPUTY_ID] = full_filament_ams_list[VIRTUAL_TRAY_DEPUTY_ID];
-    }
+    update_nozzle_id_combox();
 
     // update filament from panel, display only obj has ams
     // update multi ams panel, display only obj has multi ams
-    if (obj->has_ams()) {
+    if (obj->HasAms()) {
         if (obj->is_multi_extruders()) {
-            bool main_done   = false;
-            bool deputy_done = false;
-            for (auto &ams_item : obj->amsList) {
-                if (ams_item.second->nozzle == 0 && !main_done) {
-                    update_multi_extruder_filament_combobox(ams_item.second->id, ams_item.second->nozzle);
-                    main_done = true;
-                } else if (ams_item.second->nozzle == 1 && !deputy_done) {
-                    update_multi_extruder_filament_combobox(ams_item.second->id, ams_item.second->nozzle);
-                    deputy_done = true;
+            auto ams_list = obj->GetFilaSystem()->GetAmsList();
+            {
+                auto main_it = std::find_if(ams_list.begin(), ams_list.end(), [](auto ams_item){
+                    auto extruder_set = ams_item.second->GetBindedExtruderSet();
+                    return extruder_set.find(MAIN_EXTRUDER_ID) != extruder_set.end();
+                });
+                if (main_it != ams_list.end()) {
+                    update_extruder_filament_combobox(ExtruderRole::MAIN_EXTRUDER, main_it->second->GetAmsId());
+                } else {
+                    update_extruder_filament_combobox(ExtruderRole::MAIN_EXTRUDER, std::to_string(VIRTUAL_TRAY_MAIN_ID));
                 }
             }
-
-            if (!main_done)
-                update_multi_extruder_filament_combobox(std::to_string(VIRTUAL_TRAY_MAIN_ID), 0);
-
-            if (!deputy_done)
-                update_multi_extruder_filament_combobox(std::to_string(VIRTUAL_TRAY_DEPUTY_ID), 1);
+            {
+                auto deputy_it = std::find_if(ams_list.begin(), ams_list.end(), [](auto ams_item){
+                    auto extruder_set = ams_item.second->GetBindedExtruderSet();
+                    return extruder_set.find(DEPUTY_EXTRUDER_ID) != extruder_set.end();
+                });
+                if (deputy_it != ams_list.end()) {
+                    update_extruder_filament_combobox(ExtruderRole::DEPUTY_EXTRUDER, deputy_it->second->GetAmsId());
+                } else {
+                    update_extruder_filament_combobox(ExtruderRole::DEPUTY_EXTRUDER, std::to_string(VIRTUAL_TRAY_DEPUTY_ID));
+                }
+            }
         }
         else {
-            if (obj->amsList.size() > 1) {
-                on_switch_ams(obj->amsList.begin()->first);
+            if (obj->GetFilaSystem()->GetAmsList().size() > 1) {
+                on_switch_ams(obj->GetFilaSystem()->GetAmsList().begin()->first);
             } else {
-                if (!obj->amsList.empty())
-                    update_filament_combobox(obj->amsList.begin()->first);
+                if (!obj->GetFilaSystem()->GetAmsList().empty())
+                    update_extruder_filament_combobox(ExtruderRole::SINGLE_EXTRUDER, obj->GetFilaSystem()->GetAmsList().begin()->first);
             }
         }
     }
     else {
         if (obj->is_multi_extruders()) {
-            update_multi_extruder_filament_combobox(std::to_string(VIRTUAL_TRAY_MAIN_ID), 0);
-            update_multi_extruder_filament_combobox(std::to_string(VIRTUAL_TRAY_DEPUTY_ID), 1);
+            update_extruder_filament_combobox(ExtruderRole::MAIN_EXTRUDER, std::to_string(VIRTUAL_TRAY_MAIN_ID));
+            update_extruder_filament_combobox(ExtruderRole::DEPUTY_EXTRUDER, std::to_string(VIRTUAL_TRAY_DEPUTY_ID));
         } else {
-            update_filament_combobox(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+            update_extruder_filament_combobox(ExtruderRole::SINGLE_EXTRUDER, std::to_string(VIRTUAL_TRAY_MAIN_ID));
         }
     }
 
-    m_ams_id_to_extruder_id_map.clear();
     std::vector<AMSinfo> ams_info;
     std::vector<AMSinfo> main_ams_info;
     std::vector<AMSinfo> deputy_ams_info;
-    for (auto ams = obj->amsList.begin(); ams != obj->amsList.end(); ams++) {
-        AMSinfo info;
-        info.ams_id = ams->first;
-        if (ams->second->is_exists
-            && info.parse_ams_info(obj, ams->second, obj->ams_calibrate_remain_flag, obj->is_support_ams_humidity)) {
-            ams_info.push_back(info);
-            if (info.nozzle_id == 0) {
-                main_ams_info.push_back(info);
-            } else {
-                deputy_ams_info.push_back(info);
-            }
-        }
-        m_ams_id_to_extruder_id_map[stoi(info.ams_id)] = info.nozzle_id;
-    }
-    if (obj->is_multi_extruders()) {
-        m_ams_id_to_extruder_id_map[VIRTUAL_TRAY_MAIN_ID] = 0;
-        m_ams_id_to_extruder_id_map[VIRTUAL_TRAY_DEPUTY_ID] = 1;
-    }
-
-    // update for multi_exturder preview
-    for (auto i = 0; i < 4; i++) {
-        AMSPreview *main_item = m_main_ams_preview_list[i];
-        if (main_ams_info.size() > 0) {
-            if (i < main_ams_info.size()) {
-                main_item->Update(main_ams_info[i]);
-                main_item->Open();
-            } else {
-                main_item->Close();
-            }
-        }
-        else {
-            main_item->Close();
-        }
-
-        AMSPreview *deputy_item = m_deputy_ams_preview_list[i];
-        if (deputy_ams_info.size() > 0) {
-            if (i < deputy_ams_info.size()) {
-                deputy_item->Update(deputy_ams_info[i]);
-                deputy_item->Open();
-            } else {
-                deputy_item->Close();
-            }
-        } else {
-            deputy_item->Close();
-        }
-    }
-
-    // update vt slot preview list
     {
-        for (const AmsTray& vt_tray : obj->vt_slot) {
+        /* add ams info to ams_info_list */
+        for (auto &ams : obj->GetFilaSystem()->GetAmsList()) {
+            AMSinfo info;
+            info.ams_id = ams.first;
+
+            if (ams.second->IsExist() && info.parse_ams_info(obj, ams.second, obj->GetFilaSystem()->IsDetectRemainEnabled(), obj->is_support_ams_humidity)) {
+                for (int extruder_id : ams.second->GetBindedExtruderSet()) {
+                    if (extruder_id == MAIN_EXTRUDER_ID) {
+                        ams_info.push_back(info);
+                        main_ams_info.push_back(info);
+                    } else {
+                        deputy_ams_info.push_back(info);
+                    }
+                }
+            }
+        }
+
+        /* add vt_ams info to ams info list*/
+        for (const DevAmsTray& vt_tray : obj->vt_slot) {
+            AMSinfo     info;
+            info.parse_ext_info(obj, vt_tray);
+            info.ams_type = DevAmsType::EXT_SPOOL;
+
             if (vt_tray.id == std::to_string(VIRTUAL_TRAY_MAIN_ID)) {
-                AMSinfo     info;
-                info.parse_ext_info(obj, vt_tray);
-                info.ams_type = AMSModel::EXT_AMS;
-
-                AMSPreview *vt_item = m_main_ams_preview_list[4];
-                vt_item->Update(info);
-                vt_item->Open();
-            }
-            else if (vt_tray.id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                AMSinfo info;
-                info.parse_ext_info(obj, vt_tray);
-                info.ams_type = AMSModel::EXT_AMS;
-
-                AMSPreview *vt_item = m_deputy_ams_preview_list[4];
-                vt_item->Update(info);
-                vt_item->Open();
-            }
-            else {
+                ams_info.push_back(info);
+                main_ams_info.push_back(info);
+            } else if (vt_tray.id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
+                deputy_ams_info.push_back(info);
+            } else {
                 assert(false);
             }
         }
     }
 
-    // update for single extruer
+    /* update ams preview */
+    {   //single extuder
+        auto ams_items_sizer = create_ams_items_sizer(m_single_ams_preview_panel, m_single_ams_preview_list, ams_info, ExtruderRole::SINGLE_EXTRUDER);
+        auto ams_sizer = new wxBoxSizer(wxVERTICAL);
+        ams_sizer->Add(ams_items_sizer, 0);
+        ams_sizer->AddSpacer(FromDIP(10));
+
+        m_single_ams_preview_panel->SetSizer(ams_sizer);
+    }
+    {   //multi extuder
+        m_main_ams_preview_panel->SetSizer(create_ams_items_sizer(m_main_ams_preview_panel, m_main_ams_preview_list, main_ams_info, ExtruderRole::MAIN_EXTRUDER));
+        m_deputy_ams_preview_panel->SetSizer(create_ams_items_sizer(m_deputy_ams_preview_panel, m_deputy_ams_preview_list, deputy_ams_info, ExtruderRole::DEPUTY_EXTRUDER));
+    }
+
+    /* display nozzle combobox */
     {
-        for (auto i = 0; i < 4; i++) {
-            AMSPreview *item = m_ams_preview_list[i];
-            if (ams_info.size() > 0) {
-                if (i < ams_info.size()) {
-                    item->Update(ams_info[i]);
-                    item->Open();
-                } else {
-                    item->Close();
-                }
-            } else {
-                item->Close();
-            }
+        auto has_rack = obj->GetNozzleSystem()->GetNozzleRack()->IsSupported();
+        if (has_rack) {
+            m_tips_map["rack"].first = true;
+            m_right_comboBox_nozzle_dia->Enable();
+            m_right_comboBox_nozzle_volume->Enable();
+        } else {
+            m_tips_map["rack"].first = false;
+            m_right_comboBox_nozzle_dia->Disable();
+            m_right_comboBox_nozzle_volume->Disable();
         }
 
-        for (const AmsTray &vt_tray : obj->vt_slot) {
-            if (vt_tray.id == std::to_string(VIRTUAL_TRAY_MAIN_ID)) {
-                AMSinfo info;
-                info.parse_ext_info(obj, vt_tray);
-                info.ams_type = AMSModel::EXT_AMS;
+        m_filament_list_tips->SetLabel(get_filament_tips());
+    }
 
-                AMSPreview *vt_item = m_ams_preview_list[4];
-                vt_item->Update(info);
-                vt_item->Open();
+    disable_bowden_extuder_auto_dyn_cali(m_main_filament_cali_panel);
+
+    Layout();
+}
+
+void CalibrationPresetPage::update_nozzle_id_combox()
+{
+    MachineObject *obj = get_current_object();
+
+    if (!obj || !obj->GetNozzleSystem()) return;
+
+    auto rack     = obj->GetNozzleSystem()->GetNozzleRack();
+    bool has_rack = rack->IsSupported();
+    if (has_rack) {
+        NozzleDiameterType nozzle_diameter;
+        auto dia_sel = m_right_comboBox_nozzle_dia->GetSelection();
+        if (dia_sel != wxNOT_FOUND) {
+            nozzle_diameter = NozzleDiameterType(*(int*)m_right_comboBox_nozzle_dia->GetClientData(dia_sel));
+        } else {
+            nozzle_diameter = NozzleDiameterType::NONE_DIAMETER_TYPE;
+        }
+        std::vector<NozzleFlowType> nozzle_flows;
+        auto sel = m_right_comboBox_nozzle_volume->GetSelection();
+        if(sel != wxNOT_FOUND) {
+            auto volume_type = NozzleVolumeType(*(int*)m_right_comboBox_nozzle_volume->GetClientData(sel));
+            if (volume_type != NozzleVolumeType::nvtHybrid)
+                nozzle_flows.emplace_back(DevNozzle::ToNozzleFlowType(volume_type));
+            else {
+                for (auto volume : volumes) {
+                    if (volume != NozzleVolumeType::nvtHybrid)
+                        nozzle_flows.emplace_back(DevNozzle::ToNozzleFlowType(volume));
+                }
             }
+        } else {
+            nozzle_flows.emplace_back(NozzleFlowType::NONE_FLOWTYPE);
+        }
+
+        int  r_nozzle_id = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID)->GetNozzleId();
+        auto r_nozzle    = obj->GetNozzleSystem()->GetExtNozzle(r_nozzle_id);
+        auto nozzle_map  = rack->GetRackNozzles();
+
+        auto nozzle_list = make_nozzles_info(r_nozzle, nozzle_map, nozzle_diameter, nozzle_flows);
+        for (auto &fcb : m_main_filament_comboBox_list) {
+            fcb->UpdateNozzleCombo(nozzle_list);
+            fcb->ShowNozzleCombo();
+        }
+    } else {
+        for (auto &fcb : m_main_filament_comboBox_list) {
+            fcb->HideNozzleCombo();
+        }
+    }
+}
+
+std::vector<std::pair<wxString, int>> CalibrationPresetPage::make_nozzles_info(const DevNozzle                      &r_nozzle,
+                                                                               const std::map<int, DevNozzle>       &nozzle_map,
+                                                                               const NozzleDiameterType             &nozzle_diameter,
+                                                                               const std::vector<NozzleFlowType>    &nozzle_flows)
+{
+    std::vector<std::pair<wxString, int>> nozzle_list;
+
+    bool exist = std::find(nozzle_flows.begin(), nozzle_flows.end(), r_nozzle.GetNozzleFlowType()) != nozzle_flows.end();
+    if (r_nozzle.IsNormal() && r_nozzle.GetNozzleDiameterType() == nozzle_diameter && exist) {
+        wxString item = wxString::Format("R | %s %s", r_nozzle.GetNozzleDiameterStr(), r_nozzle.GetNozzleFlowTypeStr());
+        nozzle_list.emplace_back(item, 0);
+    }
+    for (auto &nozzle : nozzle_map) {
+        exist = std::find(nozzle_flows.begin(), nozzle_flows.end(), nozzle.second.GetNozzleFlowType()) != nozzle_flows.end();
+        if (nozzle.second.IsNormal() && nozzle.second.GetNozzleDiameterType() == nozzle_diameter && exist) {
+            wxString item = wxString::Format("%d | %s %s", nozzle.second.GetNozzleId() + 1, nozzle.second.GetNozzleDiameterStr(), nozzle.second.GetNozzleFlowTypeStr());
+            nozzle_list.emplace_back(item, 0x10 | nozzle.second.GetNozzleId());
         }
     }
 
-    Layout();
+    return nozzle_list;
+}
+
+void CalibrationPresetPage::disable_bowden_extuder_auto_dyn_cali(wxWindow* cali_panel){
+    // only support one extruder is bowden
+    if ((m_cali_method == CalibrationMethod::CALI_METHOD_AUTO || m_cali_method == CalibrationMethod::CALI_METHOD_NEW_AUTO) && get_extruder_type(MAIN_EXTRUDER_ID) == ExtruderType::etBowden) {
+        m_tips_map["bowden_left"].first = false;
+        m_tips_map["bowden_right"].first = true;
+        cali_panel->Disable();
+    } else if ((m_cali_method == CalibrationMethod::CALI_METHOD_AUTO || m_cali_method == CalibrationMethod::CALI_METHOD_NEW_AUTO) && get_extruder_type(DEPUTY_EXTRUDER_ID) == ExtruderType::etBowden) {
+        m_tips_map["bowden_left"].first = true;
+        m_tips_map["bowden_right"].first = false;
+        cali_panel->Disable();
+    } else {
+        m_tips_map["bowden_left"].first = false;
+        m_tips_map["bowden_right"].first = false;
+        cali_panel->Enable();
+    }
+
+    m_filament_list_tips->SetLabel(get_filament_tips());
 }
 
 void CalibrationPresetPage::select_default_compatible_filament()
@@ -2468,7 +2615,7 @@ void CalibrationPresetPage::select_default_compatible_filament()
         return;
 
     std::string ams_id;
-    for (AMSPreview* ams_perview : m_ams_preview_list) {
+    for (AMSPreview* ams_perview : m_single_ams_preview_list) {
         if (ams_perview->IsSelected()) {
             ams_id = ams_perview->get_ams_id();
             break;
@@ -2478,17 +2625,30 @@ void CalibrationPresetPage::select_default_compatible_filament()
     if (ams_id.empty())
         return;
 
-    if (!is_virtual_slot(stoi(ams_id))) {
-        std::map<int, Preset *> selected_filament;
-        for (size_t i = 0; i < 4; ++i) {
+    if (!devPrinterUtil::IsVirtualSlot(ams_id)) {
+        std::vector<CaliFilamentInfo> selected_filament;
+        for (size_t i = 0; i < MAX_SLOT_NUM; ++i) {
             auto &fcb = m_filament_comboBox_list[i];
             if (!fcb->GetRadioBox()->IsEnabled())
                 continue;
             int tray_id = fcb->get_tray_id();
+            int nozzle_pos_id = fcb->GetNozzleIdCode();
+            int extruder_id = fcb->GetExtuderRole() == ExtruderRole::DEPUTY_EXTRUDER ? DEPUTY_EXTRUDER_ID : MAIN_EXTRUDER_ID;
+            std::string nozzle_sn;
+            if (nozzle_pos_id != -1) {
+                DevNozzle nozzle = curr_obj->get_nozzle_by_id_code(nozzle_pos_id);
+                nozzle_sn        = nozzle.GetSerialNumber().ToStdString();
+            }
             Preset* preset = const_cast<Preset *>(fcb->GetComboBox()->get_selected_preset());
             if (m_cali_filament_mode == CalibrationFilamentMode::CALI_MODEL_SINGLE) {
                 selected_filament.clear();
-                selected_filament[tray_id] = preset;
+                CaliFilamentInfo info;
+                info.tray_id         = tray_id;
+                info.filament_preset = preset;
+                info.nozzle_pos_id   = nozzle_pos_id;
+                info.nozzle_sn       = nozzle_sn;
+                info.extruder_id     = extruder_id;
+                selected_filament.emplace_back(info);
                 if (preset && is_filaments_compatiable(selected_filament)) {
                     fcb->GetRadioBox()->SetValue(true);
                     wxCommandEvent event(wxEVT_RADIOBUTTON);
@@ -2503,13 +2663,12 @@ void CalibrationPresetPage::select_default_compatible_filament()
                     fcb->GetCheckBox()->SetValue(false);
                     continue;
                 }
-                selected_filament.insert(std::make_pair(tray_id, preset));
                 if (!is_filaments_compatiable(selected_filament)) {
-                    selected_filament.erase(tray_id);
                     fcb->GetCheckBox()->SetValue(false);
-                }
-                else
+                } else {
+                    selected_filament.emplace_back(CaliFilamentInfo(preset, nozzle_pos_id, nozzle_sn, extruder_id, tray_id));
                     fcb->GetCheckBox()->SetValue(true);
+                }
 
                 wxCommandEvent event(wxEVT_CHECKBOX);
                 event.SetEventObject(this);
@@ -2519,13 +2678,24 @@ void CalibrationPresetPage::select_default_compatible_filament()
         }
     }
     else {
-        std::map<int, Preset *> selected_filament;
+        CaliFilamentInfo selected_fila_info;
         Preset  *preset  = const_cast<Preset *>(m_filament_comboBox_list[0]->GetComboBox()->get_selected_preset());
-        selected_filament[m_filament_comboBox_list[0]->get_tray_id()] = preset;
-        if (preset && is_filaments_compatiable(selected_filament)) {
+        int tray_id = m_filament_comboBox_list[0]->get_tray_id();
+
+        selected_fila_info.tray_id         = tray_id;
+        selected_fila_info.filament_preset = preset;
+        selected_fila_info.nozzle_pos_id   = m_filament_comboBox_list[0]->GetNozzleIdCode();
+
+        std::string nozzle_sn;
+        if (selected_fila_info.nozzle_pos_id == -1) {
+            DevNozzle nozzle = curr_obj->get_nozzle_by_id_code(selected_fila_info.nozzle_pos_id);
+            nozzle_sn                    = nozzle.GetSerialNumber().ToStdString();
+        }
+        if (preset && is_filaments_compatiable({selected_fila_info})) {
             m_filament_comboBox_list[0]->GetRadioBox()->SetValue(true);
-        } else
+        } else {
             m_filament_comboBox_list[0]->GetRadioBox()->SetValue(false);
+        }
 
         wxCommandEvent event(wxEVT_RADIOBUTTON);
         event.SetEventObject(this);
@@ -2534,6 +2704,18 @@ void CalibrationPresetPage::select_default_compatible_filament()
     }
 
     check_filament_compatible();
+}
+
+int CalibrationPresetPage::get_index_by_extruder_tray_id(int extruder_id, int tray_id)
+{
+    std::vector<FilamentComboBox*> fcb_list = get_selected_filament_combobox();
+    for (auto fcb : fcb_list) {
+        int fcb_ext_id = fcb->GetExtuderRole() != ExtruderRole::DEPUTY_EXTRUDER ? MAIN_EXTRUDER_ID : DEPUTY_EXTRUDER_ID;
+        if (fcb_ext_id == extruder_id && fcb->get_tray_id() == tray_id) {
+            return fcb->get_index();
+        }
+    }
+    return -1;
 }
 
 std::vector<FilamentComboBox*> CalibrationPresetPage::get_selected_filament_combobox()
@@ -2584,27 +2766,59 @@ std::vector<FilamentComboBox*> CalibrationPresetPage::get_selected_filament_comb
     return fcb_list;
 }
 
-std::map<int, Preset*> CalibrationPresetPage::get_selected_filaments()
+std::vector<CaliFilamentInfo> CalibrationPresetPage::get_selected_filaments()
 {
-    std::map<int, Preset*> out;
-    std::vector<FilamentComboBox*> fcb_list = get_selected_filament_combobox();
+    std::vector<CaliFilamentInfo> out;
+    if (!curr_obj || !curr_obj->GetNozzleSystem()) return out;
 
-    for (int i = 0; i < fcb_list.size(); i++) {
-        Preset* preset = const_cast<Preset*>(fcb_list[i]->GetComboBox()->get_selected_preset());
+    std::vector<FilamentComboBox*> fcb_list = get_selected_filament_combobox();
+    for (auto &fcb : fcb_list) {
+        int nozzle_pos_id = -1;
+        std::string nozzle_sn;
+
+        if (curr_obj->GetNozzleSystem()->GetNozzleRack()->IsSupported())
+        {
+            if (fcb->GetExtuderRole()== ExtruderRole::MAIN_EXTRUDER)
+            {
+                nozzle_pos_id = fcb->GetNozzleIdCode();
+                if (nozzle_pos_id != -1) {
+                    DevNozzle nozzle = curr_obj->get_nozzle_by_id_code(nozzle_pos_id);
+                    nozzle_sn = nozzle.GetSerialNumber().ToStdString();
+                } else {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__<< "rack: right extuder has an invaild pos id";
+                }
+            }
+            else if (fcb->GetExtuderRole()== ExtruderRole::DEPUTY_EXTRUDER)
+            {
+                nozzle_sn = "";
+                nozzle_pos_id = DEPUTY_EXTRUDER_ID;
+            }
+        }
         // valid tray id
-        if (fcb_list[i]->get_tray_id() >= 0) {
-            out.emplace(std::make_pair(fcb_list[i]->get_tray_id(), preset));
+        if (fcb->get_tray_id() >= 0)
+        {
+            Preset* preset = const_cast<Preset*>(fcb->GetComboBox()->get_selected_preset());
+            if (nozzle_pos_id == -1) {//non-O1C printer pos_id == extruder_id
+                if(fcb->GetExtuderRole() == ExtruderRole::MAIN_EXTRUDER || fcb->GetExtuderRole() == ExtruderRole::SINGLE_EXTRUDER)
+                    nozzle_pos_id = MAIN_EXTRUDER_ID;
+                else if(fcb->GetExtuderRole() == ExtruderRole::DEPUTY_EXTRUDER)
+                    nozzle_pos_id = DEPUTY_EXTRUDER_ID;
+            }
+            // fcb position in UI left or right
+            int extruder_id = fcb->GetExtuderRole() == ExtruderRole::DEPUTY_EXTRUDER ? DEPUTY_EXTRUDER_ID : MAIN_EXTRUDER_ID;
+            out.emplace_back(CaliFilamentInfo(preset, nozzle_pos_id, nozzle_sn, extruder_id, fcb->get_tray_id()));
         }
     }
-
 
     return out;
 }
 
 void CalibrationPresetPage::get_preset_info(float& nozzle_dia, BedType& plate_type)
 {
-    if (m_comboBox_nozzle_dia->GetSelection() >=0 && m_comboBox_nozzle_dia->GetSelection() < NOZZLE_LIST_COUNT) {
-        nozzle_dia = nozzle_diameter_list[m_comboBox_nozzle_dia->GetSelection()];
+    auto sel = m_comboBox_nozzle_dia->GetSelection();
+    if (sel != wxNOT_FOUND) {
+        auto diameter = NozzleDiameterType(*(int*)m_comboBox_nozzle_dia->GetClientData(sel));
+        nozzle_dia = DevNozzle::ToNozzleDiameterFloat(diameter);
     } else {
         nozzle_dia = -1.0f;
     }
@@ -2618,128 +2832,84 @@ void CalibrationPresetPage::get_cali_stage(CaliPresetStage& stage, float& value)
     m_cali_stage_panel->get_cali_stage(stage, value);
 
     if (stage != CaliPresetStage::CALI_MANUAL_STAGE_2) {
-        std::map<int, Preset*> selected_filaments = get_selected_filaments();
+        std::vector<CaliFilamentInfo> selected_filaments = get_selected_filaments();
         if (!selected_filaments.empty()) {
-            const ConfigOptionFloatsNullable* flow_ratio_opt = selected_filaments.begin()->second->config.option<ConfigOptionFloatsNullable>("filament_flow_ratio");
+            const ConfigOptionFloatsNullable* flow_ratio_opt = selected_filaments.begin()->filament_preset->config.option<ConfigOptionFloatsNullable>("filament_flow_ratio");
             if (flow_ratio_opt) {
                 m_cali_stage_panel->set_flow_ratio_value(flow_ratio_opt->get_at(0));
                 value = flow_ratio_opt->get_at(0);
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " set flow ratio value:" << value;
+            } else {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " selected filament preset has no flow ratio option";
             }
+        } else {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " no filament selected, can't set flow ratio value";
         }
     }
 }
 
-void CalibrationPresetPage::update_multi_extruder_filament_combobox(const std::string &ams_id, int nozzle_id)
+// render an ams info to ui by ams_id
+void CalibrationPresetPage::update_slots_panel(FilamentComboBoxList& fila_combox_list, const std::string& ams_id, std::map<int, DynamicPrintConfig>& fila_ams_list)
 {
-    if (nozzle_id == 0) {
-        for (auto &fcb : m_main_filament_comboBox_list) {
-            fcb->update_from_preset();
-            fcb->set_select_mode(m_cali_filament_mode);
-        }
-        for (auto i = 0; i < m_main_ams_preview_list.size(); i++) {
-            AMSPreview *item = m_main_ams_preview_list[i];
-            if (item->get_ams_id() == ams_id) {
-                item->OnSelected();
-            } else {
-                item->UnSelected();
-            }
-        }
-    }
-    else {
-        for (auto &fcb : m_deputy_filament_comboBox_list) {
-            fcb->update_from_preset();
-            fcb->set_select_mode(m_cali_filament_mode);
-        }
-        for (auto i = 0; i < m_deputy_ams_preview_list.size(); i++) {
-            AMSPreview *item = m_deputy_ams_preview_list[i];
-            if (item->get_ams_id() == ams_id) {
-                item->OnSelected();
-            } else {
-                item->UnSelected();
-            }
-        }
-    }
+    if (!curr_obj) return;
 
-    DynamicPrintConfig empty_config;
-    empty_config.set_key_value("filament_id", new ConfigOptionStrings{""});
-    empty_config.set_key_value("tag_uid", new ConfigOptionStrings{""});
-    empty_config.set_key_value("filament_type", new ConfigOptionStrings{""});
-    empty_config.set_key_value("tray_name", new ConfigOptionStrings{""});
-    empty_config.set_key_value("filament_colour", new ConfigOptionStrings{""});
-    empty_config.set_key_value("filament_exist", new ConfigOptionBools{false});
-
-    if (filament_ams_list.empty()) return;
-
-    int ams_id_int = 0;
+    int int_ams_id = -1;
     try {
-        if (!ams_id.empty())
-            ams_id_int = stoi(ams_id.c_str());
-
-    } catch (...) {}
-
-    int item_size = 4;
-    if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-        item_size = 1;
+        int_ams_id = std::stoi(ams_id);
+    } catch(...) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "invalid ams_id:"<< ams_id;
+        return;
     }
 
-    if (ams_id_int >= 128 && ams_id_int < 153) {  // N3S
-        item_size = 1;
+    int slot_size = MAX_SLOT_NUM;
+    auto ams_item = curr_obj->GetFilaSystem()->GetAmsById(ams_id);
+    if (ams_item) {
+        slot_size = ams_item->GetSlotCount();
+    } else if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
+        slot_size = 1;
     }
 
-    for (int i = 0; i < 4; i++) {
-        if (i < item_size) {
-            if (nozzle_id == 0)
-                m_main_filament_comboBox_list[i]->ShowPanel();
-            else
-                m_deputy_filament_comboBox_list[i]->ShowPanel();
-        }
-        else {
-            if (nozzle_id == 0)
-                m_main_filament_comboBox_list[i]->HidePanel();
-            else
-                m_deputy_filament_comboBox_list[i]->HidePanel();
+    for (int slot_id = 0; slot_id < MAX_SLOT_NUM; slot_id++) {
+        fila_combox_list[slot_id]->SetValue(false);
+        if (slot_id < slot_size) {
+            fila_combox_list[slot_id]->ShowPanel();
+        } else {
+            fila_combox_list[slot_id]->HidePanel();
         }
 
-        int tray_index = ams_id_int * 4 + i;
-        if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-            tray_index = stoi(ams_id);
-        }
+        int tray_index = curr_obj->GetFilaSystem()->GetTrayIdByAmsSlotId(int_ams_id, slot_id);
 
-        auto it = std::find_if(filament_ams_list.begin(), filament_ams_list.end(), [tray_index](auto &entry) {
-            return entry.first == tray_index;
-        });
-
-        if (nozzle_id == 0) {
-            if (m_main_filament_comboBox_list.empty())
-                continue;
-            if (it != filament_ams_list.end()) {
-                m_main_filament_comboBox_list[i]->load_tray_from_ams(tray_index, it->second);
+        if (!fila_combox_list.empty()) {
+            auto it = std::find_if(fila_ams_list.begin(), fila_ams_list.end(), [tray_index](auto &entry) { return entry.first == tray_index; });
+            if (it != fila_ams_list.end()) {
+                fila_combox_list[slot_id]->load_tray_from_ams(tray_index, it->second);
             } else {
-                m_main_filament_comboBox_list[i]->load_tray_from_ams(tray_index, empty_config);
-            }
-        }
-        else{
-            if (m_deputy_filament_comboBox_list.empty())
-                continue;
-            if (it != filament_ams_list.end()) {
-                m_deputy_filament_comboBox_list[i]->load_tray_from_ams(tray_index, it->second);
-            } else {
-                m_deputy_filament_comboBox_list[i]->load_tray_from_ams(tray_index, empty_config);
+                fila_combox_list[slot_id]->load_tray_from_ams(tray_index, get_empty_dynamic_print_config());
             }
         }
     }
-    Layout();
 }
 
-void CalibrationPresetPage::update_filament_combobox(std::string ams_id)
+void CalibrationPresetPage::update_extruder_filament_combobox(ExtruderRole role, const std::string &ams_id)
 {
-    for (auto& fcb : m_filament_comboBox_list) {
+    std::map<ExtruderRole, FilamentComboBoxList*> filament_combox_map{
+        {ExtruderRole::SINGLE_EXTRUDER, &m_filament_comboBox_list},
+        {ExtruderRole::MAIN_EXTRUDER,   &m_main_filament_comboBox_list},
+        {ExtruderRole::DEPUTY_EXTRUDER, &m_deputy_filament_comboBox_list}
+    };
+
+    std::map<ExtruderRole, std::vector<AMSPreview *>*> ams_prevew_map{
+        {ExtruderRole::SINGLE_EXTRUDER, &m_single_ams_preview_list},
+        {ExtruderRole::MAIN_EXTRUDER,   &m_main_ams_preview_list},
+        {ExtruderRole::DEPUTY_EXTRUDER, &m_deputy_ams_preview_list}
+    };
+
+    for (auto &fcb : *filament_combox_map[role]) {
         fcb->update_from_preset();
         fcb->set_select_mode(m_cali_filament_mode);
     }
 
-    for (auto i = 0; i < m_ams_preview_list.size(); i++) {
-        AMSPreview *item = m_ams_preview_list[i];
+    for (auto item : *ams_prevew_map[role]) {
         if (item->get_ams_id() == ams_id) {
             item->OnSelected();
         } else {
@@ -2747,55 +2917,11 @@ void CalibrationPresetPage::update_filament_combobox(std::string ams_id)
         }
     }
 
-    DynamicPrintConfig empty_config;
-    empty_config.set_key_value("filament_id", new ConfigOptionStrings{ "" });
-    empty_config.set_key_value("tag_uid", new ConfigOptionStrings{ "" });
-    empty_config.set_key_value("filament_type", new ConfigOptionStrings{ "" });
-    empty_config.set_key_value("tray_name", new ConfigOptionStrings{ "" });
-    empty_config.set_key_value("filament_colour", new ConfigOptionStrings{ "" });
-    empty_config.set_key_value("filament_exist", new ConfigOptionBools{ false });
-
-    if (filament_ams_list.empty())
+    if (m_filament_ams_list.empty())
         return;
+    else
+        update_slots_panel(*filament_combox_map[role], ams_id, m_filament_ams_list);
 
-    int ams_id_int = 0;
-    try {
-        if (!ams_id.empty())
-            ams_id_int = stoi(ams_id.c_str());
-
-    } catch (...) {}
-
-    int item_size = 4;
-    if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-        item_size = 1;
-    }
-
-    if (ams_id_int >= 128 && ams_id_int < 153) { // N3S
-        item_size = 1;
-    }
-
-    for (int i = 0; i < 4; i++) {
-        if (i < item_size)
-            m_filament_comboBox_list[i]->ShowPanel();
-        else
-            m_filament_comboBox_list[i]->HidePanel();
-
-        int tray_index = ams_id_int * 4 + i;
-        if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-            tray_index = stoi(ams_id);
-        }
-
-        auto it = std::find_if(filament_ams_list.begin(), filament_ams_list.end(), [tray_index](auto& entry) {
-            return entry.first == tray_index;
-            });
-
-        if (it != filament_ams_list.end()) {
-            m_filament_comboBox_list[i]->load_tray_from_ams(tray_index, it->second);
-        }
-        else {
-            m_filament_comboBox_list[i]->load_tray_from_ams(tray_index, empty_config);
-        }
-    }
     Layout();
 }
 

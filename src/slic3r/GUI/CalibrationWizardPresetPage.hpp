@@ -2,6 +2,7 @@
 #define slic3r_GUI_CalibrationWizardPresetPage_hpp_
 
 #include "CalibrationWizardPage.hpp"
+#include "DeviceCore/DevNozzleSystem.h"
 
 namespace Slic3r { namespace GUI {
 
@@ -158,6 +159,21 @@ enum CaliPresetPageStatus
     CaliPresetStatusDifferentNozzleDiameters
 };
 
+struct CaliFilamentInfo
+{
+    Preset *    filament_preset{nullptr};
+    int         nozzle_pos_id{-1};
+    std::string nozzle_sn;
+
+    int         extruder_id;
+    int         tray_id;
+
+    CaliFilamentInfo() {}
+    CaliFilamentInfo(Preset *preset, int nozzle_pos_id_, const std::string &nozzle_sn_, int extruder_id_, int tray_id_)
+        : filament_preset(preset), nozzle_pos_id(nozzle_pos_id_), nozzle_sn(nozzle_sn_), extruder_id(extruder_id_), tray_id(tray_id_)
+    {}
+};
+
 class CalibrationPresetPage : public CalibrationWizardPage
 {
 public:
@@ -176,7 +192,7 @@ public:
     void stripWhiteSpace(std::string& str);
     void update_priner_status_msg(wxString msg, bool is_warning);
     void update(MachineObject* obj) override;
-    void update_flow_ratio_type(FlowRatioCalibrationType type) { curr_obj->flow_ratio_calibration_type = type; }
+    void update_flow_ratio_type(FlowRatioCalibrationType type) { if(curr_obj) curr_obj->GetCalib()->SetFlowRatioCalibType(type); }
 
     void on_device_connected(MachineObject* obj) override;
 
@@ -198,10 +214,14 @@ public:
 
     void select_default_compatible_filament();
 
+    int get_index_by_extruder_tray_id(int extruder_id, int tray_id);
+
     std::vector<FilamentComboBox*> get_selected_filament_combobox();
 
     // key is tray_id
-    std::map<int, Preset*> get_selected_filaments();
+    std::vector<CaliFilamentInfo> get_selected_filaments();
+
+    std::map<int, DynamicPrintConfig> get_filament_ams_list() const { return m_filament_ams_list; }
 
     void get_preset_info(
         float& nozzle_dia,
@@ -225,7 +245,6 @@ public:
     void msw_rescale() override;
     void on_sys_color_changed() override;
 
-    int get_extruder_id(int ams_id);
     float get_nozzle_diameter(int extruder_id) const;
     NozzleVolumeType get_nozzle_volume_type(int extruder_id) const;
     ExtruderType get_extruder_type(int extruder_id) const;
@@ -233,9 +252,14 @@ public:
 protected:
     void create_selection_panel(wxWindow* parent);
     void create_filament_list_panel(wxWindow* parent);
+    wxSizer* create_ams_items_sizer(wxPanel* ams_preview_panel, std::vector<AMSPreview*> &ams_preview_list, std::vector<AMSinfo> &ams_info, ExtruderRole role);
+    wxSizer* create_slot_items_sizer(wxPanel* slot_items_panel, FilamentComboBoxList& filament_comboBox_list, ExtruderRole extuder_role);
+
+    void manage_filament_radio_btn(ExtruderRole extuder_role);
 
     void init_selection_values();
-    void update_filament_combobox(std::string ams_id = "");
+
+    void update_nozzle_id_combox();
 
     void on_select_nozzle(wxCommandEvent& evt);
     void on_select_plate_type(wxCommandEvent& evt);
@@ -251,9 +275,9 @@ protected:
 
     void check_nozzle_diameter_for_auto_cali();
     void check_filament_compatible();
-    bool is_filaments_compatiable(const std::map<int, Preset *>& prests);
+    bool is_filaments_compatiable(const std::vector<CaliFilamentInfo>& prests);
     bool is_filament_in_blacklist(int tray_id, Preset* preset, std::string& error_tips);
-    bool is_filaments_compatiable(const std::map<int, Preset *> &prests,
+    bool is_filaments_compatiable(const std::vector<CaliFilamentInfo> &prests,
         int& bed_temp,
         std::string& incompatiable_filament_name,
         std::string& error_tips);
@@ -261,6 +285,8 @@ protected:
     void check_filament_cali_reliability(const std::vector<Preset *> &prests);
 
     float get_nozzle_value();
+
+    void update_slots_panel(FilamentComboBoxList& fila_combox_list, const std::string& ams_id, std::map<int, DynamicPrintConfig>& fila_ams_list);
 
     void update_plate_type_collection(CalibrationMethod method);
     void update_combobox_filaments(MachineObject* obj);
@@ -271,6 +297,13 @@ protected:
     bool is_blocking_printing();
     bool need_check_sdcard(MachineObject* obj);
 
+    void disable_bowden_extuder_auto_dyn_cali(wxWindow* cali_panel);
+    std::vector<std::pair<wxString, int>> make_nozzles_info(const DevNozzle& r_nozzle, const std::map<int, DevNozzle>& nozzle_map, const NozzleDiameterType& nozzle_diameter, const std::vector<NozzleFlowType>& nozzle_flows);
+
+    std::map<std::string, std::pair<bool, wxString>> m_tips_map;
+    void init_filament_list_tips();
+    wxString get_filament_tips();
+
     CaliPresetPageStatus  get_status() { return m_page_status; }
 
     CaliPageStepGuide* m_step_panel{ nullptr };
@@ -279,7 +312,6 @@ protected:
     wxPanel*                  m_selection_panel { nullptr };
     wxPanel*                  m_filament_from_panel { nullptr };
     Label*             m_filament_list_tips{ nullptr };
-    wxPanel*                  m_multi_ams_panel { nullptr };
     wxPanel*                  m_filament_list_panel { nullptr };
     CaliPresetWarningPanel*   m_warning_panel{nullptr};
     CaliPresetWarningPanel*   m_error_panel { nullptr };
@@ -291,14 +323,15 @@ protected:
 
     // m_selection_panel widgets
     ComboBox*       m_comboBox_nozzle_dia;
+    ComboBox*       m_comboBox_nozzle_volume;
     ComboBox*       m_comboBox_bed_type;
     ComboBox*       m_comboBox_process;
-    Label*          m_nozzle_diameter_tips{nullptr};
 
     std::vector<BedType> m_displayed_bed_types;
 
+    void update_extruder_filament_combobox(ExtruderRole role, const std::string &ams_id);
+
     // multi_extruder
-    void update_multi_extruder_filament_combobox(const std::string &ams_id, int nozzle_id);
     void create_multi_extruder_filament_list_panel(wxWindow *parent);
     void on_select_nozzle_volume_type(wxCommandEvent &evt, size_t extruder_id);
 
@@ -314,13 +347,17 @@ protected:
     ComboBox * m_left_comboBox_nozzle_volume;
     ComboBox * m_right_comboBox_nozzle_volume;
 
+    wxPanel*    m_single_ams_preview_panel{nullptr};
     wxPanel*    m_main_ams_preview_panel{nullptr};
     wxPanel*    m_deputy_ams_preview_panel{nullptr};
-    wxBoxSizer*    m_main_ams_items_sizer{nullptr};
-    wxBoxSizer*    m_deputy_ams_items_sizer{nullptr};
+    wxPanel*    m_single_ams_items_panel{nullptr};
+    wxPanel*    m_main_ams_items_panel{nullptr};
+    wxPanel*    m_deputy_ams_items_panel{nullptr};
 
+    std::vector<AMSPreview *> m_single_ams_preview_list;
     std::vector<AMSPreview *> m_main_ams_preview_list;
     std::vector<AMSPreview *> m_deputy_ams_preview_list;
+    FilamentComboBoxList      m_single_filament_comboBox_list;
     FilamentComboBoxList      m_main_filament_comboBox_list;
     FilamentComboBoxList      m_deputy_filament_comboBox_list;
 
@@ -335,17 +372,16 @@ protected:
     wxStaticBoxSizer * m_deputy_sizer;
     wxStaticBoxSizer * m_left_nozzle_volume_type_sizer;
     wxStaticBoxSizer * m_right_nozzle_volume_type_sizer;
+    wxPanel*           m_main_filament_cali_panel;
+    wxPanel*           m_deputy_filament_cali_panel;
 
-
+    Label*          m_nozzle_diameter_tips{nullptr};
 
     ScalableButton*      m_ams_sync_button;
     FilamentComboBoxList m_filament_comboBox_list;
 
-
-    std::vector<AMSPreview*> m_ams_preview_list;
-
     // for update filament combobox, key : tray_id
-    std::map<int, DynamicPrintConfig> filament_ams_list;
+    std::map<int, DynamicPrintConfig> m_filament_ams_list;
 
     CaliPresetPageStatus    m_page_status { CaliPresetPageStatus::CaliPresetStatusInit };
     bool                    m_stop_update_page_status{ false };
@@ -370,4 +406,3 @@ public:
 }} // namespace Slic3r::GUI
 
 #endif
-

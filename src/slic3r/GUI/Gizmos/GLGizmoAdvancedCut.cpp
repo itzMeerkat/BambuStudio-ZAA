@@ -100,8 +100,8 @@ const double GLGizmoAdvancedCut::Margin = 20.0;
 const std::array<float, 4> GLGizmoAdvancedCut::GrabberColor      = { 1.0, 1.0, 0.0, 1.0 };
 const std::array<float, 4> GLGizmoAdvancedCut::GrabberHoverColor = { 0.7, 0.7, 0.0, 1.0};
 
-GLGizmoAdvancedCut::GLGizmoAdvancedCut(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
-    : GLGizmoRotate3D(parent, icon_filename, sprite_id, nullptr)
+GLGizmoAdvancedCut::GLGizmoAdvancedCut(GLCanvas3D& parent, unsigned int sprite_id)
+    : GLGizmoRotate3D(parent, sprite_id, nullptr)
     , m_movement(0.0)
     , m_buffered_movement(0.0)
     , m_keep_upper(true)
@@ -171,10 +171,12 @@ bool GLGizmoAdvancedCut::gizmo_event(SLAGizmoEventType action, const Vec2d &mous
     else if (action == SLAGizmoEventType::RightDown) {
         if (!m_connectors_editing && m_cut_mode == CutMode::cutPlanar) { //&& control_down
             // Check the internal part raycasters.
-            if (m_part_selection && m_part_selection->valid()) {
-                m_part_selection->toggle_selection(mouse_position);
-                check_and_update_connectors_state(); // after a contour is deactivated, its connectors are inside the object
+            if (m_part_selection && !m_part_selection->valid()) {
+                process_contours();
             }
+            m_part_selection->toggle_selection(mouse_position);
+            check_and_update_connectors_state(); // after a contour is deactivated, its connectors are inside the object
+
             return true;
         }
         if (m_hover_id < c_connectors_group_id)
@@ -262,13 +264,16 @@ BoundingBoxf3 GLGizmoAdvancedCut::transformed_bounding_box(const Vec3d &plane_ce
     const Selection &selection = m_parent.get_selection();
 
     const auto first_volume    = selection.get_first_volume();
+    BoundingBoxf3 ret;
+    if (!first_volume) {
+        return ret;
+    }
     Vec3d      instance_offset = first_volume->get_instance_offset();
     instance_offset[Z] += first_volume->get_sla_shift_z();
 
     const auto cut_matrix = Transform3d::Identity() * rotation_m.inverse() * Geometry::translation_transform(instance_offset - plane_center);
 
     const Selection::IndicesList &idxs = selection.get_volume_idxs();
-    BoundingBoxf3                 ret;
     for (unsigned int i : idxs) {
         const GLVolume *volume = selection.get_volume(i);
         // respect just to the solid parts for FFF and ignore pad and supports for SLA
@@ -438,6 +443,11 @@ BoundingBoxf3 GLGizmoAdvancedCut::get_bounding_box() const
     return t_aabb;
 }
 
+std::string GLGizmoAdvancedCut::get_icon_filename(bool b_dark_mode) const
+{
+    return b_dark_mode ? "toolbar_cut_dark.svg" : "toolbar_cut.svg";
+}
+
 bool GLGizmoAdvancedCut::on_init()
 {
     if (!GLGizmoRotate3D::on_init())
@@ -473,6 +483,14 @@ std::string GLGizmoAdvancedCut::on_get_name() const
     } else {
         return _u8L("Cut");
     }
+}
+
+void GLGizmoAdvancedCut::apply_color_clip_plane_colors()
+{
+    if (CutMode(m_cut_mode) == CutMode::cutTongueAndGroove)
+        m_parent.set_color_clip_plane_colors({CUT_PLANE_DEF_COLOR, CUT_PLANE_DEF_COLOR});
+    else
+        m_parent.set_color_clip_plane_colors({UPPER_PART_COLOR, LOWER_PART_COLOR});
 }
 
 void GLGizmoAdvancedCut::on_load(cereal::BinaryInputArchive &ar)
@@ -530,7 +548,6 @@ void GLGizmoAdvancedCut::data_changed(bool is_serializing)
         update_bb();
         if (auto oc = m_c->object_clipper()) {
             oc->set_behaviour(m_connectors_editing, m_connectors_editing, double(m_contour_width));
-            reset_cut_by_contours();
         }
     }
 }
@@ -541,6 +558,7 @@ void GLGizmoAdvancedCut::on_set_state()
 
     // Reset m_cut_z on gizmo activation
     if (get_state() == On) {
+        m_parent.set_use_color_clip_plane(true);
         const Selection &selection = m_parent.get_selection();
         if (selection.is_empty()) {//check selection again
             close();
@@ -568,6 +586,7 @@ void GLGizmoAdvancedCut::on_set_state()
             oc->release();
         }
         m_selected.clear();
+        m_parent.set_use_color_clip_plane(false);
         m_c->selection_info()->set_use_shift(false);
 
         // Make sure that the part selection data are released when the gizmo is closed.
@@ -611,7 +630,6 @@ CommonGizmosDataID GLGizmoAdvancedCut::on_get_requirements() const
 {
     return CommonGizmosDataID(int(CommonGizmosDataID::SelectionInfo)
         | int(CommonGizmosDataID::InstancesHider)
-        | int(CommonGizmosDataID::Raycaster)
         | int(CommonGizmosDataID::ObjectClipper));
 }
 
@@ -697,14 +715,24 @@ void GLGizmoAdvancedCut::update_plate_normal_boundingbox_clipper(const Transform
 
 void GLGizmoAdvancedCut::on_update(const UpdateData& data)
 {
+    // 1. GHOST LOGIC: Update position BEFORE the gatekeeper
+    if (m_connectors_editing) {
+        Vec3d pos;
+        Vec3d pos_world;
+        if (unproject_on_cut_plane(data.mouse_pos.cast<double>(), pos, pos_world)) {
+            m_localized_cut_pos = pos_world;
+        }
+    }
     if (m_hover_id < 0)
         return;
     m_is_dragging = true;
+
     if (m_hover_id <= 2) { // drag rotate
         GLGizmoRotate3D::on_update(data);
         Vec3d rotation{ 0.0f, 0.0f, 0.0f };
         for (int i = 0; i < 3; i++) {
-            if (m_gizmos[i].is_dragging()) {
+            if (m_gizmos[i].is_dragging())
+            {
                 rotation(i) = m_gizmos[i].get_angle();
                 if (rotation(i) < 0) rotation(i) = 2 * PI + rotation(i);
                 m_rotate_angle = rotation(i);
@@ -717,21 +745,23 @@ void GLGizmoAdvancedCut::on_update(const UpdateData& data)
             update_plate_normal_boundingbox_clipper(rotation_tmp);
         }
     } // move plane
-    else if (m_hover_id == c_cube_z_move_id || m_hover_id == c_plate_move_id) {
+    else if (m_hover_id == c_cube_z_move_id || m_hover_id == c_plate_move_id)
+    {
         double move = calc_projection(m_drag_pos_start, data.mouse_ray, m_plane_normal);
         m_buffered_movement = m_movement = m_start_movement + move;
         update_plate_center(Axis::Z, move, true);
     } // move x
-    else if (m_hover_id == c_cube_x_move_id && m_cut_mode == CutMode::cutTongueAndGroove) {
+    else if (m_hover_id == c_cube_x_move_id && m_cut_mode == CutMode::cutTongueAndGroove)
+    {
         double move = calc_projection(m_drag_pos_start, data.mouse_ray, m_plane_x_direction);
         m_buffered_movement = m_movement = m_start_movement + move;
         update_plate_center(Axis::X, move, true);
-    } // dragging connectors
-    else if (m_connectors_editing && m_hover_id >= c_connectors_group_id) {
+    } // drag existing connectors
+    else if (m_connectors_editing && m_hover_id >= c_connectors_group_id)
+    {
         CutConnectors &connectors = m_c->selection_info()->model_object()->cut_connectors;
-        Vec3d          pos;
-        Vec3d          pos_world;
-
+        Vec3d pos;
+        Vec3d pos_world;
         if (unproject_on_cut_plane(data.mouse_pos.cast<double>(), pos, pos_world)) {
             connectors[m_hover_id - c_connectors_group_id].pos = pos;
         }
@@ -748,20 +778,24 @@ void GLGizmoAdvancedCut::on_render()
     }
     // check objects visibility
     toggle_model_objects_visibility();
-
     update_clipper();
     init_picking_models();
+
+    // Show placed connectors
     if (m_connectors_editing) {
         render_connectors();
     }
 
     if (m_part_selection) {
         if (!m_connectors_editing) {
-            if (m_is_dragging == false) { m_part_selection->part_render(nullptr,nullptr); }
+            if (m_is_dragging == false) {
+                m_part_selection->part_render(nullptr, nullptr);
+            }
         } else {
             m_part_selection->part_render(&m_plane_center, &m_plane_normal);
         }
     }
+
     if (!m_connectors_editing) {
         render_cut_plane_and_grabbers();
     }
@@ -769,6 +803,112 @@ void GLGizmoAdvancedCut::on_render()
     render_clipper_cut();
     // render a cut line on screen by shift key and mouse move
     render_cut_line();
+
+    // THE VISIBILITY FIX: Draw the ghost absolute last so it paints ON TOP of everything
+    if (m_connectors_editing && m_hover_id < c_connectors_group_id) {
+        render_localized_cut_shadow();
+    }
+}
+
+bool GLGizmoAdvancedCut::on_mouse(const wxMouseEvent &mouse_event)
+{
+    // If we are in connector mode and the mouse is hovering...
+    if (m_connectors_editing && mouse_event.Moving()) {
+        Vec3d pos;
+        Vec3d pos_world;
+
+        // Grab the raw X/Y from the mouse and unproject it to the 3D cut plane
+        if (unproject_on_cut_plane(Vec2d(mouse_event.GetX(), mouse_event.GetY()), pos, pos_world)) {
+
+            // --- THE MAGNET MATH (HOVER PREVIEW) ---
+            if (m_auto_center_connector && m_c && m_c->object_clipper()) {
+                int contour_idx = m_c->object_clipper()->is_projection_inside_cut(pos_world);
+
+                if (contour_idx >= 0) {
+                    // THE HEURISTIC: Is it a simple shape or a complex split?
+                    if (m_c->object_clipper()->get_number_of_contours() == 1) {
+                        m_localized_cut_pos = m_plane_center; // Mathematical perfection!
+                    } else {
+                        // Complex shape approximation!
+                        std::vector<Vec3d> contour_centers = m_c->object_clipper()->point_per_contour();
+                        if (contour_idx < contour_centers.size()) {
+                            Vec3d center_3d = contour_centers[contour_idx];
+                            double dist = (center_3d - m_plane_center).dot(m_plane_normal);
+                            m_localized_cut_pos = center_3d - dist * m_plane_normal;
+                        } else {
+                            m_localized_cut_pos = pos_world;
+                        }
+                    }
+                } else {
+                    m_localized_cut_pos = pos_world;
+                }
+            } else {
+                m_localized_cut_pos = pos_world;
+            }
+            // ----------------------------------------
+
+            // Force the 3D canvas to update the frame immediately
+            wxGetApp().plater()->get_current_canvas3D()->request_extra_frame();
+        }
+    }
+
+    // Pass the event back up the chain!
+    return GLGizmoRotate3D::on_mouse(mouse_event);
+}
+
+void GLGizmoAdvancedCut::render_localized_cut_shadow()
+{
+    ::glEnable(GL_BLEND);
+    ::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    ::glEnable(GL_CULL_FACE);
+    ::glDisable(GL_DEPTH_TEST);
+    ::glDepthMask(GL_FALSE);
+
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const auto& view_matrix = camera.get_view_matrix();
+    const auto& projection_matrix = camera.get_projection_matrix();
+
+    ColorRGBA shadow_color(0.38f, 0.41f, 0.57f, 0.65f);
+
+    // Calculate transformations
+    Transform3d translate_tf = Transform3d::Identity();
+    translate_tf.translate(m_localized_cut_pos);
+
+    Transform3d rotate_tf = Transform3d::Identity();
+    rotate_tf.rotate(Eigen::Quaterniond::FromTwoVectors(Vec3d::UnitZ(), m_plane_normal));
+
+    Transform3d scale_tf = Transform3d::Identity();
+    scale_tf.scale(Vec3f(m_connector_size / 2.0, m_connector_size / 2.0, m_connector_depth_ratio).cast<double>());
+
+    const Transform3d view_model_matrix = view_matrix * translate_tf * rotate_tf * scale_tf;
+
+    if (m_shapes.empty()) {
+        init_connector_shapes();
+    }
+
+    if (!m_shapes.empty()) {
+        GLModel* shape_to_render = nullptr;
+
+        // Find the correct shape
+        for (auto& pair : m_shapes) {
+            if (pair.first.type == m_connector_type && (int)pair.first.shape == (int)m_connector_shape_id) {
+                shape_to_render = &pair.second;
+                break;
+            }
+        }
+
+        if (!shape_to_render) {
+            shape_to_render = &m_shapes.begin()->second;
+        }
+
+        // Render it
+        render_glmodel(*shape_to_render, shadow_color.get_data(), view_model_matrix, projection_matrix);
+    }
+
+    ::glEnable(GL_DEPTH_TEST);
+    ::glDepthMask(GL_TRUE);
+    ::glEnable(GL_CULL_FACE);
+    ::glDisable(GL_BLEND);
 }
 
 void GLGizmoAdvancedCut::on_render_for_picking()
@@ -776,8 +916,8 @@ void GLGizmoAdvancedCut::on_render_for_picking()
     const Camera& camera = wxGetApp().plater()->get_picking_camera();
     const auto& view_matrix = camera.get_view_matrix();
     const auto& projection_matrix = camera.get_projection_matrix();
+    glsafe(::glDisable(GL_DEPTH_TEST));
     if (!m_connectors_editing) {
-        glsafe(::glDisable(GL_DEPTH_TEST));
         std::array<float, 4> color;
         // pick plane
         {
@@ -810,7 +950,6 @@ void GLGizmoAdvancedCut::on_render_for_picking()
         }
 
     } else {
-        glsafe(::glEnable(GL_DEPTH_TEST));
         auto inst_id = m_c->selection_info()->get_active_instance();
         if (inst_id < 0) return;
 
@@ -1202,6 +1341,7 @@ void GLGizmoAdvancedCut::update_clipper()
     double offset = normal.dot(m_plane_center);
     double dist   = normal.dot(beg);
 
+    m_parent.set_color_clip_plane(normal, offset);
     if (!is_looking_forward()) {
         // recalculate normal and offset for clipping plane, if camera is looking downward to cut plane
         normal = m_rotate_matrix * (-1. * Vec3d::UnitZ());
@@ -1325,7 +1465,7 @@ void GLGizmoAdvancedCut::render_cut_plane_and_grabbers()
             m_grabber_model.render_geometry();
         }
 
-        m_move_x_grabber.center = m_plane_center + m_plane_x_direction * Offset;
+        m_move_x_grabber.center = m_plane_center + m_plane_x_direction * radius;
         if (is_render_x_grabber) {
 
             Transform3d model_matrix{ Transform3d::Identity() };
@@ -1341,16 +1481,20 @@ void GLGizmoAdvancedCut::render_cut_plane_and_grabbers()
         }
     }
 
-    bool                 hover = (m_hover_id == get_group_id());
-    std::array<float, 4> render_color;
-    if (hover) {
-        render_color = GrabberHoverColor;
-    } else
-        render_color = GrabberColor;
-
     // BBS set to fixed size grabber
     // float fullsize = 2 * (dragging ? get_dragging_half_size(size) : get_half_size(size));
     GLModel &cube_z = m_move_z_grabber.get_cube();
+
+    const auto get_render_color = [this](unsigned int id)->std::array<float, 4> {
+        bool                 hover = (m_hover_id == id);
+        std::array<float, 4> render_color;
+        if (hover) {
+            render_color = GrabberHoverColor;
+        }
+        else
+            render_color = GrabberColor;
+        return render_color;
+    };
 
     if (is_render_z_grabber) {
         Vec3d t_z_dir = m_move_z_grabber.center - m_plane_center;
@@ -1358,6 +1502,7 @@ void GLGizmoAdvancedCut::render_cut_plane_and_grabbers()
         const Vec3d target_z = m_plane_center + scale_z * t_z_dir.normalized();
         Transform3d cube_mat_z = Geometry::translation_transform(target_z) * m_rotate_matrix * Geometry::scale_transform(fullsize); //
         m_move_z_grabber.m_matrix = cube_mat_z;
+        std::array<float, 4> render_color = get_render_color(c_cube_z_move_id);
         render_glmodel(cube_z, render_color, view_matrix * m_move_z_grabber.m_matrix, projection_matrix);
     }
 
@@ -1368,6 +1513,8 @@ void GLGizmoAdvancedCut::render_cut_plane_and_grabbers()
         const Vec3d target_x = m_plane_center + scale_x * t_x_dir.normalized();
         Transform3d cube_mat_x = Geometry::translation_transform(target_x) * m_rotate_matrix * Geometry::scale_transform(fullsize); //
         m_move_x_grabber.m_matrix = cube_mat_x;
+
+        std::array<float, 4> render_color = get_render_color(c_cube_x_move_id);
         render_glmodel(cube_x, render_color, view_matrix * m_move_x_grabber.m_matrix, projection_matrix);
     }
     // Should be placed at last, because GLGizmoRotate3D clears depth buffer
@@ -1562,7 +1709,8 @@ void GLGizmoAdvancedCut::clear_selection()
 
 void GLGizmoAdvancedCut::init_connector_shapes()
 {
-    for (const CutConnectorType &type : {CutConnectorType::Snap, CutConnectorType::Dowel, CutConnectorType::Plug})
+    // --- ADDED OUR THREAD TO THE CACHE GENERATOR ---
+    for (const CutConnectorType &type : {CutConnectorType::Snap, CutConnectorType::Dowel, CutConnectorType::Plug, CutConnectorType::Thread})
         for (const CutConnectorStyle &style : {CutConnectorStyle::Frustum, CutConnectorStyle::Prizm})
             for (const CutConnectorShape &shape : {CutConnectorShape::Circle, CutConnectorShape::Hexagon, CutConnectorShape::Square, CutConnectorShape::Triangle}) {
                 CutConnectorAttributes     attribs = {type, style, shape};
@@ -1652,6 +1800,35 @@ bool GLGizmoAdvancedCut::add_connector(CutConnectors &connectors, const Vec2d &m
     Vec3d pos;
     Vec3d pos_world;
     if (unproject_on_cut_plane(mouse_position.cast<double>(), pos, pos_world)) {
+
+        // --- THE MAGNET MATH (CLICK OVERRIDE) ---
+        if (m_auto_center_connector && m_c && m_c->object_clipper()) {
+            int contour_idx = m_c->object_clipper()->is_projection_inside_cut(pos_world);
+
+            if (contour_idx >= 0) {
+                Vec3d target_world;
+
+                // THE HEURISTIC
+                if (m_c->object_clipper()->get_number_of_contours() == 1) {
+                    target_world = m_plane_center; // Mathematical perfection!
+                } else {
+                    // Complex shape approximation!
+                    std::vector<Vec3d> contour_centers = m_c->object_clipper()->point_per_contour();
+                    if (contour_idx < contour_centers.size()) {
+                        Vec3d center_3d = contour_centers[contour_idx];
+                        double dist = (center_3d - m_plane_center).dot(m_plane_normal);
+                        target_world = center_3d - dist * m_plane_normal;
+                    } else {
+                        target_world = pos_world; // Fallback
+                    }
+                }
+
+                // THE FLAWLESS CONVERSION: Translate World to Local using the inverse rotation matrix
+                pos = m_rotate_matrix.inverse() * (target_world - m_plane_center);
+            }
+        }
+        // ----------------------------------------
+
         Plater::TakeSnapshot snapshot(wxGetApp().plater(), "Add connector");
         unselect_all_connectors();
 
@@ -1779,6 +1956,7 @@ void GLGizmoAdvancedCut::switch_to_mode(CutMode new_mode) {
     if (m_cut_mode == CutMode::cutTongueAndGroove) {
         m_cut_to_parts = false;//into Groove function,cancel m_cut_to_parts
     }
+    apply_color_clip_plane_colors();
     if (auto oc = m_c->object_clipper()) {
         m_contour_width = m_cut_mode == CutMode::cutTongueAndGroove ? 0.f : 0.4f;
         oc->set_behaviour(m_connectors_editing, m_connectors_editing, double(m_contour_width)); // for debug
@@ -1843,6 +2021,13 @@ bool GLGizmoAdvancedCut::has_valid_groove() const
         return false;
 
     const Transform3d cp_matrix = Geometry::translation_transform(m_plane_center) * m_rotate_matrix;
+    if (!m_c->raycaster()) {
+        if (!m_c->selection_info()) {
+            m_c->update(get_requirements());
+        }
+        wxBusyCursor wait;
+        m_c->raycaster_ptr()->update();
+    }
 
     for (size_t id = 0; id < m_groove_vertices.size(); id += 2) {
         const Vec3d beg = cp_matrix * m_groove_vertices[id];
@@ -1881,7 +2066,7 @@ void GLGizmoAdvancedCut::reset_cut_by_contours()
             return;
         process_contours();
     } else {
-        process_contours();
+        toggle_model_objects_visibility();
     }
 }
 
@@ -1943,6 +2128,9 @@ void GLGizmoAdvancedCut::toggle_model_objects_visibility(bool show_in_3d)
         if (idx < 0) {
             return;
         }
+        if (idx >= model_objects.size()) {
+            return;
+        }
         m_parent.toggle_model_objects_visibility(true, model_objects[idx], selection.get_instance_idx());
     }
 }
@@ -1987,7 +2175,7 @@ void GLGizmoAdvancedCut::update_bb()
         else
             set_center_pos(m_bb_center);
         reset_cut_by_contours();
-
+        apply_color_clip_plane_colors();
         m_contour_width = m_cut_mode == CutMode::cutTongueAndGroove ? 0.f : 0.4f;
 
         m_radius                 = box.radius();
@@ -2162,8 +2350,17 @@ void GLGizmoAdvancedCut::render_cut_plane_input_window(float x, float y, float b
         unit_size = vec_max + ImGui::GetStyle().FramePadding.x * 2.0f;
     }
 
-    CutConnectors &connectors     = m_c->selection_info()->model_object()->cut_connectors;
-    const bool     has_connectors = !connectors.empty();
+    bool has_connectors = false;
+    if (m_c) {
+        const auto& p_selection_info = m_c->selection_info();
+        if (p_selection_info) {
+            const auto& p_model_object = p_selection_info->model_object();
+            if (p_model_object) {
+                const auto& t_commectors = p_model_object->cut_connectors;
+                has_connectors = !t_commectors.empty();
+            }
+        }
+    }
 
     m_imgui->disabled_begin(has_connectors);
     if (render_cut_mode_combo(caption_size + 1 * space_size, 4 * unit_size + 0.5 * space_size)) {
@@ -2327,7 +2524,11 @@ void GLGizmoAdvancedCut::render_cut_plane_input_window(float x, float y, float b
     render_part_action_line( "A", "##upper", m_keep_upper, m_place_on_cut_upper, m_rotate_upper);
     render_part_action_line( "B", "##lower", m_keep_lower, m_place_on_cut_lower, m_rotate_lower);
 
-    m_imgui->disabled_begin(has_connectors || m_cut_mode == CutMode::cutTongueAndGroove);
+    if (m_part_selection && m_part_selection->has_modified_cut_parts()) {
+        m_cut_to_parts = false;
+    }
+    m_imgui->disabled_begin(has_connectors || (m_part_selection && m_part_selection->has_modified_cut_parts() && m_part_selection->valid()) ||
+                            m_cut_mode == CutMode::cutTongueAndGroove);
     m_imgui->bbl_checkbox(_L("Cut to parts"), m_cut_to_parts);
     if (m_cut_to_parts) {
         m_keep_upper = m_keep_lower = true;
@@ -2354,7 +2555,7 @@ void GLGizmoAdvancedCut::render_cut_plane_input_window(float x, float y, float b
     float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
     show_tooltip_information(x, get_cur_y);
 
-    float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
+    float f_scale = m_parent.get_main_toolbar_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
 
     ImGui::SameLine();
@@ -2372,7 +2573,19 @@ void GLGizmoAdvancedCut::render_cut_plane_input_window(float x, float y, float b
 
 void GLGizmoAdvancedCut::init_connectors_input_window_data()
 {
-    CutConnectors &connectors = m_c->selection_info()->model_object()->cut_connectors;
+    if (!m_c) {
+        return;
+    }
+    const auto p_selection_info = m_c->selection_info();
+    if (!p_selection_info) {
+        return;
+    }
+    const auto& p_model_object = p_selection_info->model_object();
+    if (!p_model_object) {
+        return;
+    }
+
+    CutConnectors &connectors = p_model_object->cut_connectors;
 
     float connectors_cap    = m_imgui->calc_text_size(_L("Connectors")).x;
     float type_cap          = m_imgui->calc_text_size(_L("Type")).x;
@@ -2440,7 +2653,18 @@ void GLGizmoAdvancedCut::init_connectors_input_window_data()
 
 void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float bottom_limit)
 {
-    CutConnectors &connectors = m_c->selection_info()->model_object()->cut_connectors;
+    if (!m_c) {
+        return;
+    }
+    const auto p_selection_info = m_c->selection_info();
+    if (!p_selection_info) {
+        return;
+    }
+    const auto& p_model_object = p_selection_info->model_object();
+    if (!p_model_object) {
+        return;
+    }
+    CutConnectors &connectors = p_model_object->cut_connectors;
 
     // update when change input window
     m_imgui->set_requires_extra_frame();
@@ -2461,6 +2685,7 @@ void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float 
     bool type_changed = render_connect_type_radio_button(CutConnectorType::Plug);
     type_changed |= render_connect_type_radio_button(CutConnectorType::Dowel);
     type_changed |= render_connect_type_radio_button(CutConnectorType::Snap);
+    type_changed |= render_connect_type_radio_button(CutConnectorType::Thread);
     if (type_changed)
         apply_selected_connectors([this, &connectors](size_t idx) { connectors[idx].attribs.type = CutConnectorType(m_connector_type); });
     ImGui::PopStyleColor(1);
@@ -2468,10 +2693,17 @@ void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float 
     std::vector<std::string> connector_styles = {_u8L("Prizm"), _u8L("Frustum")};
     std::vector<std::string> connector_shapes = { _u8L("Triangle"), _u8L("Square"), _u8L("Hexagon"), _u8L("Circle") };
 
-    m_imgui->disabled_begin(m_connector_type == CutConnectorType::Dowel || m_connector_type == CutConnectorType::Snap);
+    // 1. THE LOCKDOWN: Added Thread to the disabled list so the dropdown greys out!
+    m_imgui->disabled_begin(m_connector_type == CutConnectorType::Dowel || m_connector_type == CutConnectorType::Snap || m_connector_type == CutConnectorType::Thread);
+
     if (type_changed && m_connector_type == CutConnectorType::Dowel) {
         m_connector_style = size_t(CutConnectorStyle::Prizm);
         apply_selected_connectors([this, &connectors](size_t idx) { connectors[idx].attribs.style = CutConnectorStyle(m_connector_style); });
+    }
+    else if (type_changed && m_connector_type == CutConnectorType::Thread) {
+        // 2. THE FORCE: Automatically sets the UI value to Circle (index 3)
+        m_connector_shape_id = size_t(CutConnectorShape::Circle);
+        apply_selected_connectors([this, &connectors](size_t idx) { connectors[idx].attribs.shape = CutConnectorShape(m_connector_shape_id); });
     }
 
     ImGuiWrapper::push_combo_style(m_parent.get_scale());
@@ -2480,8 +2712,11 @@ void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float 
     ImGuiWrapper::pop_combo_style();
     m_imgui->disabled_end();
 
-    m_imgui->disabled_begin(m_connector_type == CutConnectorType::Snap);
-    if (type_changed && m_connector_type == CutConnectorType::Snap) {
+    // 1. THE SHAPE LOCKDOWN: Grey out the box for both Snap AND Thread
+    m_imgui->disabled_begin(m_connector_type == CutConnectorType::Snap || m_connector_type == CutConnectorType::Thread);
+
+    // 2. THE FORCE: If they just clicked Snap OR Thread, force the dropdown to Circle
+    if (type_changed && (m_connector_type == CutConnectorType::Snap || m_connector_type == CutConnectorType::Thread)) {
         m_connector_shape_id = int(CutConnectorShape::Circle);
         apply_selected_connectors([this, &connectors](size_t idx) { connectors[idx].attribs.shape = CutConnectorShape(m_connector_shape_id); });
     }
@@ -2505,6 +2740,11 @@ void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float 
             if (m_connector_size_tolerance >= 0)
                 connectors[idx].radius_tolerance = m_connector_size_tolerance;
         });
+
+        // --- NEW: MIDDLE OF GEOMETRY CHECKBOX ---
+        m_imgui->bbl_checkbox(_L("Middle of geometry"), m_auto_center_connector);
+        // ----------------------------------------
+
     if (m_connector_type == CutConnectorType::Snap) {
         m_imgui->text(_L("Snap global parameters") +": ");
         const std::string format = "%.0f %%";
@@ -2527,7 +2767,7 @@ void GLGizmoAdvancedCut::render_connectors_input_window(float x, float y, float 
     float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
     show_tooltip_information(x, get_cur_y);
 
-    float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
+    float f_scale = m_parent.get_main_toolbar_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
 
     ImGui::SameLine();
@@ -2589,7 +2829,7 @@ bool GLGizmoAdvancedCut::render_reset_button(const std::string &label_id, const 
 
 bool GLGizmoAdvancedCut::render_connect_type_radio_button(CutConnectorType type)
 {
-    ImGui::SameLine(type == CutConnectorType::Plug ? m_label_width : (type == CutConnectorType::Dowel ? 2 * m_label_width : 3 * m_label_width));
+    ImGui::SameLine(type == CutConnectorType::Plug ? m_label_width : (type == CutConnectorType::Dowel ? 2 * m_label_width : (type == CutConnectorType::Snap ? 3 * m_label_width : 4 * m_label_width)));
     ImGui::PushItemWidth(m_control_width);
 
     wxString radio_name;
@@ -2602,6 +2842,9 @@ bool GLGizmoAdvancedCut::render_connect_type_radio_button(CutConnectorType type)
         break;
     case CutConnectorType::Snap:
         radio_name = _L("Snap");
+        break;
+        case CutConnectorType::Thread:
+        radio_name = _L("Thread");
         break;
     default:
         break;
@@ -2641,8 +2884,8 @@ bool GLGizmoAdvancedCut::render_slider_double_input(const std::string &label, fl
     constexpr float UndefMinVal = -0.1f;
 
     const BoundingBoxf3 bbox      = bounding_box();
-    float               mean_size = float((bbox.size().x() + bbox.size().y() + bbox.size().z()) / 9.0);
-    float               min_size  = value_in < 0.f ? UndefMinVal : 2.f;
+    float               mean_size = float((bbox.size().x() + bbox.size().y() + bbox.size().z()) / 2.0);
+    float               min_size  = value_in < 0.f ? UndefMinVal : 1.f;
     if (m_imperial_units) {
         mean_size *= float(units_mm_to_in);
         min_size *= float(units_mm_to_in);

@@ -32,6 +32,42 @@ static const std::array<float, 4> UNIFORM_SCALE_COLOR = { 0.923f, 0.504f, 0.264f
 namespace Slic3r {
 namespace GUI {
 
+namespace {
+
+void normalize_pasted_object_filament_config(ModelObject &object, size_t filaments_count)
+{
+    auto normalize_pasted_filament_overrides = [filaments_count](auto &config) {
+        static const char *keys[] = {
+            "support_filament",
+            "support_interface_filament",
+            "wall_filament",
+            "sparse_infill_filament",
+            "solid_infill_filament"
+        };
+
+        for (const char *key : keys) {
+            if (config.has(key) && config.opt_int(key) > filaments_count)
+                config.erase(key);
+        }
+
+        if (config.has("extruder") && config.opt_int("extruder") > filaments_count)
+            config.erase("extruder");
+    };
+
+    if (!object.config.has("extruder") || object.config.extruder() < 1 || object.config.extruder() > filaments_count)
+        object.config.set_key_value("extruder", new ConfigOptionInt(1));
+
+    normalize_pasted_filament_overrides(object.config);
+
+    for (ModelVolume *volume : object.volumes)
+        normalize_pasted_filament_overrides(volume->config);
+
+    for (auto &layer_range : object.layer_config_ranges)
+        normalize_pasted_filament_overrides(layer_range.second);
+}
+
+} // namespace
+
 Selection::VolumeCache::TransformCache::TransformCache()
     : position(Vec3d::Zero())
     , rotation(Vec3d::Zero())
@@ -427,7 +463,7 @@ ModelVolume *Selection::get_selected_single_volume(int &out_object_idx, int &out
 
 ModelObject *Selection::get_selected_single_object(int &out_object_idx)
 {
-    if (is_single_volume() || is_single_modifier() || is_single_full_object()) {
+    if (is_single_volume() || is_single_modifier() || is_multiple_volume() || is_multiple_modifier() || is_single_full_object()) {
         const GLVolume *gl_volume = get_volume(*get_volume_idxs().begin());
         out_object_idx            = gl_volume->object_idx();
         return get_model()->objects[out_object_idx];
@@ -543,6 +579,19 @@ void Selection::center()
     // calc distance
     Vec3d src_pos = this->get_bounding_box().center();
     Vec3d tar_pos = plate->get_center_origin();
+    auto mv = get_selected_volume(*this);
+    if (get_volume_idxs().size() == 1 && mv->is_text() && !mv->is_the_only_one_part()) {
+        auto index = mv->get_text_info().m_rr.mesh_id;
+        if (index >= 0 && index < mv->get_object()->volumes.size()) {
+            auto mo        = mv->get_object();
+            auto attach_mv = mo->volumes[index];
+            if (!attach_mv->is_text() && attach_mv->is_model_part()) {
+                auto mo_tran = mo->instances[0]->get_transformation();
+                auto world_tran = (mo_tran * attach_mv->get_transformation()).get_matrix();
+                tar_pos   = attach_mv->get_mesh_shared_ptr()->bounding_box().transformed(world_tran).center();
+            }
+        }
+    }
     Vec3d distance = Vec3d(tar_pos.x() - src_pos.x(), tar_pos.y() - src_pos.y(), 0);
 
     this->move_to_center(distance);
@@ -812,6 +861,26 @@ bool Selection::is_sla_compliant() const
     return true;
 }
 
+bool Selection::has_emboss_shape() const
+{
+    if (!m_model) {
+        return false;
+    }
+
+    const int obj_idx = get_object_idx();
+    if (obj_idx < 0 || obj_idx >= m_model->objects.size()) {
+        return false;
+    }
+
+    const ModelVolumePtrs& obj_volumes = m_model->objects[obj_idx]->volumes;
+    for (size_t vol_idx = 0; vol_idx < obj_volumes.size(); vol_idx++) {
+        if (obj_volumes[vol_idx] && obj_volumes[vol_idx]->emboss_shape.has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Selection::contains_all_volumes(const std::vector<unsigned int>& volume_idxs) const
 {
     for (unsigned int i : volume_idxs) {
@@ -896,6 +965,15 @@ const GLVolume *Selection::get_volume_by_object_volumn_id(unsigned int volume_id
     }
     return nullptr;
 }
+
+const GLVolume* Selection::get_first_volume() const
+{
+    if (!m_list.size()) {
+        return nullptr;
+    }
+    return get_volume(*m_list.begin());
+}
+
 const BoundingBoxf3& Selection::get_bounding_box() const
 {
     if (!m_bounding_box.has_value()) {
@@ -1453,6 +1531,48 @@ void Selection::scale(const Vec3d& scale, TransformationType transformation_type
 }
 
 #if ENABLE_ENHANCED_PRINT_VOLUME_FIT
+ BoundingBoxf3 find_largest_remaining_volume(const BoundingBoxf3 &big_box, const BoundingBoxf3 &small_box)
+{ // require big_box contain small_box
+    BoundingBoxf3 largest_box = big_box;
+    float        max_area = 0.0f;
+    auto          box_size = big_box.size();
+    auto          width_x  = box_size[0];
+    auto          height_y = box_size[1];
+
+    float right_area = (big_box.max.x() - small_box.max.x()) * height_y;
+    if (right_area > max_area) {
+        max_area = right_area;
+        largest_box.min       = Vec3d(small_box.max.x(), big_box.min.y(), big_box.min.z());
+        largest_box.max       = big_box.max;
+        largest_box.defined = true;
+    }
+
+    double left_area = (small_box.min.x() - big_box.min.x()) * height_y;
+    if (left_area > max_area) {
+        max_area            = left_area;
+        largest_box.min = big_box.min;
+        largest_box.max     = Vec3d(small_box.min.x(), big_box.max.y(), big_box.max.z());
+        largest_box.defined = true;
+    }
+
+    double bottom_area = (small_box.min.y() - big_box.min.y()) * width_x;
+    if (bottom_area > max_area) {
+        max_area            = bottom_area;
+        largest_box.min     = big_box.min;
+        largest_box.max     = Vec3d(big_box.max.x(), small_box.min.y(), big_box.max.z());
+        largest_box.defined = true;
+    }
+
+    double up_area = (big_box.max.y() - small_box.max.y()) * width_x;
+    if (up_area > max_area) {
+        max_area            = up_area;
+        largest_box.min     = Vec3d(big_box.min.x(), small_box.max.y(), big_box.min.z());
+        largest_box.max     = big_box.max;
+        largest_box.defined = true;
+    }
+    return largest_box;
+}
+
 void Selection::scale_to_fit_print_volume(const BuildVolume& volume)
 {
     auto fit = [this](double s, Vec3d offset) {
@@ -1467,12 +1587,12 @@ void Selection::scale_to_fit_print_volume(const BuildVolume& volume)
         type.set_joint();
 
         // apply scale
-        start_dragging();
+        setup_cache();
         scale(s * Vec3d::Ones(), type);
         wxGetApp().plater()->canvas3D()->do_scale(""); // avoid storing another snapshot
 
         // center selection on print bed
-        start_dragging();
+        setup_cache();
         offset.z() = -get_bounding_box().min.z();
         TransformationType trafo_type;
         trafo_type.set_relative();
@@ -1483,19 +1603,68 @@ void Selection::scale_to_fit_print_volume(const BuildVolume& volume)
         //wxGetApp().obj_manipul()->set_dirty();
     };
 
-    auto fit_rectangle = [this, fit](const BuildVolume& volume) {
-        const BoundingBoxf3 print_volume = volume.bounding_volume();
+    auto fit_rectangle = [this, fit](const BuildVolume& build_volume) {
+        BoundingBoxf3 print_volume = build_volume.bounding_volume();
+        auto                exclude_area = wxGetApp().plater()->get_partplate_list().get_exclude_area();
+        auto          plate        = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+        if (exclude_area.size() == 4) {
+            BoundingBoxf temp_box(exclude_area);
+            if (temp_box.defined) {
+                auto origin = plate->get_origin();
+                BoundingBoxf3 small_box(Vec3d(origin.x() + temp_box.min.x(), origin.y() + temp_box.min.y(), 0),
+                                        Vec3d(origin.x() + temp_box.max.x(), origin.y() + temp_box.max.y(), 0));
+                auto  largest_remaining_box = find_largest_remaining_volume(print_volume, small_box);
+                print_volume = largest_remaining_box;
+            }
+        }
+        if (build_volume.get_extruder_area_count() > 0) {
+            auto cur_extruders     = plate->get_extruders();
+            auto cur_filament_maps = plate->get_filament_maps();
+            bool use_left_extruder = false;
+            for (int extruder : cur_extruders) {
+                auto index = extruder - 1;
+                if (index >= 0 && index < cur_filament_maps.size()) {
+                    if (cur_filament_maps[index] == 1) {
+                        use_left_extruder = true;
+                        break;
+                    }
+                }
+            }
+            auto                 printable_area    = build_volume.printable_area();
+            std::array<float, 4> full_print_volume = {(float) printable_area[0].x(), (float) printable_area[0].y(), (float) printable_area[2].x(), (float) printable_area[2].y()};
+            const BuildVolume::BuildSharedVolume &shared_volume = build_volume.get_shared_volume();
+            std::array<float, 4>                  xy_data       = shared_volume.data;
+            std::array<float, 2> zs = shared_volume.zs;
+            zs[0]                   = -1;
+
+            Vec3d temp_min = print_volume.min;
+            Vec3d temp_max(xy_data[2], xy_data[3], zs[1]);
+            if (!use_left_extruder) {
+                temp_min = Vec3d(xy_data[0], xy_data[1], 0);
+                temp_max = print_volume.max;
+            }
+            print_volume.reset();
+            print_volume.merge(temp_min);
+            print_volume.merge(temp_max);
+        }
         const Vec3d print_volume_size = print_volume.size();
 
-        // adds 1/100th of a mm on all sides to avoid false out of print volume detections due to floating-point roundings
-        const Vec3d box_size = get_bounding_box().size() + 0.02 * Vec3d::Ones();
+         // adds 1/100th of a mm on both xy sides to avoid false out of print volume detections due to floating-point roundings
+        setup_cache();
+        TransformationType transformation_type;
+        scale(Vec3d::Ones(), transformation_type);
+        wxGetApp().plater()->canvas3D()->do_scale("");
+        set_bounding_boxes_dirty();
 
-        const double sx = (box_size.x() != 0.0) ? print_volume_size.x() / box_size.x() : 0.0;
-        const double sy = (box_size.y() != 0.0) ? print_volume_size.y() / box_size.y() : 0.0;
-        const double sz = (box_size.z() != 0.0) ? print_volume_size.z() / box_size.z() : 0.0;
+        Vec3d box_size = get_bounding_box().size();
+        box_size.x() += 0.02f;
+        box_size.y() += 0.02f;
 
-        if (sx != 0.0 && sy != 0.0 && sz != 0.0)
-            fit(std::min(sx, std::min(sy, sz)), print_volume.center() - get_bounding_box().center());
+        const double sx = print_volume_size.x() / box_size.x();
+        const double sy = print_volume_size.y() / box_size.y();
+        const double sz = print_volume_size.z() / box_size.z();
+
+        return fit(std::min(sx, std::min(sy, sz)), print_volume.center() - get_bounding_box().center());
     };
 
     auto fit_circle = [this, fit](const BuildVolume& volume) {
@@ -1629,11 +1798,6 @@ void Selection::scale_and_translate(const Vec3d &scale, const Vec3d &world_trans
             } else
                 transform_instance_relative(v, volume_data, transformation_type, Geometry::translation_transform(world_translation) * Geometry::scale_transform(relative_scale),
                                             m_cache.dragging_center);
-            // update the instance assemble transform
-            ModelObject *            object             = m_model->objects[v.object_idx()];
-            Geometry::Transformation assemble_transform = object->instances[v.instance_idx()]->get_assemble_transformation();
-            assemble_transform.set_scaling_factor(v.get_instance_scaling_factor());
-            object->instances[v.instance_idx()]->set_assemble_transformation(assemble_transform);
         } else {
             if (!is_single_volume_or_modifier()) {
                 assert(transformation_type.world());
@@ -3243,6 +3407,8 @@ void Selection::paste_objects_from_clipboard()
     check_model_ids_validity(*m_model);
 #endif /* _DEBUG */
 
+    const auto              *filament_colors = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour", false);
+    const size_t             filaments_count = filament_colors == nullptr ? 1 : std::max<size_t>(1, filament_colors->size());
     std::vector<size_t> object_idxs;
     const ModelObjectPtrs& src_objects = m_clipboard.get_objects();
     PartPlate *            plate       = wxGetApp().plater()->get_partplate_list().get_curr_plate();
@@ -3267,6 +3433,7 @@ void Selection::paste_objects_from_clipboard()
     {
         const ModelObject *src_object = src_objects[i];
         ModelObject* dst_object = m_model->add_object(*src_object);
+        normalize_pasted_object_filament_config(*dst_object, filaments_count);
 
         // BBS: find an empty cell to put the copied object
         BoundingBoxf3 bbox = src_object->instance_convex_hull_bounding_box(size_t(0));

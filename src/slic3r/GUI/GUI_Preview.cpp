@@ -15,6 +15,8 @@
 #include "Plater.hpp"
 #include "MainFrame.hpp"
 #include "format.hpp"
+#include "GCodeViewer.hpp"
+#include "slic3r/GUI/GCodeRenderer/BaseRenderer.hpp"
 
 #include <wx/listbook.h>
 #include <wx/notebook.h>
@@ -109,8 +111,6 @@ bool View3D::init(wxWindow* parent, Bed3D& bed, Model* model, DynamicPrintConfig
     m_canvas->enable_return_toolbar(true);
     //BBS: GUI refactor: GLToolbar
     m_canvas->enable_select_plate_toolbar(false);
-    m_canvas->enable_assemble_view_toolbar(true);
-    m_canvas->enable_separator_toolbar(true);
     m_canvas->enable_labels(true);
     m_canvas->enable_slope(true);
 
@@ -297,13 +297,11 @@ bool Preview::init(wxWindow* parent, Bed3D& bed, Model* model)
     m_canvas->set_model(model);
     m_canvas->set_process(m_process);
     m_canvas->set_type(GLCanvas3D::ECanvasType::CanvasPreview);
-    m_canvas->enable_legend_texture(true);
 
     //BBS: GUI refactor: GLToolbar
     if (wxGetApp().is_editor()) {
         m_canvas->enable_select_plate_toolbar(true);
     }
-    m_canvas->enable_assemble_view_toolbar(false);
 
     // sizer, m_canvas_widget
     m_canvas_widget->Bind(wxEVT_KEY_DOWN, &Preview::update_layers_slider_from_canvas, this);
@@ -438,7 +436,7 @@ void Preview::sys_color_changed()
     // m_layers_slider->sys_color_changed();
 }
 
-void Preview::on_tick_changed(Type type)
+void Preview::on_tick_changed(CustomGCode::Type type)
 {
     //if (type == Type::PausePrint) {
     //    m_schedule_background_process();
@@ -478,23 +476,6 @@ void Preview::on_size(wxSizeEvent& evt)
 {
     evt.Skip();
     Refresh();
-}
-
-void Preview::check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_from_model, const std::vector<double>& layers_z)
-{
-    // All ticks that would end up outside the slider range should be erased.
-    // TODO: this should be placed into more appropriate part of code,
-    // this function is e.g. not called when the last object is deleted
-    unsigned int old_size = ticks_from_model.size();
-    ticks_from_model.erase(std::remove_if(ticks_from_model.begin(), ticks_from_model.end(),
-                     [layers_z](CustomGCode::Item val)
-        {
-            auto it = std::lower_bound(layers_z.begin(), layers_z.end(), val.print_z - epsilon());
-            return it == layers_z.end();
-        }),
-        ticks_from_model.end());
-    if (ticks_from_model.size() != old_size)
-        m_schedule_background_process();
 }
 
 // Find an index of a value in a sorted vector, which is in <z-eps, z+eps>.
@@ -615,8 +596,6 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool kee
         ticks_info_from_curr_plate.mode   = CustomGCode::Mode::SingleExtruder;
         ticks_info_from_curr_plate.gcodes = m_canvas->get_custom_gcode_per_print_z();
     }
-    check_layers_slider_values(ticks_info_from_curr_plate.gcodes, layers_z);
-
     // first of all update extruder colors to avoid crash, when we are switching printer preset from MM to SM
     m_layers_slider->SetExtruderColors(plater->get_extruder_colors_from_plater_config(wxGetApp().is_editor() ? nullptr : m_gcode_result));
     m_layers_slider->SetSliderValues(layers_z);
@@ -723,7 +702,7 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
     }
 
     //BBS: support preview gcode directly even if no slicing
-    bool directly_preview = print->is_step_done(psGCodeExport) && !m_gcode_result->moves.empty();
+    bool directly_preview = (only_gcode || print->is_step_done(psGCodeExport)) && !m_gcode_result->moves.empty();
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": directly_preview: %1%, gcode_result moves %2%, has_layers %3%") % directly_preview % m_gcode_result->moves.size() %has_layers;
     if (wxGetApp().is_editor() && !has_layers && !directly_preview) {
         show_sliders(false);
@@ -734,14 +713,15 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
     else if (directly_preview && !has_layers)
         keep_z_range = false;
 
-    GCodeViewer::EViewType gcode_view_type = m_canvas->get_gcode_view_preview_type();
+    const auto& t_gcode_viewer = m_canvas->get_gcode_viewer();
+    gcode::EViewType gcode_view_type = t_gcode_viewer.get_view_type();
     bool gcode_preview_data_valid = !m_gcode_result->moves.empty();
 
     // Collect colors per extruder.
     std::vector<std::string> colors;
     std::vector<CustomGCode::Item> color_print_values = {};
     // set color print values, if it si selected "ColorPrint" view type
-    if (gcode_view_type == GCodeViewer::EViewType::ColorPrint) {
+    if (gcode_view_type == gcode::EViewType::ColorPrint) {
         colors = wxGetApp().plater()->get_colors_for_color_print(m_gcode_result);
 
         if (!gcode_preview_data_valid) {
@@ -753,7 +733,7 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
             colors.push_back("#808080"); // gray color for pause print or custom G-code
         }
     }
-    else if (gcode_preview_data_valid || gcode_view_type == GCodeViewer::EViewType::Tool) {
+    else if (gcode_preview_data_valid || gcode_view_type == gcode::EViewType::Tool) {
         colors = wxGetApp().plater()->get_extruder_colors_from_plater_config(m_gcode_result);
         color_print_values.clear();
     }
@@ -763,7 +743,7 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
     if (IsShown()) {
         m_canvas->set_selected_extruder(0);
         bool is_slice_result_valid = wxGetApp().plater()->get_partplate_list().get_curr_plate()->is_slice_result_valid();
-        if (gcode_preview_data_valid && (is_slice_result_valid || m_only_gcode)) {
+        if (gcode_preview_data_valid && (is_slice_result_valid || only_gcode)) {
             // Load the real G-code preview.
             //BBS: add more log
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": will load gcode_preview from result, moves count %1%") % m_gcode_result->moves.size();
@@ -855,13 +835,11 @@ bool AssembleView::init(wxWindow* parent, Bed3D& bed, Model* model, DynamicPrint
     m_canvas->set_config(config);
     m_canvas->enable_gizmos(true);
     m_canvas->enable_selection(true);
-    m_canvas->enable_main_toolbar(false);
+    m_canvas->enable_main_toolbar(true);
     m_canvas->enable_labels(false);
     m_canvas->enable_slope(false);
     //BBS: GUI refactor: GLToolbar
-    m_canvas->enable_assemble_view_toolbar(false);
     m_canvas->enable_return_toolbar(true);
-    m_canvas->enable_separator_toolbar(false);
     //m_canvas->set_show_world_axes(true);//wait for GitHub users to see if they have this requirement
     // BBS: set volume_selection_mode to Volume
     //same to 3d //m_canvas->get_selection().set_volume_selection_mode(Selection::Instance);

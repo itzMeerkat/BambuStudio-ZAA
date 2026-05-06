@@ -1,5 +1,4 @@
 #include "StatusPanel.hpp"
-
 #include "I18N.hpp"
 #include "Widgets/Label.hpp"
 #include "Widgets/Button.hpp"
@@ -13,15 +12,44 @@
 #include "MsgDialog.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/Thread.hpp"
+#include "DeviceErrorDialog.hpp"
 
 #include "RecenterDialog.hpp"
 #include "CalibUtils.hpp"
+#include "BBLUtil.hpp"
 #include <slic3r/GUI/Widgets/ProgressDialog.hpp>
 #include <wx/display.h>
 #include <wx/mstream.h>
 #include <wx/sstream.h>
 #include <wx/zstream.h>
 
+#include "DeviceCore/DevAxis.h"
+#include "DeviceCore/DevBed.h"
+#include "DeviceCore/DevChamber.h"
+#include "DeviceCore/DevCtrl.h"
+#include "DeviceCore/DevFan.h"
+#include "DeviceCore/DevFilaSystem.h"
+#include "DeviceCore/DevFilaSwitch.h"
+#include "DeviceCore/DevLamp.h"
+#include "DeviceCore/DevNozzleSystem.h"
+#include "DeviceCore/DevStorage.h"
+#include "DeviceCore/DevFilaSystem.h"
+#include "DeviceCore/DevStatus.h"
+
+#include "DeviceCore/DevConfig.h"
+#include "DeviceCore/DevConfigUtil.h"
+#include "DeviceCore/DevInfo.h"
+#include "DeviceCore/DevManager.h"
+#include "DeviceCore/DevPrintTaskInfo.h"
+#include "DeviceCore/DevPrintOptions.h"
+#include "DeviceTab/wgtDeviceNozzleRack.h"
+
+
+
+#include "PrintOptionsDialog.hpp"
+#include "SafetyOptionsDialog.hpp"
+
+#include "ThermalPreconditioningDialog.hpp"
 
 namespace Slic3r { namespace GUI {
 
@@ -34,7 +62,7 @@ static const wxString TEMP_BLANK_STR = wxString("_");
 static const wxFont   SWITCH_FONT    = Label::Body_10;
 
 /* const values */
-static const int bed_temp_range[2]    = {20, 120};
+static const int bed_temp_range[2]        = {20, 120};
 static const int default_champer_temp_min = 20;
 static const int default_champer_temp_max = 60;
 
@@ -49,55 +77,22 @@ static const wxColour BUTTON_PRESS_COL   = wxColour(172, 172, 172);
 static const wxColour BUTTON_HOVER_COL   = wxColour(0, 174, 66);
 
 static const wxColour DISCONNECT_TEXT_COL = wxColour(171, 172, 172);
-static const wxColour NORMAL_TEXT_COL     = wxColour(48,58,60);
+static const wxColour NORMAL_TEXT_COL     = wxColour(48, 58, 60);
 static const wxColour NORMAL_FAN_TEXT_COL = wxColour(107, 107, 107);
 static const wxColour WARNING_INFO_BG_COL = wxColour(255, 111, 0);
-static const wxColour STAGE_TEXT_COL      = wxColour(0, 174, 66);
+static const wxColour STAGE_TEXT_COL      = wxColour(107, 107, 107);
 
 static const wxColour GROUP_STATIC_LINE_COL = wxColour(206, 206, 206);
 
 /* font and foreground colors */
-static const wxFont PAGE_TITLE_FONT  = Label::Body_14;
-//static const wxFont GROUP_TITLE_FONT = Label::sysFont(17);
+static const wxFont PAGE_TITLE_FONT = Label::Body_14;
+// static const wxFont GROUP_TITLE_FONT = Label::sysFont(17);
 
 static wxColour PAGE_TITLE_FONT_COL  = wxColour(107, 107, 107);
 static wxColour GROUP_TITLE_FONT_COL = wxColour(172, 172, 172);
 static wxColour TEXT_LIGHT_FONT_COL  = wxColour(107, 107, 107);
 
-static std::vector<std::string> message_containing_retry{
-    "0701 8004",
-    "0701 8005",
-    "0701 8006",
-    "0701 8006",
-    "0701 8007",
-    "0700 8012",
-    "0701 8012",
-    "0702 8012",
-    "0703 8012",
-    "07FF 8003",
-    "07FF 8004",
-    "07FF 8005",
-    "07FF 8006",
-    "07FF 8007",
-    "07FF 8010",
-    "07FF 8011",
-    "07FF 8012",
-    "07FF 8013",
-    "12FF 8007",
-    "1200 8006"
-};
-
-static std::vector<std::string> message_containing_done{
-    "07FF 8007",
-    "12FF 8007"
-};
-
-static std::vector<std::string> message_containing_resume{
-    "0300 8013"
-};
-
 static wxImage fail_image;
-
 
 /* size */
 #define PAGE_TITLE_HEIGHT FromDIP(36)
@@ -152,7 +147,7 @@ static void market_model_scoring_page(int design_id)
 Description:Extruder
 **************************************************/
 
-ExtruderImage::ExtruderImage(wxWindow* parent, wxWindowID id, int nozzle_num, const wxPoint& pos, const wxSize& size)
+ExtruderImage::ExtruderImage(wxWindow *parent, wxWindowID id, int nozzle_num, const wxPoint &pos, const wxSize &size)
 {
     wxWindow::Create(parent, id, pos, wxSize(FromDIP(45), FromDIP(112)));
     SetBackgroundColour(*wxWHITE);
@@ -161,27 +156,27 @@ ExtruderImage::ExtruderImage(wxWindow* parent, wxWindowID id, int nozzle_num, co
     SetMinSize(wxSize(FromDIP(45), FromDIP(112)));
     SetMaxSize(wxSize(FromDIP(45), FromDIP(112)));
 
-    m_pipe_filled_load = new ScalableBitmap(this, "pipe_of_loading_selected", 50);
-    m_pipe_filled_unload = new ScalableBitmap(this, "pipe_of_unloading_selected", 50);
-    m_pipe_empty_load = new ScalableBitmap(this, "pipe_of_empty", 50);
-    m_pipe_empty_unload = new ScalableBitmap(this, "pipe_of_empty", 50);
-    m_pipe_filled_load_unselected = new ScalableBitmap(this, "pipe_of_loading_unselected", 50);
+    m_pipe_filled_load              = new ScalableBitmap(this, "pipe_of_loading_selected", 50);
+    m_pipe_filled_unload            = new ScalableBitmap(this, "pipe_of_unloading_selected", 50);
+    m_pipe_empty_load               = new ScalableBitmap(this, "pipe_of_empty", 50);
+    m_pipe_empty_unload             = new ScalableBitmap(this, "pipe_of_empty", 50);
+    m_pipe_filled_load_unselected   = new ScalableBitmap(this, "pipe_of_loading_unselected", 50);
     m_pipe_filled_unload_unselected = new ScalableBitmap(this, "pipe_of_unloading_unselected", 50);
-    m_pipe_empty_load_unselected = new ScalableBitmap(this, "pipe_of_empty", 50);
-    m_pipe_empty_unload_unselected = new ScalableBitmap(this, "pipe_of_empty", 50);
+    m_pipe_empty_load_unselected    = new ScalableBitmap(this, "pipe_of_empty", 50);
+    m_pipe_empty_unload_unselected  = new ScalableBitmap(this, "pipe_of_empty", 50);
 
-    m_left_extruder_active_filled = new ScalableBitmap(this, "left_extruder_active_filled", 62);
-    m_left_extruder_active_empty = new ScalableBitmap(this, "left_extruder_active_empty", 62);
-    m_left_extruder_unactive_filled = new ScalableBitmap(this, "left_extruder_unactive_filled", 62);
-    m_left_extruder_unactive_empty = new ScalableBitmap(this, "left_extruder_unactive_empty", 62);
-    m_right_extruder_active_filled = new ScalableBitmap(this, "right_extruder_active_filled", 62);
-    m_right_extruder_active_empty = new ScalableBitmap(this, "right_extruder_active_empty", 62);
+    m_left_extruder_active_filled    = new ScalableBitmap(this, "left_extruder_active_filled", 62);
+    m_left_extruder_active_empty     = new ScalableBitmap(this, "left_extruder_active_empty", 62);
+    m_left_extruder_unactive_filled  = new ScalableBitmap(this, "left_extruder_unactive_filled", 62);
+    m_left_extruder_unactive_empty   = new ScalableBitmap(this, "left_extruder_unactive_empty", 62);
+    m_right_extruder_active_filled   = new ScalableBitmap(this, "right_extruder_active_filled", 62);
+    m_right_extruder_active_empty    = new ScalableBitmap(this, "right_extruder_active_empty", 62);
     m_right_extruder_unactive_filled = new ScalableBitmap(this, "right_extruder_unactive_filled", 62);
-    m_right_extruder_unactive_empty = new ScalableBitmap(this, "right_extruder_unactive_empty", 62);
+    m_right_extruder_unactive_empty  = new ScalableBitmap(this, "right_extruder_unactive_empty", 62);
 
-    m_extruder_single_nozzle_empty_load = new ScalableBitmap(this, "monitor_extruder_empty_load", 106);
-    m_extruder_single_nozzle_empty_unload = new ScalableBitmap(this, "monitor_extruder_empty_unload", 106);
-    m_extruder_single_nozzle_filled_load = new ScalableBitmap(this, "monitor_extruder_filled_load", 106);
+    m_extruder_single_nozzle_empty_load    = new ScalableBitmap(this, "monitor_extruder_empty_load", 106);
+    m_extruder_single_nozzle_empty_unload  = new ScalableBitmap(this, "monitor_extruder_empty_unload", 106);
+    m_extruder_single_nozzle_filled_load   = new ScalableBitmap(this, "monitor_extruder_filled_load", 106);
     m_extruder_single_nozzle_filled_unload = new ScalableBitmap(this, "monitor_extruder_filled_unload", 106);
 
     Bind(wxEVT_PAINT, &ExtruderImage::paintEvent, this);
@@ -191,9 +186,9 @@ ExtruderImage::~ExtruderImage() {}
 
 void ExtruderImage::msw_rescale()
 {
-    //m_ams_extruder.SetSize(AMS_EXTRUDER_BITMAP_SIZE);
-    //auto image     = m_ams_extruder.ConvertToImage();
-    //m_extruder_pipe = ScalableBitmap(this, "pipe_of_extruder_control", 50);
+    // m_ams_extruder.SetSize(AMS_EXTRUDER_BITMAP_SIZE);
+    // auto image     = m_ams_extruder.ConvertToImage();
+    // m_extruder_pipe = ScalableBitmap(this, "pipe_of_extruder_control", 50);
 
     m_pipe_filled_load->msw_rescale();
     m_pipe_filled_unload->msw_rescale();
@@ -221,47 +216,39 @@ void ExtruderImage::msw_rescale()
     Refresh();
 }
 
-void ExtruderImage::setExtruderCount(int nozzle_num)
-{
-    m_nozzle_num = nozzle_num;
-}
+void ExtruderImage::setExtruderCount(int nozzle_num) { m_nozzle_num = nozzle_num; }
 
 void ExtruderImage::setExtruderUsed(std::string loc)
 {
-    //current_nozzle_idx = nozzle_id;
-    if (current_nozzle_loc == loc)
-    {
-        return;
-    }
+    // current_nozzle_idx = nozzle_id;
+    if (current_nozzle_loc == loc) { return; }
 
     current_nozzle_loc = loc;
     Refresh();
 }
 
-void ExtruderImage::update(ExtruderState single_state)
-{
-    m_single_ext_state = single_state;
-}
+void ExtruderImage::update(ExtruderState single_state) { m_single_ext_state = single_state; }
 
-void ExtruderImage::update(ExtruderState right_state, ExtruderState left_state) {
-    m_left_ext_state = left_state;
+void ExtruderImage::update(ExtruderState right_state, ExtruderState left_state)
+{
+    m_left_ext_state  = left_state;
     m_right_ext_state = right_state;
 }
 
-void ExtruderImage::paintEvent(wxPaintEvent& evt)
+void ExtruderImage::paintEvent(wxPaintEvent &evt)
 {
     wxPaintDC dc(this);
     render(dc);
 }
 
-void ExtruderImage::render(wxDC& dc)
+void ExtruderImage::render(wxDC &dc)
 {
 #ifdef __WXMSW__
     wxSize     size = GetSize();
     wxMemoryDC memdc;
     wxBitmap   bmp(size.x, size.y);
     memdc.SelectObject(bmp);
-    memdc.Blit({ 0, 0 }, size, &dc, { 0, 0 });
+    memdc.Blit({0, 0}, size, &dc, {0, 0});
 
     {
         wxGCDC dc2(memdc);
@@ -275,21 +262,20 @@ void ExtruderImage::render(wxDC& dc)
 #endif
 }
 
-void ExtruderImage::doRender(wxDC& dc)
+void ExtruderImage::doRender(wxDC &dc)
 {
     auto size = GetSize();
-    //dc.DrawRectangle(0, FromDIP(5), size.x, size.y - FromDIP(5) - FromDIP(2));
+    // dc.DrawRectangle(0, FromDIP(5), size.x, size.y - FromDIP(5) - FromDIP(2));
 
     auto pot = wxPoint(size.x / 2, (size.y - m_pipe_filled_load->GetBmpSize().y - m_left_extruder_active_filled->GetBmpSize().y) / 2);
 
-    if (m_nozzle_num >= 2){
-        ScalableBitmap* left_nozzle_bmp;
-        ScalableBitmap* right_nozzle_bmp;
-        ScalableBitmap* left_pipe_bmp;
-        ScalableBitmap* right_pipe_bmp;
+    if (m_nozzle_num >= 2) {
+        ScalableBitmap *left_nozzle_bmp;
+        ScalableBitmap *right_nozzle_bmp;
+        ScalableBitmap *left_pipe_bmp;
+        ScalableBitmap *right_pipe_bmp;
 
-        switch (m_right_ext_state)
-        {
+        switch (m_right_ext_state) {
         case Slic3r::GUI::FILLED_LOAD:
             right_pipe_bmp   = current_nozzle_loc == "right" ? m_pipe_filled_load : m_pipe_filled_load_unselected;
             right_nozzle_bmp = current_nozzle_loc == "right" ? m_right_extruder_active_filled : m_right_extruder_unactive_filled;
@@ -306,12 +292,10 @@ void ExtruderImage::doRender(wxDC& dc)
             right_pipe_bmp   = current_nozzle_loc == "right" ? m_pipe_empty_unload : m_pipe_empty_unload_unselected;
             right_nozzle_bmp = current_nozzle_loc == "right" ? m_right_extruder_active_empty : m_right_extruder_unactive_empty;
             break;
-        default:
-            break;
+        default: break;
         }
 
-        switch (m_left_ext_state)
-        {
+        switch (m_left_ext_state) {
         case Slic3r::GUI::FILLED_LOAD:
             left_pipe_bmp   = current_nozzle_loc == "left" ? m_pipe_filled_load : m_pipe_filled_load_unselected;
             left_nozzle_bmp = current_nozzle_loc == "left" ? m_left_extruder_active_filled : m_left_extruder_unactive_filled;
@@ -328,46 +312,36 @@ void ExtruderImage::doRender(wxDC& dc)
             left_pipe_bmp   = current_nozzle_loc == "left" ? m_pipe_empty_unload : m_pipe_empty_unload_unselected;
             left_nozzle_bmp = current_nozzle_loc == "left" ? m_left_extruder_active_empty : m_left_extruder_unactive_empty;
             break;
-        default:
-            break;
+        default: break;
         }
 
-        left_pipe_bmp = m_pipe_filled_load;
+        left_pipe_bmp  = m_pipe_filled_load;
         right_pipe_bmp = m_pipe_filled_load;
 
         dc.DrawBitmap(left_pipe_bmp->bmp(), pot.x - left_nozzle_bmp->GetBmpWidth() / 2 - left_pipe_bmp->GetBmpWidth() / 2 + left_pipe_bmp->GetBmpWidth() / 5, pot.y);
         dc.DrawBitmap(left_nozzle_bmp->bmp(), pot.x - left_nozzle_bmp->GetBmpWidth(), pot.y + left_pipe_bmp->GetBmpSize().y);
         dc.DrawBitmap(right_pipe_bmp->bmp(), pot.x + right_nozzle_bmp->GetBmpWidth() / 2 - right_pipe_bmp->GetBmpWidth() / 2 - right_pipe_bmp->GetBmpWidth() / 5, pot.y);
         dc.DrawBitmap(right_nozzle_bmp->bmp(), pot.x, pot.y + right_pipe_bmp->GetBmpSize().y);
-    }
-    else{
-
-        ScalableBitmap* nozzle_bmp = nullptr;
-        switch (m_single_ext_state)
-        {
-            case Slic3r::GUI::FILLED_LOAD: nozzle_bmp = m_extruder_single_nozzle_filled_load; break;
-            case Slic3r::GUI::FILLED_UNLOAD: nozzle_bmp = m_extruder_single_nozzle_filled_unload; break;
-            case Slic3r::GUI::EMPTY_LOAD: nozzle_bmp = m_extruder_single_nozzle_empty_load; break;
-            case Slic3r::GUI::EMPTY_UNLOAD:  nozzle_bmp = m_extruder_single_nozzle_empty_unload; break;
-            default: break;
+    } else {
+        ScalableBitmap *nozzle_bmp = nullptr;
+        switch (m_single_ext_state) {
+        case Slic3r::GUI::FILLED_LOAD: nozzle_bmp = m_extruder_single_nozzle_filled_load; break;
+        case Slic3r::GUI::FILLED_UNLOAD: nozzle_bmp = m_extruder_single_nozzle_filled_unload; break;
+        case Slic3r::GUI::EMPTY_LOAD: nozzle_bmp = m_extruder_single_nozzle_empty_load; break;
+        case Slic3r::GUI::EMPTY_UNLOAD: nozzle_bmp = m_extruder_single_nozzle_empty_unload; break;
+        default: break;
         }
 
-        if (nozzle_bmp)
-        {
-            dc.DrawBitmap(nozzle_bmp->bmp(), pot.x - nozzle_bmp->GetBmpWidth() / 2, (size.y - nozzle_bmp->GetBmpHeight()) / 2);
-        }
+        if (nozzle_bmp) { dc.DrawBitmap(nozzle_bmp->bmp(), pot.x - nozzle_bmp->GetBmpWidth() / 2, (size.y - nozzle_bmp->GetBmpHeight()) / 2); }
     }
 }
 
 #define SWITCHING_STATUS_BTN_SIZE wxSize(FromDIP(25), FromDIP(26))
-ExtruderSwithingStatus::ExtruderSwithingStatus(wxWindow *parent)
-    : wxPanel(parent)
+ExtruderSwithingStatus::ExtruderSwithingStatus(wxWindow *parent) : wxPanel(parent)
 {
     m_switching_status_label = new Label(this);
     m_switching_status_label->SetFont(::Label::Body_13);
-    if (parent)
-    { m_switching_status_label->SetBackgroundColour(parent->GetBackgroundColour());
-    }
+    if (parent) { m_switching_status_label->SetBackgroundColour(parent->GetBackgroundColour()); }
 
     StateColor e_ctrl_bg(std::pair<wxColour, int>(BUTTON_PRESS_COL, StateColor::Pressed), std::pair<wxColour, int>(BUTTON_NORMAL1_COL, StateColor::Normal));
     StateColor e_ctrl_bd(std::pair<wxColour, int>(BUTTON_HOVER_COL, StateColor::Hovered), std::pair<wxColour, int>(BUTTON_NORMAL1_COL, StateColor::Normal));
@@ -392,7 +366,7 @@ ExtruderSwithingStatus::ExtruderSwithingStatus(wxWindow *parent)
     m_button_retry->SetBorderWidth(2);
     if (parent) { m_button_retry->SetBackgroundColour(parent->GetBackgroundColour()); }
 
-    wxBoxSizer *btn_sizer  = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *btn_sizer = new wxBoxSizer(wxHORIZONTAL);
     btn_sizer->Add(m_button_quit, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
     btn_sizer->Add(m_button_retry, 0, wxALIGN_CENTER_VERTICAL, 0);
 
@@ -407,71 +381,49 @@ ExtruderSwithingStatus::ExtruderSwithingStatus(wxWindow *parent)
 void ExtruderSwithingStatus::updateBy(MachineObject *obj)
 {
     m_obj = obj;
-    if (!m_obj)
-    {
+    if (!m_obj) {
         Show(false);
-    }
-    else
-    {
+    } else {
         /*do not display while command sended in a mean while*/
-        if ((time(nullptr) - m_last_ctrl_time) > HOLD_TIME_6SEC)
-        {
-            updateBy(obj->m_extder_data);
-        }
+        if ((time(nullptr) - m_last_ctrl_time) > HOLD_TIME_6SEC) { updateBy(obj->GetExtderSystem()); }
     }
 }
 
-void ExtruderSwithingStatus::updateBy(const ExtderData& ext_data)
+void ExtruderSwithingStatus::updateBy(const DevExtderSystem *ext_system)
 {
-    Show(ext_data.total_extder_count > 1);
+    Show(ext_system->GetTotalExtderCount() > 1);
     if (!IsShown()) { return; }
 
-    updateSwitchingLabel(ext_data.switch_extder_state);
-    updateBtnGroup(ext_data);
-}
+    auto state = ext_system->GetSwitchState();
+    {
+        if (state == DevExtderSwitchState::ES_SWITCHING) {
+            m_switching_status_label->SetLabel(_L("Switching..."));
+            m_switching_status_label->SetForegroundColour(StateColor::darkModeColorFor("#262E30"));
+            m_switching_status_label->Show(true);
+        } else if (state == DevExtderSwitchState::ES_SWITCHING_FAILED) {
+            m_switching_status_label->SetLabel(_L("Switching failed"));
+            m_switching_status_label->SetForegroundColour(StateColor::darkModeColorFor(*wxRED));
+            m_switching_status_label->Show(true);
+        } else {
+            m_switching_status_label->Show(false);
+        }
+    }
 
-void ExtruderSwithingStatus::updateSwitchingLabel(const ExtruderSwitchState &state)
-{
-    if (state == ExtruderSwitchState::ES_SWITCHING)
-    {
-        m_switching_status_label->SetLabel(_L("Switching..."));
-        m_switching_status_label->SetForegroundColour(StateColor::darkModeColorFor("#262E30"));
-        m_switching_status_label->Show(true);
-    }
-    else if (state == ExtruderSwitchState::ES_SWITCHING_FAILED)
-    {
-        m_switching_status_label->SetLabel(_L("Switching failed"));
-        m_switching_status_label->SetForegroundColour(StateColor::darkModeColorFor(*wxRED));
-        m_switching_status_label->Show(true);
-    }
-    else
-    {
-        m_switching_status_label->Show(false);
-    }
-}
-
-void ExtruderSwithingStatus::updateBtnGroup(const ExtderData &ext_data)
-{
-    if (ext_data.switch_extder_state != ExtruderSwitchState::ES_SWITCHING_FAILED)
-    {
+    if (state != DevExtderSwitchState::ES_SWITCHING_FAILED) {
         showQuitBtn(false);
         showRetryBtn(false);
         return;
     }
 
     /*can not quit if it's printing*/
-    if (m_obj && !m_obj->is_in_printing() && !m_obj->is_in_printing_pause())
-    {
-        showQuitBtn(true);
-    }
+    if (m_obj && !m_obj->is_in_printing() && !m_obj->is_in_printing_pause()) { showQuitBtn(true); }
 
     showRetryBtn(true);
 }
 
 void ExtruderSwithingStatus::showQuitBtn(bool show)
 {
-    if (m_button_quit->IsShown() != show)
-    {
+    if (m_button_quit->IsShown() != show) {
         m_button_quit->Show(show);
         Layout();
     }
@@ -506,8 +458,7 @@ void ExtruderSwithingStatus::on_quit(wxCommandEvent &event)
 {
     Show(false);
 
-    if (m_obj)
-    {
+    if (m_obj) {
         m_obj->command_ams_control("abort");
         m_last_ctrl_time = time(nullptr);
     }
@@ -517,17 +468,16 @@ void ExtruderSwithingStatus::on_retry(wxCommandEvent &event)
 {
     Show(false);
 
-    if (m_obj)
-    {
+    if (m_obj) {
         m_obj->command_ams_control("resume");
         m_last_ctrl_time = time(nullptr);
     }
 }
 
-PrintingTaskPanel::PrintingTaskPanel(wxWindow* parent, PrintingTaskType type)
-    : wxPanel(parent, wxID_ANY,wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL)
+PrintingTaskPanel::PrintingTaskPanel(wxWindow *parent, PrintingTaskType type) : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL)
 {
-    m_type = type;
+    m_type            = type;
+    m_question_button = nullptr;
     create_panel(this);
     SetBackgroundColour(*wxWHITE);
     m_bitmap_background = ScalableBitmap(this, "thumbnail_grid", m_bitmap_thumbnail->GetSize().y);
@@ -537,9 +487,13 @@ PrintingTaskPanel::PrintingTaskPanel(wxWindow* parent, PrintingTaskType type)
 
 PrintingTaskPanel::~PrintingTaskPanel()
 {
+    if (m_question_button) {
+        delete m_question_button;
+        m_question_button = nullptr;
+    }
 }
 
-void PrintingTaskPanel::create_panel(wxWindow* parent)
+void PrintingTaskPanel::create_panel(wxWindow *parent)
 {
     wxBoxSizer *sizer                 = new wxBoxSizer(wxVERTICAL);
     wxBoxSizer *bSizer_printing_title = new wxBoxSizer(wxHORIZONTAL);
@@ -547,9 +501,9 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_panel_printing_title = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, PAGE_TITLE_HEIGHT), wxTAB_TRAVERSAL);
     m_panel_printing_title->SetBackgroundColour(STATUS_TITLE_BG);
 
-    m_staticText_printing = new wxStaticText(m_panel_printing_title, wxID_ANY ,_L("Printing Progress"));
+    m_staticText_printing = new wxStaticText(m_panel_printing_title, wxID_ANY, _L("Printing Progress"));
     m_staticText_printing->Wrap(-1);
-    //m_staticText_printing->SetFont(PAGE_TITLE_FONT);
+    // m_staticText_printing->SetFont(PAGE_TITLE_FONT);
     m_staticText_printing->SetForegroundColour(PAGE_TITLE_FONT_COL);
 
     bSizer_printing_title->Add(m_staticText_printing, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, PAGE_TITLE_LEFT_MARGIN);
@@ -563,19 +517,19 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_bitmap_thumbnail->SetMaxSize(TASK_THUMBNAIL_SIZE);
     m_bitmap_thumbnail->SetMinSize(TASK_THUMBNAIL_SIZE);
 
-    wxBoxSizer *bSizer_subtask_info = new wxBoxSizer(wxVERTICAL);
-    wxBoxSizer *bSizer_task_name = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *bSizer_subtask_info  = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *bSizer_task_name     = new wxBoxSizer(wxVERTICAL);
     wxBoxSizer *bSizer_task_name_hor = new wxBoxSizer(wxHORIZONTAL);
-    wxPanel*    task_name_panel      = new wxPanel(parent);
+    wxPanel    *task_name_panel      = new wxPanel(parent);
 
     m_staticText_subtask_value = new wxStaticText(task_name_panel, wxID_ANY, _L("N/A"), wxDefaultPosition, wxDefaultSize, wxALIGN_LEFT | wxST_ELLIPSIZE_END);
     m_staticText_subtask_value->SetMaxSize(wxSize(FromDIP(600), -1));
     m_staticText_subtask_value->Wrap(-1);
-    #ifdef __WXOSX_MAC__
+#ifdef __WXOSX_MAC__
     m_staticText_subtask_value->SetFont(::Label::Body_13);
-    #else
+#else
     m_staticText_subtask_value->SetFont(wxFont(13, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
-    #endif
+#endif
     m_staticText_subtask_value->SetForegroundColour(wxColour(44, 44, 46));
 
     m_bitmap_static_use_time = new wxStaticBitmap(task_name_panel, wxID_ANY, m_bitmap_use_time.bmp(), wxDefaultPosition, wxSize(FromDIP(16), FromDIP(16)));
@@ -585,9 +539,7 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_staticText_consumption_of_time->SetForegroundColour(wxColour(0x68, 0x68, 0x68));
     m_staticText_consumption_of_time->Wrap(-1);
 
-
     m_bitmap_static_use_weight = new wxStaticBitmap(task_name_panel, wxID_ANY, m_bitmap_use_weight.bmp(), wxDefaultPosition, wxSize(FromDIP(16), FromDIP(16)));
-
 
     m_staticText_consumption_of_weight = new wxStaticText(task_name_panel, wxID_ANY, "0g", wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_consumption_of_weight->SetFont(::Label::Body_12);
@@ -596,36 +548,17 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
 
     bSizer_task_name_hor->Add(m_staticText_subtask_value, 1, wxALL | wxEXPAND, 0);
     bSizer_task_name_hor->Add(m_bitmap_static_use_time, 0, wxALIGN_CENTER_VERTICAL, 0);
-    bSizer_task_name_hor->Add(m_staticText_consumption_of_time, 0, wxALIGN_CENTER_VERTICAL|wxLEFT, FromDIP(3));
+    bSizer_task_name_hor->Add(m_staticText_consumption_of_time, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(3));
     bSizer_task_name_hor->Add(0, 0, 0, wxLEFT, FromDIP(10));
     bSizer_task_name_hor->Add(m_bitmap_static_use_weight, 0, wxALIGN_CENTER_VERTICAL, 0);
     bSizer_task_name_hor->Add(m_staticText_consumption_of_weight, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(3));
     bSizer_task_name_hor->Add(0, 0, 0, wxRIGHT, FromDIP(10));
-
 
     task_name_panel->SetSizer(bSizer_task_name_hor);
     task_name_panel->Layout();
     task_name_panel->Fit();
 
     bSizer_task_name->Add(task_name_panel, 0, wxEXPAND, FromDIP(5));
-
-
-   /* wxFlexGridSizer *fgSizer_task = new wxFlexGridSizer(2, 2, 0, 0);
-     fgSizer_task->AddGrowableCol(0);
-     fgSizer_task->SetFlexibleDirection(wxVERTICAL);
-     fgSizer_task->SetNonFlexibleGrowMode(wxFLEX_GROWMODE_SPECIFIED);*/
-
-    m_printing_stage_value = new wxStaticText(parent, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxALIGN_LEFT | wxST_ELLIPSIZE_END);
-    m_printing_stage_value->Wrap(-1);
-    m_printing_stage_value->SetMaxSize(wxSize(FromDIP(800),-1));
-    #ifdef __WXOSX_MAC__
-    m_printing_stage_value->SetFont(::Label::Body_11);
-    #else
-    m_printing_stage_value->SetFont(wxFont(11, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
-    #endif
-
-    m_printing_stage_value->SetForegroundColour(STAGE_TEXT_COL);
-
 
     m_staticText_profile_value = new wxStaticText(parent, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxALIGN_LEFT | wxST_ELLIPSIZE_END);
     m_staticText_profile_value->Wrap(-1);
@@ -637,80 +570,80 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
 
     m_staticText_profile_value->SetForegroundColour(0x6B6B6B);
 
+    auto progress_lr_panel = new wxPanel(parent, wxID_ANY);
+    progress_lr_panel->SetBackgroundColour(*wxWHITE);
 
-    auto m_panel_progress = new wxPanel(parent, wxID_ANY);
-    m_panel_progress->SetBackgroundColour(*wxWHITE);
-    auto m_sizer_progressbar = new wxBoxSizer(wxHORIZONTAL);
-    m_gauge_progress = new ProgressBar(m_panel_progress, wxID_ANY, 100, wxDefaultPosition, wxDefaultSize);
+    m_gauge_progress = new ProgressBar(progress_lr_panel, wxID_ANY, 100, wxDefaultPosition, wxDefaultSize);
     m_gauge_progress->SetValue(0);
     m_gauge_progress->SetHeight(PROGRESSBAR_HEIGHT);
-    m_gauge_progress->SetMaxSize(wxSize(FromDIP(600), -1));
-    m_panel_progress->SetSizer(m_sizer_progressbar);
-    m_panel_progress->Layout();
-    m_panel_progress->SetSize(wxSize(-1, FromDIP(24)));
-    m_panel_progress->SetMaxSize(wxSize(-1, FromDIP(24)));
 
     wxBoxSizer *bSizer_task_btn = new wxBoxSizer(wxHORIZONTAL);
 
     bSizer_task_btn->Add(FromDIP(10), 0, 0);
 
-    m_button_pause_resume = new ScalableButton(m_panel_progress, wxID_ANY, "print_control_pause", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER,true);
+    StateColor white_bg(std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Disabled), std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Pressed),
+                        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Hovered), std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Enabled),
+                        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
+
+    std::vector<std::string> list{ "ams_rfid_1", "ams_rfid_2", "ams_rfid_3", "ams_rfid_4" };
+    m_pausing_icon = new AnimaIcon(progress_lr_panel, wxID_ANY, list, "refresh_printer", 100);
+    m_pausing_icon->SetMinSize(wxSize(FromDIP(20), FromDIP(20)));
+    m_pausing_icon->SetToolTip(_L("Pausing"));
+    m_pausing_icon->Hide();
+    m_stopping_icon = new AnimaIcon(progress_lr_panel, wxID_ANY, list, "refresh_printer", 100);
+    m_stopping_icon->SetMinSize(wxSize(FromDIP(20), FromDIP(20)));
+    m_stopping_icon->SetToolTip(_L("Stopping"));
+    m_stopping_icon->Hide();
+
+    m_button_partskip = new Button(progress_lr_panel, wxEmptyString, "print_control_partskip_disable", 0, 20, wxID_ANY);
+    m_button_partskip->Enable(false);
+    m_button_partskip->Hide();
+    m_button_partskip->SetBackgroundColor(white_bg);
+    m_button_partskip->SetIcon("print_control_partskip_disable");
+    m_button_partskip->SetBorderColor(*wxWHITE);
+    m_button_partskip->SetFont(Label::Body_12);
+    m_button_partskip->SetCornerRadius(0);
+    m_button_partskip->SetToolTip(_L("Parts Skip"));
+    m_button_partskip->Bind(wxEVT_ENTER_WINDOW, [this](auto &e) { m_button_partskip->SetIcon("print_control_partskip_hover"); });
+    m_button_partskip->Bind(wxEVT_LEAVE_WINDOW, [this](auto &e) { m_button_partskip->SetIcon("print_control_partskip"); });
+
+    m_button_pause_resume = new ScalableButton(progress_lr_panel, wxID_ANY, "print_control_pause", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER,
+                                               true);
 
     m_button_pause_resume->Bind(wxEVT_ENTER_WINDOW, [this](auto &e) {
-        if (m_button_pause_resume->GetToolTipText() == _L("Pause")) {
-            m_button_pause_resume->SetBitmap_("print_control_pause_hover");
-        }
+        if (m_button_pause_resume->GetToolTipText() == _L("Pause")) { m_button_pause_resume->SetBitmap_("print_control_pause_hover"); }
 
-        if (m_button_pause_resume->GetToolTipText() == _L("Resume")) {
-            m_button_pause_resume->SetBitmap_("print_control_resume_hover");
-        }
+        if (m_button_pause_resume->GetToolTipText() == _L("Resume")) { m_button_pause_resume->SetBitmap_("print_control_resume_hover"); }
     });
 
     m_button_pause_resume->Bind(wxEVT_LEAVE_WINDOW, [this](auto &e) {
-        auto        buf = m_button_pause_resume->GetClientData();
-        if (m_button_pause_resume->GetToolTipText() == _L("Pause")) {
-            m_button_pause_resume->SetBitmap_("print_control_pause");
-        }
+        auto buf = m_button_pause_resume->GetClientData();
+        if (m_button_pause_resume->GetToolTipText() == _L("Pause")) { m_button_pause_resume->SetBitmap_("print_control_pause"); }
 
-        if (m_button_pause_resume->GetToolTipText() == _L("Resume")) {
-            m_button_pause_resume->SetBitmap_("print_control_resume");
-        }
+        if (m_button_pause_resume->GetToolTipText() == _L("Resume")) { m_button_pause_resume->SetBitmap_("print_control_resume"); }
     });
 
-    m_button_abort = new ScalableButton(m_panel_progress, wxID_ANY, "print_control_stop", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true);
+    m_button_abort = new ScalableButton(progress_lr_panel, wxID_ANY, "print_control_stop", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true);
     m_button_abort->SetToolTip(_L("Stop"));
 
-    m_button_abort->Bind(wxEVT_ENTER_WINDOW, [this](auto &e) {
-        m_button_abort->SetBitmap_("print_control_stop_hover");
-    });
+    m_button_abort->Bind(wxEVT_ENTER_WINDOW, [this](auto &e) { m_button_abort->SetBitmap_("print_control_stop_hover"); });
 
-    m_button_abort->Bind(wxEVT_LEAVE_WINDOW, [this](auto &e) {
-        m_button_abort->SetBitmap_("print_control_stop"); }
-    );
+    m_button_abort->Bind(wxEVT_LEAVE_WINDOW, [this](auto &e) { m_button_abort->SetBitmap_("print_control_stop"); });
 
-    m_sizer_progressbar->Add(m_gauge_progress, 1, wxALIGN_CENTER_VERTICAL, 0);
-    m_sizer_progressbar->Add(0, 0, 0, wxEXPAND|wxLEFT, FromDIP(18));
-    m_sizer_progressbar->Add(m_button_pause_resume, 0, wxALL, FromDIP(5));
-    m_sizer_progressbar->Add(0, 0, 0, wxEXPAND|wxLEFT, FromDIP(18));
-    m_sizer_progressbar->Add(m_button_abort, 0, wxALL, FromDIP(5));
-
-    wxBoxSizer *bSizer_buttons = new wxBoxSizer(wxHORIZONTAL);
-    wxBoxSizer *bSizer_text = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *bSizer_buttons     = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *bSizer_text        = new wxBoxSizer(wxHORIZONTAL);
     wxBoxSizer *bSizer_finish_time = new wxBoxSizer(wxHORIZONTAL);
-    wxPanel* penel_bottons = new wxPanel(parent);
-    wxPanel* penel_text = new wxPanel(penel_bottons);
-    wxPanel* penel_finish_time = new wxPanel(parent);
+    wxPanel    *penel_text         = new wxPanel(progress_lr_panel);
+    wxPanel    *penel_finish_time  = new wxPanel(progress_lr_panel);
 
     penel_text->SetBackgroundColour(*wxWHITE);
-    penel_bottons->SetBackgroundColour(*wxWHITE);
     penel_finish_time->SetBackgroundColour(*wxWHITE);
 
     wxBoxSizer *sizer_percent = new wxBoxSizer(wxVERTICAL);
     sizer_percent->Add(0, 0, 1, wxEXPAND, 0);
 
-    wxBoxSizer *sizer_percent_icon  = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *sizer_percent_icon = new wxBoxSizer(wxVERTICAL);
     sizer_percent_icon->Add(0, 0, 1, wxEXPAND, 0);
-
 
     m_staticText_progress_percent = new wxStaticText(penel_text, wxID_ANY, "0", wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_progress_percent->SetFont(::Label::Head_18);
@@ -724,74 +657,165 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
 
     sizer_percent->Add(m_staticText_progress_percent, 0, 0, 0);
 
-    #ifdef __WXOSX_MAC__
+#ifdef __WXOSX_MAC__
     sizer_percent_icon->Add(m_staticText_progress_percent_icon, 0, wxBOTTOM, FromDIP(2));
-    #else
+#else
     sizer_percent_icon->Add(m_staticText_progress_percent_icon, 0, 0, 0);
-    #endif
-
+#endif
 
     m_staticText_progress_left = new wxStaticText(penel_text, wxID_ANY, L("N/A"), wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_progress_left->Wrap(-1);
     m_staticText_progress_left->SetFont(wxFont(12, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
-    m_staticText_progress_left->SetForegroundColour(wxColour(146, 146, 146));
-
-    //fgSizer_task->Add(bSizer_buttons, 0, wxEXPAND, 0);
-    //fgSizer_task->Add(0, 0, 0, wxEXPAND, FromDIP(5));
-
-    wxPanel* panel_button_block = new wxPanel(penel_bottons, wxID_ANY);
-    panel_button_block->SetMinSize(wxSize(TASK_BUTTON_SIZE.x * 2 + FromDIP(5) * 4, -1));
-    panel_button_block->SetMinSize(wxSize(TASK_BUTTON_SIZE.x * 2 + FromDIP(5) * 4, -1));
-    panel_button_block->SetSize(wxSize(TASK_BUTTON_SIZE.x * 2 + FromDIP(5) * 2, -1));
-    panel_button_block->SetBackgroundColour(*wxWHITE);
+    m_staticText_progress_left->SetForegroundColour(wxColour(107, 107, 107));
 
     m_staticText_layers = new wxStaticText(penel_text, wxID_ANY, _L("Layer: N/A"));
     m_staticText_layers->SetFont(wxFont(12, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
-    m_staticText_layers->SetForegroundColour(wxColour(146, 146, 146));
+    m_staticText_layers->SetForegroundColour(wxColour(107, 107, 107));
     m_staticText_layers->Hide();
 
-    //bSizer_text->Add(m_staticText_progress_percent, 0,  wxALL, 0);
     bSizer_text->Add(sizer_percent, 0, wxEXPAND, 0);
     bSizer_text->Add(sizer_percent_icon, 0, wxEXPAND, 0);
     bSizer_text->Add(0, 0, 1, wxEXPAND, 0);
-    bSizer_text->Add(m_staticText_layers, 0, wxALIGN_CENTER | wxALL, 0);
+    bSizer_text->Add(m_staticText_layers, 0, wxALIGN_CENTER_VERTICAL | wxALL, 0);
     bSizer_text->Add(0, 0, 0, wxLEFT, FromDIP(20));
-    bSizer_text->Add(m_staticText_progress_left, 0, wxALIGN_CENTER | wxALL, 0);
+    bSizer_text->Add(m_staticText_progress_left, 0, wxALIGN_CENTER_VERTICAL | wxALL, 0);
 
-    penel_text->SetMaxSize(wxSize(FromDIP(600), -1));
+    m_printing_stage_panel                     = new wxPanel(penel_finish_time);
+    wxBoxSizer *printingstage_vertical_sizer   = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *printingstage_horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
+
+    m_printing_stage_underline = new wxPanel(m_printing_stage_panel);
+    m_printing_stage_underline->SetMaxSize(wxSize(-1, FromDIP(1)));
+    m_printing_stage_underline->SetMinSize(wxSize(-1, FromDIP(1)));
+    m_printing_stage_underline->SetBackgroundColour(wxColour(146, 146, 146));
+    m_printing_stage_underline->Hide();
+
+    m_printing_stage_value = new wxStaticText(m_printing_stage_panel, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxALIGN_LEFT | wxST_ELLIPSIZE_END);
+    m_printing_stage_value->Wrap(-1);
+    m_printing_stage_value->SetMaxSize(wxSize(FromDIP(800), -1));
+#ifdef __WXOSX_MAC__
+    m_printing_stage_value->SetFont(::Label::Body_11);
+#else
+    m_printing_stage_value->SetFont(wxFont(11, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
+#endif
+    m_printing_stage_value->SetForegroundColour(STAGE_TEXT_COL);
+
+    m_printing_stage_value->Bind(wxEVT_LEFT_UP, &PrintingTaskPanel::on_stage_clicked, this);
+
+    m_printing_stage_value->Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent &event) {
+        auto          *dev_manager = wxGetApp().getDeviceManager();
+        MachineObject *obj         = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+        if (obj && obj->stage_curr == 58) {
+            m_printing_stage_value->SetCursor(wxCursor(wxCURSOR_HAND));
+            m_printing_stage_underline->Show();
+        } else {
+            m_printing_stage_value->SetCursor(wxCursor(wxCURSOR_ARROW));
+            m_printing_stage_underline->Hide();
+        }
+        m_printing_stage_panel->Layout();
+        Layout();
+        event.Skip();
+    });
+    m_printing_stage_value->Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &event) {
+        auto          *dev_manager = wxGetApp().getDeviceManager();
+        MachineObject *obj         = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+        if (obj && obj->stage_curr == 58) {
+            m_printing_stage_value->SetCursor(wxCURSOR_ARROW);
+            m_printing_stage_underline->Hide();
+        }
+        m_printing_stage_panel->Layout();
+        Layout();
+        event.Skip();
+    });
+
+    // penel_text->SetMaxSize(wxSize(FromDIP(600), -1));
     penel_text->SetSizer(bSizer_text);
     penel_text->Layout();
 
-    m_staticText_finish_time = new wxStaticText(penel_finish_time, wxID_ANY, _L("Finish Time: N/A"));
+    // Create question button
+    m_question_button = new ScalableButton(m_printing_stage_panel, wxID_ANY, "thermal_question", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER,
+                                           true);
+    m_question_button->SetToolTip(_L("Click to view thermal preconditioning explanation"));
+    m_question_button->SetBackgroundColour(wxColour(255, 255, 255));
+    m_question_button->Hide(); // Hide by default
+    m_question_button->Bind(wxEVT_LEFT_UP, &PrintingTaskPanel::on_stage_clicked, this);
+    m_question_button->Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent &event) {
+        auto          *dev_manager = wxGetApp().getDeviceManager();
+        MachineObject *obj         = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+        if (obj && obj->stage_curr == 58) {
+            m_question_button->SetCursor(wxCursor(wxCURSOR_HAND));
+            m_printing_stage_underline->Show();
+        }
+        event.Skip();
+    });
+    m_question_button->Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &event) {
+        auto          *dev_manager = wxGetApp().getDeviceManager();
+        MachineObject *obj         = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+        if (obj && obj->stage_curr == 58) {
+            m_question_button->SetCursor(wxCURSOR_ARROW);
+            m_printing_stage_underline->Hide();
+            event.Skip();
+        }
+    });
+
+    printingstage_horizontal_sizer->Add(m_printing_stage_value, 0, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL, 0);
+    printingstage_horizontal_sizer->Add(m_question_button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(5));
+    printingstage_vertical_sizer->Add(printingstage_horizontal_sizer, 0, wxALIGN_CENTER_VERTICAL, 0);
+    printingstage_vertical_sizer->Add(m_printing_stage_underline, 0, wxEXPAND | wxALIGN_TOP, 0);
+    m_printing_stage_panel->SetSizer(printingstage_vertical_sizer);
+
+    m_staticText_finish_time = new Label(penel_finish_time);
+
+    const wxString &finish_time_str = _L("Estimated finish time: ") + "N/A";
+    m_staticText_finish_time->SetLabel(finish_time_str);
     m_staticText_finish_time->Wrap(-1);
-    m_staticText_finish_time->SetFont(wxFont(12, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL, false, wxT("HarmonyOS Sans SC")));
-    m_staticText_finish_time->SetForegroundColour(wxColour(146, 146, 146));
+    m_staticText_finish_time->SetFont(Label::Body_14);
+    m_staticText_finish_time->SetForegroundColour(wxColour(107, 107, 107));
     m_staticText_finish_time->SetToolTip(_L("The estimated printing time for \nmulti-color models may be inaccurate."));
     m_staticText_finish_day = new RectTextPanel(penel_finish_time);
     m_staticText_finish_day->SetMinSize(wxSize(20, 20));
     m_staticText_finish_day->Hide();
+    bSizer_finish_time->Add(m_printing_stage_panel, 0, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL, 0);
     bSizer_finish_time->Add(0, 0, 1, wxEXPAND, 0);
-    bSizer_finish_time->Add(0, 0, 0, wxLEFT, FromDIP(20));
-    bSizer_finish_time->Add(m_staticText_finish_time, 0, wxALIGN_CENTER | wxALL, 0);
-    bSizer_finish_time->Add(m_staticText_finish_day, 0,wxLEFT | wxRIGHT , FromDIP(10));
-    bSizer_finish_time->Add(0, 0, 0, wxLEFT, FromDIP(116));
-    penel_finish_time->SetMaxSize(wxSize(FromDIP(720), -1));
+    bSizer_finish_time->Add(m_staticText_finish_time, 0, wxLEFT | wxEXPAND, 0);
+    bSizer_finish_time->Add(m_staticText_finish_day, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    // penel_finish_time->SetMaxSize(wxSize(FromDIP(600), -1));
     penel_finish_time->SetSizer(bSizer_finish_time);
     penel_finish_time->Layout();
 
-    bSizer_buttons->Add(penel_text, 1, wxEXPAND | wxALL, 0);
-    bSizer_buttons->Add(panel_button_block, 0, wxALIGN_CENTER | wxALL, 0);
+    auto progress_lr_sizer    = new wxBoxSizer(wxHORIZONTAL);
+    auto progress_left_sizer  = new wxBoxSizer(wxVERTICAL);
+    auto progress_right_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    penel_bottons->SetSizer(bSizer_buttons);
-    penel_bottons->Layout();
+    progress_left_sizer->Add(penel_text, 0, wxEXPAND | wxALL, 0);
+    progress_left_sizer->Add(m_gauge_progress, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(10));
+
+    progress_left_sizer->Add(penel_finish_time, 0, wxEXPAND | wxALL, 0);
+    // progress_left_sizer->SetMaxSize(wxSize(FromDIP(600), -1));
+
+    progress_right_sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(18));
+    progress_right_sizer->Add(m_button_partskip, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0)); // 5
+    progress_right_sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(18));
+    progress_right_sizer->Add(m_pausing_icon, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
+    progress_right_sizer->Add(m_button_pause_resume, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
+    progress_right_sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(18));
+    progress_right_sizer->Add(m_stopping_icon, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
+    progress_right_sizer->Add(m_button_abort, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
+    progress_right_sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(18));
+
+    progress_lr_sizer->Add(progress_left_sizer, 1, wxEXPAND | wxALL, 0);
+    progress_lr_sizer->Add(progress_right_sizer, 0, wxEXPAND | wxALL, 0);
+
+    progress_lr_panel->SetSizer(progress_lr_sizer);
+    progress_lr_panel->SetMaxSize(wxSize(FromDIP(720), -1));
+
+    progress_lr_panel->Layout();
+    progress_lr_panel->Fit();
 
     bSizer_subtask_info->Add(0, 0, 0, wxEXPAND | wxTOP, FromDIP(14));
-    bSizer_subtask_info->Add(bSizer_task_name, 0, wxEXPAND|wxRIGHT, FromDIP(18));
+    bSizer_subtask_info->Add(bSizer_task_name, 0, wxEXPAND | wxRIGHT, FromDIP(18));
     bSizer_subtask_info->Add(m_staticText_profile_value, 0, wxEXPAND | wxTOP, FromDIP(5));
-    bSizer_subtask_info->Add(m_printing_stage_value, 0, wxEXPAND | wxTOP, FromDIP(5));
-    bSizer_subtask_info->Add(penel_bottons, 0, wxEXPAND | wxTOP, FromDIP(10));
-    bSizer_subtask_info->Add(m_panel_progress, 0, wxEXPAND|wxRIGHT, FromDIP(25));
-    bSizer_subtask_info->Add(penel_finish_time, 0, wxEXPAND, FromDIP(10));
+    bSizer_subtask_info->Add(progress_lr_panel, 0, wxEXPAND | wxTOP, FromDIP(5));
 
     m_printing_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_printing_sizer->SetMinSize(wxSize(PAGE_MIN_WIDTH, -1));
@@ -799,8 +823,8 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_printing_sizer->Add(FromDIP(8), 0, 0, wxEXPAND, 0);
     m_printing_sizer->Add(bSizer_subtask_info, 1, wxALL | wxEXPAND, 0);
 
-    m_staticline = new wxPanel( parent, wxID_ANY);
-    m_staticline->SetBackgroundColour(wxColour(238,238,238));
+    m_staticline = new wxPanel(parent, wxID_ANY);
+    m_staticline->SetBackgroundColour(wxColour(238, 238, 238));
     m_staticline->Layout();
     m_staticline->Hide();
 
@@ -820,15 +844,14 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     StateColor clean_bd(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
     StateColor clean_text(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
 
-
     m_button_clean->SetBackgroundColor(clean_bg);
     m_button_clean->SetBorderColor(clean_bd);
     m_button_clean->SetTextColor(clean_text);
     m_button_clean->SetFont(Label::Body_10);
     m_button_clean->SetMinSize(TASK_BUTTON_SIZE2);
 
-    static_text_sizer->Add( FromDIP(10), 0, 0, 0, 0 );
-    static_text_sizer->Add(m_button_clean, 0, wxALIGN_CENTRE_VERTICAL|wxRIGHT, FromDIP(5));
+    static_text_sizer->Add(FromDIP(10), 0, 0, 0, 0);
+    static_text_sizer->Add(m_button_clean, 0, wxALIGN_CENTRE_VERTICAL | wxRIGHT, FromDIP(5));
 
     m_panel_error_txt->SetSizer(static_text_sizer);
     m_panel_error_txt->Hide();
@@ -847,10 +870,12 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_score_staticline->Hide();
     sizer->Add(0, 0, 0, wxTOP, FromDIP(15));
     sizer->Add(m_score_staticline, 0, wxEXPAND | wxALL, FromDIP(10));
-    m_request_failed_panel    = new wxPanel(parent, wxID_ANY);
+    m_request_failed_panel = new wxPanel(parent, wxID_ANY);
     m_request_failed_panel->SetBackgroundColour(*wxWHITE);
     wxBoxSizer *static_request_failed_panel_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_request_failed_info = new wxStaticText(m_request_failed_panel, wxID_ANY, _L("You have completed printing the mall model, \nbut the synchronization of rating information has failed."), wxDefaultPosition, wxDefaultSize, 0);
+    m_request_failed_info                         = new wxStaticText(m_request_failed_panel, wxID_ANY,
+                                                                     _L("You have completed printing the mall model, \nbut the synchronization of rating information has failed."), wxDefaultPosition,
+                                                                     wxDefaultSize, 0);
     m_request_failed_info->Wrap(-1);
     m_request_failed_info->SetForegroundColour(*wxRED);
     m_request_failed_info->SetFont(::Label::Body_10);
@@ -871,15 +896,15 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_request_failed_panel->Hide();
     sizer->Add(m_request_failed_panel, 0, wxEXPAND | wxALL, FromDIP(10));
 
-
     m_score_subtask_info = new wxPanel(parent, wxID_ANY);
     m_score_subtask_info->SetBackgroundColour(*wxWHITE);
 
-    wxBoxSizer *  static_score_sizer = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer   *static_score_sizer = new wxBoxSizer(wxVERTICAL);
     wxStaticText *static_score_text  = new wxStaticText(m_score_subtask_info, wxID_ANY, _L("How do you like this printing file?"), wxDefaultPosition, wxDefaultSize, 0);
     static_score_text->Wrap(-1);
     static_score_sizer->Add(static_score_text, 1, wxEXPAND | wxALL, FromDIP(10));
-    m_has_rated_prompt = new wxStaticText(m_score_subtask_info, wxID_ANY, _L("(The model has already been rated. Your rating will overwrite the previous rating.)"), wxDefaultPosition, wxDefaultSize, 0);
+    m_has_rated_prompt = new wxStaticText(m_score_subtask_info, wxID_ANY, _L("(The model has already been rated. Your rating will overwrite the previous rating.)"),
+                                          wxDefaultPosition, wxDefaultSize, 0);
     m_has_rated_prompt->Wrap(-1);
     m_has_rated_prompt->SetForegroundColour(*wxBLACK);
     m_has_rated_prompt->SetFont(::Label::Body_10);
@@ -945,22 +970,43 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     parent->Fit();
 }
 
-void PrintingTaskPanel::paint(wxPaintEvent&)
+static wxString get_bbl_time_dhms(float time_in_secs)
 {
+    int days = (int) (time_in_secs / 86400.0f);
+    time_in_secs -= (float) days * 86400.0f;
+    int hours = (int) (time_in_secs / 3600.0f);
+    time_in_secs -= (float) hours * 3600.0f;
+    int minutes = (int) (time_in_secs / 60.0f);
+    time_in_secs -= (float) minutes * 60.0f;
+
+    wxString s;
+    if (days > 0)
+        s = wxString::Format(_L("%dday%dh%dmin%ds"), days, hours, minutes, (int) time_in_secs);
+    else if (hours > 0)
+        s = wxString::Format(_L("%dh%dmin%ds"), hours, minutes, (int) time_in_secs);
+    else if (minutes > 0)
+        s = wxString::Format(_L("%dmin%ds"), minutes, (int) time_in_secs);
+    else
+        s = wxString::Format(_L("%ds"), (int) time_in_secs);
+
+    return s;
+}
+
+void PrintingTaskPanel::paint(wxPaintEvent &)
+{
+    if (!m_bitmap_thumbnail)
+        return;
     wxPaintDC dc(m_bitmap_thumbnail);
     if (wxGetApp().dark_mode()) {
         if (m_brightness_value > 0 && m_brightness_value < SHOW_BACKGROUND_BITMAP_PIXEL_THRESHOLD) {
             dc.DrawBitmap(m_bitmap_background.bmp(), 0, 0);
             dc.SetTextForeground(*wxBLACK);
-        }
-        else
+        } else
             dc.SetTextForeground(*wxWHITE);
-    }
-    else
+    } else
         dc.SetTextForeground(*wxBLACK);
-    if (m_thumbnail_bmp_display.IsOk()) {
-        dc.DrawBitmap(m_thumbnail_bmp_display, wxPoint(0, 0));
-    }
+    wxBitmap bmp = m_thumbnail_bmp_display;
+    if (bmp.IsOk()) { dc.DrawBitmap(bmp, wxPoint(0, 0)); }
     dc.SetFont(Label::Body_12);
 
     if (m_plate_index >= 0) {
@@ -977,25 +1023,44 @@ void PrintingTaskPanel::set_has_reted_text(bool has_rated)
         m_has_rated_prompt->Hide();
     }
     Layout();
-    Fit();
 }
 
 void PrintingTaskPanel::msw_rescale()
 {
+    m_pausing_icon->Rescale();
+    m_stopping_icon->Rescale();
     m_panel_printing_title->SetSize(wxSize(-1, FromDIP(PAGE_TITLE_HEIGHT)));
     m_printing_sizer->SetMinSize(wxSize(PAGE_MIN_WIDTH, -1));
-    //m_staticText_printing->SetMinSize(wxSize(PAGE_TITLE_TEXT_WIDTH, PAGE_TITLE_HEIGHT));
+    // m_staticText_printing->SetMinSize(wxSize(PAGE_TITLE_TEXT_WIDTH, PAGE_TITLE_HEIGHT));
     m_gauge_progress->SetHeight(PROGRESSBAR_HEIGHT);
     m_gauge_progress->Rescale();
+    m_staticText_finish_day->Rescale();
+    m_button_pause_resume->msw_rescale();
     m_button_abort->msw_rescale();
     m_bitmap_thumbnail->SetSize(TASK_THUMBNAIL_SIZE);
+
+    {
+        for (int i = 0; i < m_score_star.size(); ++i) {
+            if (i < m_star_count) {
+                ScalableBitmap light_star = ScalableBitmap(nullptr, "score_star_light", 26);
+                m_score_star[i]->SetBitmap(light_star.bmp());
+            } else {
+                ScalableBitmap dark_star = ScalableBitmap(nullptr, "score_star_dark", 26);
+                m_score_star[i]->SetBitmap(dark_star.bmp());
+            }
+        }
+
+        m_button_market_scoring->Rescale();
+        m_button_clean->Rescale();
+        m_button_market_retry->Rescale();
+    }
 }
 
 void PrintingTaskPanel::init_bitmaps()
 {
-    m_thumbnail_placeholder     = ScalableBitmap(this, "monitor_placeholder", 120);
-    m_bitmap_use_time           = ScalableBitmap(this, "print_info_time", 16);
-    m_bitmap_use_weight         = ScalableBitmap(this, "print_info_weight", 16);
+    m_thumbnail_placeholder = ScalableBitmap(this, "monitor_placeholder", 120);
+    m_bitmap_use_time       = ScalableBitmap(this, "print_info_time", 16);
+    m_bitmap_use_weight     = ScalableBitmap(this, "print_info_weight", 16);
 }
 
 void PrintingTaskPanel::init_scaled_buttons()
@@ -1023,8 +1088,60 @@ void PrintingTaskPanel::show_error_msg(wxString msg)
 
 void PrintingTaskPanel::reset_printing_value()
 {
-    this->set_thumbnail_img(m_thumbnail_placeholder.bmp());
+    this->set_thumbnail_img(m_thumbnail_placeholder.bmp(), m_thumbnail_placeholder.name());
     this->set_plate_index(-1);
+    update_pausing_state(false);
+    update_stopping_state(false);
+}
+
+void PrintingTaskPanel::enable_partskip_button(MachineObject *obj, bool enable)
+{
+    int  stage               = 0;
+    bool in_calibration_mode = false;
+    if (obj && (obj->print_type == "system" || CalibUtils::get_calib_mode_by_name(obj->subtask_name, stage) != CalibMode::Calib_None)) { in_calibration_mode = true; }
+
+    if (!enable || in_calibration_mode) {
+        m_button_partskip->Enable(false);
+        m_button_partskip->SetLabel("");
+        m_button_partskip->SetIcon("print_control_partskip_disable");
+    } else if (obj && obj->is_support_brtc) {
+        m_button_partskip->Enable(true);
+        m_button_partskip->SetIcon("print_control_partskip");
+    }
+}
+
+void PrintingTaskPanel::update_pausing_state(bool enter)
+{
+    if (m_pausing_icon->IsPlaying() != enter) {
+        if (enter) {
+            m_pausing_icon->Play();
+            m_pausing_icon->Show();
+            m_button_pause_resume->Hide();
+        } else {
+            m_pausing_icon->Stop();
+            m_pausing_icon->Hide();
+            m_button_pause_resume->Show();
+        }
+
+        Layout();
+    }
+}
+
+void PrintingTaskPanel::update_stopping_state(bool enter)
+{
+    if (m_stopping_icon->IsPlaying() != enter) {
+        if (enter) {
+            m_stopping_icon->Play();
+            m_stopping_icon->Show();
+            m_button_abort->Hide();
+        } else {
+            m_stopping_icon->Stop();
+            m_stopping_icon->Hide();
+            m_button_abort->Show();
+        }
+
+        Layout();
+    }
 }
 
 void PrintingTaskPanel::enable_pause_resume_button(bool enable, std::string type)
@@ -1034,20 +1151,17 @@ void PrintingTaskPanel::enable_pause_resume_button(bool enable, std::string type
 
         if (type == "pause_disable") {
             m_button_pause_resume->SetBitmap_("print_control_pause_disable");
-        }
-        else if (type == "resume_disable") {
+        } else if (type == "resume_disable") {
             m_button_pause_resume->SetBitmap_("print_control_resume_disable");
         }
-    }
-    else {
+    } else {
         m_button_pause_resume->Enable(true);
         if (type == "resume") {
-        m_button_pause_resume->SetBitmap_("print_control_resume");
-        if (m_button_pause_resume->GetToolTipText() != _L("Resume")) { m_button_pause_resume->SetToolTip(_L("Resume")); }
-        }
-        else if (type == "pause") {
-        m_button_pause_resume->SetBitmap_("print_control_pause");
-        if (m_button_pause_resume->GetToolTipText() != _L("Pause")) { m_button_pause_resume->SetToolTip(_L("Pause")); }
+            m_button_pause_resume->SetBitmap_("print_control_resume");
+            if (m_button_pause_resume->GetToolTipText() != _L("Resume")) { m_button_pause_resume->SetToolTip(_L("Resume")); }
+        } else if (type == "pause") {
+            m_button_pause_resume->SetBitmap_("print_control_pause");
+            if (m_button_pause_resume->GetToolTipText() != _L("Pause")) { m_button_pause_resume->SetToolTip(_L("Pause")); }
         }
     }
 }
@@ -1057,8 +1171,7 @@ void PrintingTaskPanel::enable_abort_button(bool enable)
     if (!enable) {
         m_button_abort->Enable(false);
         m_button_abort->SetBitmap_("print_control_stop_disable");
-    }
-    else {
+    } else {
         m_button_abort->Enable(true);
         m_button_abort->SetBitmap_("print_control_stop");
     }
@@ -1066,6 +1179,7 @@ void PrintingTaskPanel::enable_abort_button(bool enable)
 
 void PrintingTaskPanel::update_subtask_name(wxString name)
 {
+    if (m_staticText_subtask_value->GetLabelText() != name) { BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": " << name; }
     m_staticText_subtask_value->SetLabelText(name);
 }
 
@@ -1075,76 +1189,108 @@ void PrintingTaskPanel::update_stage_value(wxString stage, int val)
     m_gauge_progress->SetValue(val);
 }
 
+void PrintingTaskPanel::update_stage_value_with_machine(wxString stage, int val, MachineObject *obj)
+{
+    m_gauge_progress->SetValue(val);
+    m_printing_stage_value->SetLabelText(stage);
+
+    if (obj && obj->stage_curr == 58) {
+        m_question_button->Show(); // Show question button
+    } else {
+        m_question_button->Hide(); // Hide question button
+        m_printing_stage_underline->Hide();
+    }
+    m_printing_stage_panel->Layout();
+    Layout();
+}
+
+void PrintingTaskPanel::on_stage_clicked(wxMouseEvent &event)
+{
+    auto          *dev_manager = wxGetApp().getDeviceManager();
+    MachineObject *obj         = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+
+    if (obj && obj->stage_curr == 58) {
+        wxWindow                    *top = wxGetTopLevelParent(this);
+        ThermalPreconditioningDialog m_thermal_dialog(top ? top : this, obj->get_dev_id(), "Calculating...");
+        m_thermal_dialog.ShowModal();
+    }
+
+    event.Skip();
+}
+
 void PrintingTaskPanel::update_progress_percent(wxString percent, wxString icon)
 {
     m_staticText_progress_percent->SetLabelText(percent);
     m_staticText_progress_percent_icon->SetLabelText(icon);
 }
 
-void PrintingTaskPanel::update_left_time(wxString time)
-{
-    m_staticText_progress_left->SetLabelText(time);
-}
+void PrintingTaskPanel::update_left_time(wxString time) { m_staticText_progress_left->SetLabelText(time); }
 
 void PrintingTaskPanel::update_finish_time(wxString finish_time)
 {
-    static wxString finish_day = "";
-    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << " finish time: " << finish_time << " finish day: " << finish_day;
     if (finish_time == "Finished") {
         m_staticText_finish_time->SetLabelText(_L("Finished"));
-        finish_day = "";
         if (m_staticText_finish_day->IsShown()) m_staticText_finish_day->Hide();
-    }
-    else {
+    } else {
         if (!finish_time.Contains('+')) {
-            finish_day = "";
             if (m_staticText_finish_day->IsShown()) m_staticText_finish_day->Hide();
         } else {
-            int index = finish_time.find_last_of('+');
+            int      index = finish_time.find_last_of('+');
             wxString day   = finish_time.Mid(index);
             finish_time    = finish_time.Mid(0, index);
-            if (finish_day != day) {
-                m_staticText_finish_day->setText(day);
-                finish_day = day;
-                if (!m_staticText_finish_day->IsShown()) m_staticText_finish_day->Show();
-            }
+            m_staticText_finish_day->setText(day);
+            if (!day.empty()) { m_staticText_finish_day->Show(); }
         }
-        m_staticText_finish_time->SetLabelText(_L("Finish Time: ") + finish_time);
+
+        wxString finish_time_str = _L("Estimated finish time: ") + finish_time;
+
+#ifdef _WIN32
+        finish_time_str += '\0'; /*github#5028 the problem occurs stable on BODY_13. Maybe this is a BUG of some fonts or windows OS. Add '0' will walk around it. FIXME*/
+#endif
+
+        if (m_staticText_finish_time->GetLabelText() != finish_time_str) {
+            m_staticText_finish_time->SetLabelText(finish_time_str);
+            m_staticText_finish_time->Wrap(-1);
+            BOOST_LOG_TRIVIAL(info) << "PrintingTaskPanel::update_finish_time: " << finish_time_str << " Result: " << m_staticText_finish_time->GetLabelText();
+            Layout();
+        }
     }
 }
 
 void PrintingTaskPanel::update_left_time(int mc_left_time)
 {
     // update gcode progress
-    std::string left_time;
+    wxString left_time;
     std::string right_time;
     wxString    left_time_text = NA_STR;
 
     try {
-        left_time = get_bbl_monitor_time_dhm(mc_left_time);
-        right_time = get_bbl_finish_time_dhm(mc_left_time);
-    }
-    catch (...) {
+        bool use_12h_format = wxGetApp().app_config->get("use_12h_time_format") == "true";
+        left_time  = get_bbl_monitor_time_dhm(mc_left_time);
+        right_time = get_bbl_finish_time_dhm(mc_left_time, use_12h_format);
+    } catch (...) {
         ;
     }
 
     if (!left_time.empty()) left_time_text = wxString::Format("-%s", left_time);
     update_left_time(left_time_text);
     update_finish_time(right_time);
+
+    static int s_mc_left_time = 0;
+    if (s_mc_left_time != mc_left_time) {
+        BOOST_LOG_TRIVIAL(info) << "PrintingTaskPanel::update_left_time: " << mc_left_time << ", " << left_time_text << ": " << right_time;
+        s_mc_left_time = mc_left_time;
+    }
 }
 
 void PrintingTaskPanel::update_layers_num(bool show, wxString num)
 {
-    if ((show == m_staticText_layers->IsShown()) && (num == m_staticText_layers->GetLabelText()))
-    {
-        return;
-    }
+    if ((show == m_staticText_layers->IsShown()) && (num == m_staticText_layers->GetLabelText())) { return; }
 
     if (show) {
         m_staticText_layers->Show(true);
         m_staticText_layers->SetLabelText(num);
-    }
-    else {
+    } else {
         m_staticText_layers->Show(false);
         m_staticText_layers->SetLabelText(num);
     }
@@ -1165,8 +1311,7 @@ void PrintingTaskPanel::show_priting_use_info(bool show, wxString time /*= wxEmp
 
         m_staticText_consumption_of_time->SetLabelText(time);
         m_staticText_consumption_of_weight->SetLabelText(weight);
-    }
-    else {
+    } else {
         m_staticText_consumption_of_time->SetLabelText("0m");
         m_staticText_consumption_of_weight->SetLabelText("0g");
         if (m_staticText_consumption_of_time->IsShown()) {
@@ -1177,46 +1322,46 @@ void PrintingTaskPanel::show_priting_use_info(bool show, wxString time /*= wxEmp
         if (m_staticText_consumption_of_weight->IsShown()) {
             m_bitmap_static_use_weight->Hide();
             m_staticText_consumption_of_weight->Hide();
-        }    }
+        }
+    }
 }
-
 
 void PrintingTaskPanel::show_profile_info(bool show, wxString profile /*= wxEmptyString*/)
 {
     if (show) {
         if (!m_staticText_profile_value->IsShown()) { m_staticText_profile_value->Show(); }
         m_staticText_profile_value->SetLabelText(profile);
-    }
-    else {
+    } else {
         m_staticText_profile_value->SetLabelText(wxEmptyString);
         m_staticText_profile_value->Hide();
     }
 }
 
-void PrintingTaskPanel::set_thumbnail_img(const wxBitmap& bmp)
+// the API will buff the bmp and bmp_name
+// when bmp_name is empty, the API will replace the image on force
+void PrintingTaskPanel::set_thumbnail_img(const wxBitmap &bmp, const std::string &bmp_name)
 {
-    m_thumbnail_bmp_display = bmp;
+    if (!bmp_name.empty() && m_thumbnail_bmp_display_name == bmp_name) { return; }
+
+    m_thumbnail_bmp_display_name = bmp_name;
+    m_thumbnail_bmp_display      = bmp;
+    if (m_bitmap_thumbnail && bmp.IsOk()) {
+        m_bitmap_thumbnail->SetBitmap(bmp);
+    }
     Refresh();
 }
 
-void PrintingTaskPanel::set_plate_index(int plate_idx)
+void PrintingTaskPanel::set_plate_index(int plate_idx) { m_plate_index = plate_idx; }
+
+void PrintingTaskPanel::market_scoring_show(bool show)
 {
-    m_plate_index = plate_idx;
+    m_score_staticline->Show(show);
+    m_score_subtask_info->Show(show);
 }
 
-void PrintingTaskPanel::market_scoring_show()
+bool PrintingTaskPanel::is_market_scoring_show()
 {
-    m_score_staticline->Show();
-    m_score_subtask_info->Show();
-}
-
-bool PrintingTaskPanel::is_market_scoring_show() {
-    return m_score_staticline->IsShown() && m_score_subtask_info->IsShown(); }
-
-void PrintingTaskPanel::market_scoring_hide()
-{
-    m_score_staticline->Hide();
-    m_score_subtask_info->Hide();
+    return m_score_subtask_info->IsShown();
 }
 
 void PrintingTaskPanel::set_star_count(int star_count)
@@ -1238,7 +1383,7 @@ StatusBasePanel::StatusBasePanel(wxWindow *parent, wxWindowID id, const wxPoint 
     : wxScrolledWindow(parent, id, pos, size, wxHSCROLL | wxVSCROLL)
 {
     this->SetScrollRate(25, 25);
-    Slic3r::DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
+    Slic3r::DeviceManager *dev = Slic3r::GUI::wxGetApp().getDeviceManager();
     if (!dev) return;
     obj = dev->get_selected_machine();
 
@@ -1274,12 +1419,12 @@ StatusBasePanel::StatusBasePanel(wxWindow *parent, wxWindowID id, const wxPoint 
 
     m_project_task_panel = new PrintingTaskPanel(this, PrintingTaskType::PRINGINT);
     m_project_task_panel->init_bitmaps();
-    m_monitoring_sizer->Add(m_project_task_panel, 0, wxALL | wxEXPAND , 0);
+    m_monitoring_sizer->Add(m_project_task_panel, 0, wxALL | wxEXPAND, 0);
 
-//    auto m_panel_separotor2 = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-//    m_panel_separotor2->SetBackgroundColour(STATUS_PANEL_BG);
-//    m_panel_separotor2->SetMinSize(wxSize(-1, PAGE_SPACING));
-//    bSizer_left->Add(m_panel_separotor2, 1, wxEXPAND, 0);
+    //    auto m_panel_separotor2 = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
+    //    m_panel_separotor2->SetBackgroundColour(STATUS_PANEL_BG);
+    //    m_panel_separotor2->SetMinSize(wxSize(-1, PAGE_SPACING));
+    //    bSizer_left->Add(m_panel_separotor2, 1, wxEXPAND, 0);
 
     bSizer_status_below->Add(bSizer_left, 1, wxALL | wxEXPAND, 0);
 
@@ -1314,10 +1459,7 @@ StatusBasePanel::StatusBasePanel(wxWindow *parent, wxWindowID id, const wxPoint 
     this->Layout();
 }
 
-StatusBasePanel::~StatusBasePanel()
-{
-    delete m_media_play_ctrl;
-}
+StatusBasePanel::~StatusBasePanel() { delete m_media_play_ctrl; }
 
 void StatusBasePanel::init_bitmaps()
 {
@@ -1333,24 +1475,23 @@ void StatusBasePanel::init_bitmaps()
     m_bitmap_speed           = ScalableBitmap(this, "monitor_speed", 24);
     m_bitmap_speed_active    = ScalableBitmap(this, "monitor_speed_active", 24);
 
-    m_thumbnail_brokenimg    = ScalableBitmap(this, "monitor_brokenimg", 120);
-    m_thumbnail_sdcard       = ScalableBitmap(this, "monitor_sdcard_thumbnail", 120);
-    //m_bitmap_camera          = create_scaled_bitmap("monitor_camera", nullptr, 18);
-    m_bitmap_extruder_empty_load      = *cache.load_png("monitor_extruder_empty_load", FromDIP(28), FromDIP(70), false, false);
-    m_bitmap_extruder_filled_load     = *cache.load_png("monitor_extruder_filled_load", FromDIP(28), FromDIP(70), false, false);
-    m_bitmap_extruder_empty_unload    = *cache.load_png("monitor_extruder_empty_unload", FromDIP(28), FromDIP(70), false, false);
-    m_bitmap_extruder_filled_unload   = *cache.load_png("monitor_extruder_filled_unload", FromDIP(28), FromDIP(70), false, false);
+    m_thumbnail_brokenimg = ScalableBitmap(this, "monitor_brokenimg", 120);
+    m_thumbnail_sdcard    = ScalableBitmap(this, "monitor_sdcard_thumbnail", 120);
+    // m_bitmap_camera          = create_scaled_bitmap("monitor_camera", nullptr, 18);
+    m_bitmap_extruder_empty_load    = *cache.load_png("monitor_extruder_empty_load", FromDIP(28), FromDIP(70), false, false);
+    m_bitmap_extruder_filled_load   = *cache.load_png("monitor_extruder_filled_load", FromDIP(28), FromDIP(70), false, false);
+    m_bitmap_extruder_empty_unload  = *cache.load_png("monitor_extruder_empty_unload", FromDIP(28), FromDIP(70), false, false);
+    m_bitmap_extruder_filled_unload = *cache.load_png("monitor_extruder_filled_unload", FromDIP(28), FromDIP(70), false, false);
 
     m_bitmap_sdcard_state_abnormal = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_abnormal_dark" : "sdcard_state_abnormal", 20);
-    m_bitmap_sdcard_state_normal = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_normal_dark" : "sdcard_state_normal", 20);
-    m_bitmap_sdcard_state_no = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_no_dark" : "sdcard_state_no", 20);
-    m_bitmap_recording_on = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_on_dark" : "monitor_recording_on", 20);
-    m_bitmap_recording_off = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_off_dark" : "monitor_recording_off", 20);
-    m_bitmap_timelapse_on = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_on_dark" : "monitor_timelapse_on", 20);
-    m_bitmap_timelapse_off = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_off_dark" : "monitor_timelapse_off", 20);
-    m_bitmap_vcamera_on = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_on_dark" : "monitor_vcamera_on", 20);
-    m_bitmap_vcamera_off = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_off_dark" : "monitor_vcamera_off", 20);
-
+    m_bitmap_sdcard_state_normal   = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_normal_dark" : "sdcard_state_normal", 20);
+    m_bitmap_sdcard_state_no       = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_no_dark" : "sdcard_state_no", 20);
+    m_bitmap_recording_on          = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_on_dark" : "monitor_recording_on", 20);
+    m_bitmap_recording_off         = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_off_dark" : "monitor_recording_off", 20);
+    m_bitmap_timelapse_on          = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_on_dark" : "monitor_timelapse_on", 20);
+    m_bitmap_timelapse_off         = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_off_dark" : "monitor_timelapse_off", 20);
+    m_bitmap_vcamera_on            = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_on_dark" : "monitor_vcamera_on", 20);
+    m_bitmap_vcamera_off           = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_off_dark" : "monitor_vcamera_off", 20);
 }
 
 wxBoxSizer *StatusBasePanel::create_monitoring_page()
@@ -1365,10 +1506,9 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
 
     m_staticText_monitoring = new Label(m_panel_monitoring_title, _L("Camera"));
     m_staticText_monitoring->Wrap(-1);
-    //m_staticText_monitoring->SetFont(PAGE_TITLE_FONT);
+    // m_staticText_monitoring->SetFont(PAGE_TITLE_FONT);
     m_staticText_monitoring->SetForegroundColour(PAGE_TITLE_FONT_COL);
     bSizer_monitoring_title->Add(m_staticText_monitoring, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, PAGE_TITLE_LEFT_MARGIN);
-
 
     bSizer_monitoring_title->Add(FromDIP(13), 0, 0, 0);
     bSizer_monitoring_title->AddStretchSpacer();
@@ -1377,6 +1517,11 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
     m_staticText_timelapse->Wrap(-1);
     m_staticText_timelapse->Hide();
     bSizer_monitoring_title->Add(m_staticText_timelapse, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
+
+    m_mqtt_source = new wxStaticText(m_panel_monitoring_title, wxID_ANY, "MqttSource", wxDefaultPosition, wxDefaultSize, 0);
+    m_mqtt_source->Wrap(-1);
+    m_mqtt_source->Hide();
+    bSizer_monitoring_title->Add(m_mqtt_source, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
 
     m_bmToggleBtn_timelapse = new SwitchButton(m_panel_monitoring_title);
     m_bmToggleBtn_timelapse->SetMinSize(SWITCH_BUTTON_SIZE);
@@ -1425,9 +1570,9 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
     bSizer_monitoring_title->Fit(m_panel_monitoring_title);
     sizer->Add(m_panel_monitoring_title, 0, wxEXPAND | wxALL, 0);
 
-//    media_ctrl_panel              = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-//    media_ctrl_panel->SetBackgroundColour(*wxBLACK);
-//    wxBoxSizer *bSizer_monitoring = new wxBoxSizer(wxVERTICAL);
+    //    media_ctrl_panel              = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
+    //    media_ctrl_panel->SetBackgroundColour(*wxBLACK);
+    //    wxBoxSizer *bSizer_monitoring = new wxBoxSizer(wxVERTICAL);
     m_media_ctrl = new wxMediaCtrl3(this);
     m_media_ctrl->SetMinSize(wxSize(PAGE_MIN_WIDTH, FromDIP(288)));
 
@@ -1435,10 +1580,10 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
 
     sizer->Add(m_media_ctrl, 1, wxEXPAND | wxALL, 0);
     sizer->Add(m_media_play_ctrl, 0, wxEXPAND | wxALL, 0);
-//    media_ctrl_panel->SetSizer(bSizer_monitoring);
-//    media_ctrl_panel->Layout();
-//
-//    sizer->Add(media_ctrl_panel, 1, wxEXPAND | wxALL, 1);
+    //    media_ctrl_panel->SetSizer(bSizer_monitoring);
+    //    media_ctrl_panel->Layout();
+    //
+    //    sizer->Add(media_ctrl_panel, 1, wxEXPAND | wxALL, 1);
     return sizer;
 }
 
@@ -1450,13 +1595,13 @@ wxBoxSizer *StatusBasePanel::create_machine_control_page(wxWindow *parent)
     m_panel_control_title->SetBackgroundColour(STATUS_TITLE_BG);
 
     wxBoxSizer *bSizer_control_title = new wxBoxSizer(wxHORIZONTAL);
-    m_staticText_control             = new Label(m_panel_control_title,_L("Control"));
+    m_staticText_control             = new Label(m_panel_control_title, _L("Control"));
     m_staticText_control->Wrap(-1);
-    //m_staticText_control->SetFont(PAGE_TITLE_FONT);
+    // m_staticText_control->SetFont(PAGE_TITLE_FONT);
     m_staticText_control->SetForegroundColour(PAGE_TITLE_FONT_COL);
 
     StateColor btn_bg_green(std::pair<wxColour, int>(AMS_CONTROL_DISABLE_COLOUR, StateColor::Disabled), std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered), std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Normal));
+                            std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered), std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Normal));
     StateColor btn_bd_green(std::pair<wxColour, int>(AMS_CONTROL_WHITE_COLOUR, StateColor::Disabled), std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Enabled));
 
     m_parts_btn = new Button(m_panel_control_title, _L("Printer Parts"));
@@ -1473,6 +1618,12 @@ wxBoxSizer *StatusBasePanel::create_machine_control_page(wxWindow *parent)
     m_options_btn->SetSize(wxSize(FromDIP(128), FromDIP(26)));
     m_options_btn->SetMinSize(wxSize(-1, FromDIP(26)));
 
+    m_safety_btn = new Button(m_panel_control_title, _L("Safety Options"));
+    m_safety_btn->SetBackgroundColor(btn_bg_green);
+    m_safety_btn->SetBorderColor(btn_bd_green);
+    m_safety_btn->SetTextColor(wxColour("#FFFFFE"));
+    m_safety_btn->SetSize(wxSize(FromDIP(128), FromDIP(26)));
+    m_safety_btn->SetMinSize(wxSize(-1, FromDIP(26)));
 
     m_calibration_btn = new Button(m_panel_control_title, _L("Calibration"));
     m_calibration_btn->SetBackgroundColor(btn_bg_green);
@@ -1480,11 +1631,16 @@ wxBoxSizer *StatusBasePanel::create_machine_control_page(wxWindow *parent)
     m_calibration_btn->SetTextColor(wxColour("#FFFFFE"));
     m_calibration_btn->SetSize(wxSize(FromDIP(128), FromDIP(26)));
     m_calibration_btn->SetMinSize(wxSize(-1, FromDIP(26)));
+    m_calibration_btn->EnableTooltipEvenDisabled();
+
+    m_options_btn->Hide();
+    m_safety_btn->Hide();
 
     bSizer_control_title->Add(m_staticText_control, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, PAGE_TITLE_LEFT_MARGIN);
     bSizer_control_title->Add(0, 0, 1, wxEXPAND, 0);
     bSizer_control_title->Add(m_parts_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
     bSizer_control_title->Add(m_options_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
+    bSizer_control_title->Add(m_safety_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
     bSizer_control_title->Add(m_calibration_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
 
     m_panel_control_title->SetSizer(bSizer_control_title);
@@ -1494,16 +1650,29 @@ wxBoxSizer *StatusBasePanel::create_machine_control_page(wxWindow *parent)
 
     wxBoxSizer *bSizer_control = new wxBoxSizer(wxVERTICAL);
 
-    auto temp_axis_ctrl_sizer = create_temp_axis_group(parent);
-    auto m_ams_ctrl_sizer = create_ams_group(parent);
+    auto temp_axis_ctrl_sizer  = create_temp_axis_group(parent);
     auto m_filament_load_sizer = create_filament_group(parent);
 
+    /* ams or rack*/
+    wxSizer *ams_rack_sizer = new wxBoxSizer(wxHORIZONTAL);
+    ams_rack_sizer->Add(create_ams_group(parent), 0, wxEXPAND | wxLEFT);
+
+    m_panel_nozzle_rack = new wgtDeviceNozzleRack(parent);
+    m_panel_nozzle_rack->Show(false);
+    ams_rack_sizer->Add(m_panel_nozzle_rack, 0, wxEXPAND | wxLEFT);
+
+    m_ams_rack_switch = new SwitchBoard(parent, _L("Filament"), _L("Hotends"), wxSize(FromDIP(126), FromDIP(26)));
+    m_ams_rack_switch->updateState("left");
+    m_ams_rack_switch->Hide();
+    m_ams_rack_switch->Bind(wxCUSTOMEVT_SWITCH_POS, &StatusBasePanel::on_ams_rack_switch, this);
+
     bSizer_control->Add(0, 0, 0, wxTOP, FromDIP(8));
-    bSizer_control->Add(temp_axis_ctrl_sizer,   0, wxALIGN_CENTER|wxLEFT|wxRIGHT, FromDIP(8));
+    bSizer_control->Add(temp_axis_ctrl_sizer, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(8));
+    bSizer_control->Add(m_ams_rack_switch, 0, wxALIGN_CENTRE | wxTOP, FromDIP(6));
     bSizer_control->Add(0, 0, 0, wxTOP, FromDIP(6));
-    bSizer_control->Add(m_ams_ctrl_sizer,       0, wxALIGN_CENTER|wxLEFT|wxRIGHT, FromDIP(8));
+    bSizer_control->Add(ams_rack_sizer, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(8));
     bSizer_control->Add(0, 0, 0, wxTOP, FromDIP(6));
-    bSizer_control->Add(m_filament_load_sizer,  0, wxALIGN_CENTER|wxLEFT|wxRIGHT, FromDIP(8));
+    bSizer_control->Add(m_filament_load_sizer, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(8));
     bSizer_control->Add(0, 0, 0, wxTOP, FromDIP(4));
 
     bSizer_right->Add(bSizer_control, 1, wxEXPAND | wxALL, 0);
@@ -1513,8 +1682,8 @@ wxBoxSizer *StatusBasePanel::create_machine_control_page(wxWindow *parent)
 
 wxBoxSizer *StatusBasePanel::create_temp_axis_group(wxWindow *parent)
 {
-    auto        sizer         = new wxBoxSizer(wxVERTICAL);
-    auto        box           = new StaticBox(parent);
+    auto sizer = new wxBoxSizer(wxVERTICAL);
+    auto box   = new StaticBox(parent);
 
     StateColor box_colour(std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
     StateColor box_border_colour(std::pair<wxColour, int>(STATUS_PANEL_BG, StateColor::Normal));
@@ -1529,30 +1698,22 @@ wxBoxSizer *StatusBasePanel::create_temp_axis_group(wxWindow *parent)
     wxBoxSizer *content_sizer = new wxBoxSizer(wxHORIZONTAL);
     wxBoxSizer *m_temp_ctrl   = create_temp_control(box);
 
-
     m_temp_temp_line = new wxPanel(box);
     m_temp_temp_line->SetMaxSize(wxSize(FromDIP(1), -1));
     m_temp_temp_line->SetMinSize(wxSize(FromDIP(1), -1));
     m_temp_temp_line->SetBackgroundColour(STATIC_BOX_LINE_COL);
 
-
     auto m_axis_sizer = create_axis_control(box);
-    auto bedPanel = create_bed_control(box);
+    auto bedPanel     = create_bed_control(box);
 
-    wxBoxSizer *extruder_sizer = create_extruder_control(box);
-    wxBoxSizer* axis_and_bed_control_sizer = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *extruder_sizer             = create_extruder_control(box);
+    wxBoxSizer *axis_and_bed_control_sizer = new wxBoxSizer(wxVERTICAL);
     axis_and_bed_control_sizer->Add(m_axis_sizer, 0, wxEXPAND | wxALL, 0);
     axis_and_bed_control_sizer->Add(bedPanel, 0, wxALIGN_CENTER, 0);
 
     content_sizer->Add(m_temp_ctrl, 0, wxEXPAND | wxALL, FromDIP(5));
     content_sizer->Add(m_temp_temp_line, 0, wxEXPAND, 1);
-    //content_sizer->Add(FromDIP(9), 0, 0, wxEXPAND, 1);
-    /*content_sizer->Add(0, 0, 0, wxLEFT, FromDIP(18));
-    content_sizer->Add(m_axis_sizer, 0, wxALIGN_CENTER_VERTICAL | wxALL, 0);
-    content_sizer->Add(0, 0, 0, wxLEFT, FromDIP(18));
-    content_sizer->Add(bed_sizer, 0, wxEXPAND | wxLEFT | wxTOP | wxBOTTOM, FromDIP(12));*/
     content_sizer->Add(axis_and_bed_control_sizer, 1, wxALIGN_CENTER, 0);
-    //content_sizer->Add(0, 0, 0, wxLEFT, FromDIP(18));
 
     m_temp_extruder_line = new wxPanel(box);
     m_temp_extruder_line->SetMaxSize(wxSize(FromDIP(1), -1));
@@ -1560,7 +1721,7 @@ wxBoxSizer *StatusBasePanel::create_temp_axis_group(wxWindow *parent)
     m_temp_extruder_line->SetBackgroundColour(STATIC_BOX_LINE_COL);
 
     content_sizer->Add(m_temp_extruder_line, 0, wxEXPAND, 1);
-    content_sizer->Add(extruder_sizer, 0, wxEXPAND  | wxTOP | wxBOTTOM, FromDIP(12));
+    content_sizer->Add(extruder_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(12));
     content_sizer->Add(0, 0, 0, wxRIGHT, FromDIP(3));
 
     box->SetSizer(content_sizer);
@@ -1574,7 +1735,7 @@ wxBoxSizer *StatusBasePanel::create_temp_control(wxWindow *parent)
 
     wxWindowID nozzle_id = wxWindow::NewControlId();
     m_tempCtrl_nozzle    = new TempInput(parent, nozzle_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_nozzle_temp"),
-                                      wxString("monitor_nozzle_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
+                                         wxString("monitor_nozzle_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
     m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON);
     m_tempCtrl_nozzle->AddTemp(0); // zero is default temp
     m_tempCtrl_nozzle->SetMinTemp(20);
@@ -1582,14 +1743,14 @@ wxBoxSizer *StatusBasePanel::create_temp_control(wxWindow *parent)
     m_tempCtrl_nozzle->SetBorderWidth(FromDIP(2));
 
     StateColor tempinput_text_colour(std::make_pair(DISCONNECT_TEXT_COL, (int) StateColor::Disabled), std::make_pair(NORMAL_TEXT_COL, (int) StateColor::Normal));
-    StateColor tempinput_border_colour(std::make_pair(*wxWHITE, (int)StateColor::Disabled), std::make_pair(BUTTON_HOVER_COL, (int)StateColor::Focused),
-        std::make_pair(BUTTON_HOVER_COL, (int)StateColor::Hovered), std::make_pair(*wxWHITE, (int)StateColor::Normal));
+    StateColor tempinput_border_colour(std::make_pair(*wxWHITE, (int) StateColor::Disabled), std::make_pair(BUTTON_HOVER_COL, (int) StateColor::Focused),
+                                       std::make_pair(BUTTON_HOVER_COL, (int) StateColor::Hovered), std::make_pair(*wxWHITE, (int) StateColor::Normal));
 
     m_tempCtrl_nozzle->SetTextColor(tempinput_text_colour);
     m_tempCtrl_nozzle->SetBorderColor(tempinput_border_colour);
 
-    m_tempCtrl_nozzle_deputy = new TempInput(parent, nozzle_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_nozzle_temp"), wxString("monitor_nozzle_temp_active"),
-        wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
+    m_tempCtrl_nozzle_deputy = new TempInput(parent, nozzle_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_nozzle_temp"),
+                                             wxString("monitor_nozzle_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
     m_tempCtrl_nozzle_deputy->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON);
     m_tempCtrl_nozzle_deputy->AddTemp(0); // zero is default temp
     m_tempCtrl_nozzle_deputy->SetMinTemp(20);
@@ -1610,7 +1771,7 @@ wxBoxSizer *StatusBasePanel::create_temp_control(wxWindow *parent)
 
     wxWindowID bed_id = wxWindow::NewControlId();
     m_tempCtrl_bed    = new TempInput(parent, bed_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_bed_temp"),
-        wxString("monitor_bed_temp_active"), wxDefaultPosition,wxDefaultSize, wxALIGN_CENTER);
+                                      wxString("monitor_bed_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
     m_tempCtrl_bed->AddTemp(0); // zero is default temp
     m_tempCtrl_bed->SetMinTemp(bed_temp_range[0]);
     m_tempCtrl_bed->SetMaxTemp(bed_temp_range[1]);
@@ -1625,8 +1786,8 @@ wxBoxSizer *StatusBasePanel::create_temp_control(wxWindow *parent)
     sizer->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
     wxWindowID frame_id = wxWindow::NewControlId();
-    m_tempCtrl_chamber    = new TempInput(parent, frame_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_frame_temp"),
-        wxString("monitor_frame_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
+    m_tempCtrl_chamber  = new TempInput(parent, frame_id, TEMP_BLANK_STR, TempInputType::TEMP_OF_NORMAL_TYPE, TEMP_BLANK_STR, wxString("monitor_frame_temp"),
+                                        wxString("monitor_frame_temp_active"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
     m_tempCtrl_chamber->AddTemp(0); // zero is default temp
     m_tempCtrl_chamber->SetReadOnly(true);
     m_tempCtrl_chamber->SetMinTemp(default_champer_temp_min);
@@ -1635,14 +1796,9 @@ wxBoxSizer *StatusBasePanel::create_temp_control(wxWindow *parent)
     m_tempCtrl_chamber->SetBorderWidth(FromDIP(2));
     m_tempCtrl_chamber->SetTextColor(tempinput_text_colour);
     m_tempCtrl_chamber->SetBorderColor(tempinput_border_colour);
-
     sizer->Add(m_tempCtrl_chamber, 0, wxEXPAND | wxALL, 1);
-    line = new StaticLine(parent);
-    line->SetLineColour(STATIC_BOX_LINE_COL);
-    sizer->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
     m_misc_ctrl_sizer = create_misc_control(parent);
-
     sizer->Add(m_misc_ctrl_sizer, 0, wxEXPAND, 0);
     return sizer;
 }
@@ -1681,7 +1837,7 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
     m_switch_lamp->SetTextColor(StateColor(std::make_pair(DISCONNECT_TEXT_COL, (int) StateColor::Disabled), std::make_pair(NORMAL_TEXT_COL, (int) StateColor::Normal)));
     line_sizer->Add(m_switch_lamp, 1, wxALIGN_CENTER | wxALL, 0);
 
-    //sizer->Add(line_sizer, 0, wxEXPAND, FromDIP(5));
+    // sizer->Add(line_sizer, 0, wxEXPAND, FromDIP(5));
     line = new StaticLine(parent);
     line->SetLineColour(STATIC_BOX_LINE_COL);
     sizer->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
@@ -1693,8 +1849,8 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
     m_fan_panel->SetBorderWidth(0);
     m_fan_panel->SetCornerRadius(0);
 
-    auto fan_line_sizer          = new wxBoxSizer(wxHORIZONTAL);
-    m_switch_fan = new FanSwitchButton(m_fan_panel, m_bitmap_fan_on, m_bitmap_fan_off);
+    auto fan_line_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_switch_fan        = new FanSwitchButton(m_fan_panel, m_bitmap_fan_on, m_bitmap_fan_off);
     m_switch_fan->SetValue(false);
     m_switch_fan->SetMinSize(MISC_BUTTON_1FAN_SIZE);
     m_switch_fan->SetMaxSize(MISC_BUTTON_1FAN_SIZE);
@@ -1703,18 +1859,13 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
     m_switch_fan->SetCornerRadius(0);
     m_switch_fan->SetFont(::Label::Body_10);
     m_switch_fan->UseTextFan();
-    m_switch_fan->SetTextColor(
-        StateColor(std::make_pair(DISCONNECT_TEXT_COL, (int)StateColor::Disabled), std::make_pair(NORMAL_FAN_TEXT_COL, (int)StateColor::Normal)));
+    m_switch_fan->SetTextColor(StateColor(std::make_pair(DISCONNECT_TEXT_COL, (int) StateColor::Disabled), std::make_pair(NORMAL_FAN_TEXT_COL, (int) StateColor::Normal)));
 
-    m_switch_fan->Bind(wxEVT_ENTER_WINDOW, [this](auto& e) {
-        m_fan_panel->SetBackgroundColor(wxColour(0, 174, 66));
-        });
+    m_switch_fan->Bind(wxEVT_ENTER_WINDOW, [this](auto &e) { m_fan_panel->SetBackgroundColor(wxColour(0, 174, 66)); });
 
-    m_switch_fan->Bind(wxEVT_LEAVE_WINDOW, [this, parent](auto& e) {
-        m_fan_panel->SetBackgroundColor(parent->GetBackgroundColour());
-        });
+    m_switch_fan->Bind(wxEVT_LEAVE_WINDOW, [this, parent](auto &e) { m_fan_panel->SetBackgroundColor(parent->GetBackgroundColour()); });
 
-    fan_line_sizer->Add(m_switch_fan, 1, wxEXPAND|wxALL, FromDIP(2));
+    fan_line_sizer->Add(m_switch_fan, 1, wxEXPAND | wxALL, FromDIP(2));
 
     m_fan_panel->SetSizer(fan_line_sizer);
     m_fan_panel->Layout();
@@ -1731,14 +1882,19 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
 void StatusBasePanel::reset_temp_misc_control()
 {
     // reset temp string
+    m_tempCtrl_nozzle->SetIconNormal();
     m_tempCtrl_nozzle->SetLabel(TEMP_BLANK_STR);
     m_tempCtrl_nozzle->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
 
+    m_tempCtrl_nozzle_deputy->SetIconNormal();
     m_tempCtrl_nozzle_deputy->SetLabel(TEMP_BLANK_STR);
     m_tempCtrl_nozzle_deputy->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
 
+    m_tempCtrl_bed->SetIconNormal();
     m_tempCtrl_bed->SetLabel(TEMP_BLANK_STR);
     m_tempCtrl_bed->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
+
+    m_tempCtrl_chamber->SetIconNormal();
     m_tempCtrl_chamber->SetLabel(TEMP_BLANK_STR);
     m_tempCtrl_chamber->GetTextCtrl()->SetValue(TEMP_BLANK_STR);
 
@@ -1801,7 +1957,7 @@ wxPanel *StatusBasePanel::create_bed_control(wxWindow *parent)
     m_bpButton_z_1->SetSize(Z_BUTTON_SIZE);
     m_bpButton_z_1->SetTextColor(StateColor(std::make_pair(DISCONNECT_TEXT_COL, (int) StateColor::Disabled), std::make_pair(NORMAL_TEXT_COL, (int) StateColor::Normal)));
 
-    //bSizer_z_ctrl->Add(0, FromDIP(6), 0, wxEXPAND, 0);
+    // bSizer_z_ctrl->Add(0, FromDIP(6), 0, wxEXPAND, 0);
 
     m_staticText_z_tip = new wxStaticText(panel, wxID_ANY, _L("Bed"), wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_z_tip->SetFont(::Label::Body_12);
@@ -1841,9 +1997,9 @@ wxPanel *StatusBasePanel::create_bed_control(wxWindow *parent)
 
 wxBoxSizer *StatusBasePanel::create_extruder_control(wxWindow *parent)
 {
-    wxBoxSizer *sizer = new wxBoxSizer(wxVERTICAL);
+    wxBoxSizer *sizer         = new wxBoxSizer(wxVERTICAL);
     wxBoxSizer *bSizer_e_ctrl = new wxBoxSizer(wxVERTICAL);
-    auto        panel = new wxPanel(parent,wxID_ANY);
+    auto        panel         = new wxPanel(parent, wxID_ANY);
 
     panel->SetBackgroundColour(*wxWHITE);
     panel->SetSize(wxSize(FromDIP(143), -1));
@@ -1903,49 +2059,40 @@ wxBoxSizer *StatusBasePanel::create_extruder_control(wxWindow *parent)
     return sizer;
 }
 
-wxBoxSizer *StatusBasePanel::create_ams_group(wxWindow *parent)
+StaticBox *StatusBasePanel::create_ams_group(wxWindow *parent)
 {
-    auto sizer     = new wxBoxSizer(wxVERTICAL);
-    auto sizer_box = new wxBoxSizer(wxVERTICAL);
-
-    m_ams_control_box = new StaticBox(parent);
-
     StateColor box_colour(std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
     StateColor box_border_colour(std::pair<wxColour, int>(STATUS_PANEL_BG, StateColor::Normal));
 
+    m_ams_control_box = new StaticBox(parent);
     m_ams_control_box->SetBackgroundColor(box_colour);
     m_ams_control_box->SetBorderColor(box_border_colour);
     m_ams_control_box->SetCornerRadius(5);
 
     m_ams_control_box->SetMinSize(wxSize(FromDIP(586), -1));
     m_ams_control_box->SetBackgroundColour(*wxWHITE);
-#if !BBL_RELEASE_TO_PUBLIC
-    m_ams_debug = new wxStaticText(m_ams_control_box, wxID_ANY, _L("Debug Info"), wxDefaultPosition, wxDefaultSize, 0);
-    sizer_box->Add(m_ams_debug, 0, wxALIGN_CENTER_HORIZONTAL, 0);
-    m_ams_debug->Hide();
-#endif
 
     m_ams_control = new AMSControl(m_ams_control_box, wxID_ANY);
-    //m_ams_control->SetMinSize(wxSize(FromDIP(510), FromDIP(286)));
     m_ams_control->SetDoubleBuffered(true);
+
+    auto sizer_box = new wxBoxSizer(wxVERTICAL);
     sizer_box->Add(m_ams_control, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, FromDIP(3));
 
     m_ams_control_box->SetBackgroundColour(*wxWHITE);
     m_ams_control_box->SetSizer(sizer_box);
     m_ams_control_box->Layout();
     m_ams_control_box->Fit();
-    sizer->Add(m_ams_control_box, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, FromDIP(0));
-    return sizer;
+    return m_ams_control_box;
 }
 
-wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
+wxBoxSizer *StatusBasePanel::create_filament_group(wxWindow *parent)
 {
     auto sizer = new wxBoxSizer(wxVERTICAL);
 
     auto sizer_scale_panel = new wxBoxSizer(wxHORIZONTAL);
     m_scale_panel          = new wxPanel(parent);
-    m_scale_panel->SetMinSize(wxSize(FromDIP(586), FromDIP(50)));
-    m_scale_panel->SetMaxSize(wxSize(FromDIP(586), FromDIP(50)));
+    m_scale_panel->SetMinSize(wxSize(FromDIP(586), FromDIP(40)));
+    m_scale_panel->SetMaxSize(wxSize(FromDIP(586), FromDIP(40)));
     m_scale_panel->SetBackgroundColour(*wxWHITE);
 
     auto m_title_filament_loading = new Label(m_scale_panel, _L("Filament loading..."));
@@ -1953,7 +2100,8 @@ wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
     m_title_filament_loading->SetForegroundColour(wxColour(27, 136, 68));
     m_title_filament_loading->SetFont(::Label::Body_14);
 
-    m_img_filament_loading = new wxStaticBitmap(m_scale_panel, wxID_ANY, create_scaled_bitmap("filament_load_fold", this, 24), wxDefaultPosition, wxSize(FromDIP(24), FromDIP(24)), 0);
+    m_img_filament_loading = new wxStaticBitmap(m_scale_panel, wxID_ANY, create_scaled_bitmap("filament_load_fold", this, 24), wxDefaultPosition,
+                                                wxSize(FromDIP(24), FromDIP(24)), 0);
 
     sizer_scale_panel->Add(0, 0, 0, wxLEFT, FromDIP(20));
     sizer_scale_panel->Add(m_title_filament_loading, 0, wxALIGN_CENTER, 0);
@@ -1963,10 +2111,8 @@ wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
     m_scale_panel->Fit();
     m_scale_panel->Hide();
 
-
     m_title_filament_loading->Bind(wxEVT_LEFT_DOWN, &StatusBasePanel::expand_filament_loading, this);
     m_scale_panel->Bind(wxEVT_LEFT_DOWN, &StatusBasePanel::expand_filament_loading, this);
-
 
     auto sizer_box = new wxBoxSizer(wxVERTICAL);
 
@@ -1984,8 +2130,6 @@ wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
 
     m_filament_step = new FilamentLoad(m_filament_load_box, wxID_ANY);
     m_filament_step->SetDoubleBuffered(true);
-    m_filament_step->set_min_size(wxSize(wxSize(FromDIP(300), FromDIP(215))));
-    m_filament_step->set_max_size(wxSize(wxSize(FromDIP(300), FromDIP(215))));
     m_filament_step->SetBackgroundColour(*wxWHITE);
 
     m_filament_load_img = new wxStaticBitmap(m_filament_load_box, wxID_ANY, wxNullBitmap);
@@ -1994,7 +2138,7 @@ wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
     wxBoxSizer *steps_sizer = new wxBoxSizer(wxHORIZONTAL);
     steps_sizer->Add(m_filament_step, 0, wxALIGN_LEFT, FromDIP(20));
     steps_sizer->Add(m_filament_load_img, 0, wxALIGN_TOP, FromDIP(30));
-    steps_sizer->AddSpacer(FromDIP(50));
+    steps_sizer->AddStretchSpacer();
 
     StateColor btn_bd_white(std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
     StateColor btn_text_white(std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
@@ -2002,34 +2146,50 @@ wxBoxSizer* StatusBasePanel::create_filament_group(wxWindow* parent)
                             std::pair<wxColour, int>(AMS_CONTROL_DEF_BLOCK_BK_COLOUR, StateColor::Hovered),
                             std::pair<wxColour, int>(AMS_CONTROL_WHITE_COLOUR, StateColor::Normal));
 
+    wxBoxSizer* fila_change_sizer = new wxBoxSizer(wxHORIZONTAL);
+
     m_button_retry = new Button(m_filament_load_box, _L("Retry"));
     m_button_retry->SetFont(Label::Body_13);
     m_button_retry->SetBorderColor(btn_bd_white);
     m_button_retry->SetTextColor(btn_text_white);
     m_button_retry->SetMinSize(wxSize(FromDIP(80), FromDIP(31)));
     m_button_retry->SetBackgroundColor(btn_bg_white);
-    //m_button_retry->Hide();
+    // m_button_retry->Hide();
 
     m_button_retry->Bind(wxEVT_BUTTON, [this](wxCommandEvent &e) {
         BOOST_LOG_TRIVIAL(info) << "on_ams_retry";
         if (obj) { obj->command_ams_control("resume"); }
     });
 
+    m_fila_change_abort = new Button(m_filament_load_box, _L("Stop"));
+    m_fila_change_abort->SetFont(Label::Body_13);
+    m_fila_change_abort->SetBorderColor(btn_bd_white);
+    m_fila_change_abort->SetTextColor(btn_text_white);
+    m_fila_change_abort->SetMinSize(wxSize(FromDIP(80), FromDIP(31)));
+    m_fila_change_abort->SetBackgroundColor(btn_bg_white);
+    m_fila_change_abort->Hide();
 
-    sizer_box->Add(steps_sizer, 0, wxALIGN_CENTER | wxTOP, FromDIP(10));
+    m_fila_change_abort->Bind(wxEVT_BUTTON, [this](wxCommandEvent &e) {
+        BOOST_LOG_TRIVIAL(info) << "on_ams_abort";
+        if (obj) { obj->command_ams_control("abort"); }
+    });
+
+    fila_change_sizer->Add(m_button_retry, 0, wxRIGHT, FromDIP(7));
+    fila_change_sizer->Add(m_fila_change_abort, 0, wxLEFT, FromDIP(7));
+
+    sizer_box->Add(steps_sizer, 0, wxEXPAND | wxALIGN_LEFT | wxTOP, FromDIP(5));
+    sizer_box->Add(fila_change_sizer, 0, wxLEFT, FromDIP(28));
     sizer_box->Add(0, 0, 0, wxTOP, FromDIP(5));
-    sizer_box->Add(m_button_retry, 0, wxLEFT, FromDIP(28));
-    sizer_box->Add(0, 0, 0, wxTOP, FromDIP(10));
     m_filament_load_box->SetBackgroundColour(*wxWHITE);
     m_filament_load_box->Layout();
     m_filament_load_box->Fit();
     m_filament_load_box->Hide();
-    sizer->Add(m_scale_panel, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, 0);
+    sizer->Add(m_scale_panel, 0, wxALIGN_CENTER_HORIZONTAL | wxTOP, FromDIP(5));
     sizer->Add(m_filament_load_box, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, 0);
     return sizer;
 }
 
-void StatusBasePanel::expand_filament_loading(wxMouseEvent& e)
+void StatusBasePanel::expand_filament_loading(wxMouseEvent &e)
 {
     auto tag_show = false;
     if (m_filament_load_box->IsShown()) {
@@ -2040,36 +2200,27 @@ void StatusBasePanel::expand_filament_loading(wxMouseEvent& e)
         m_img_filament_loading->SetBitmap(create_scaled_bitmap("filament_load_expand", this, 24));
     }
 
-    if (obj)
-    {
+    if (obj) {
         static int load_img_size = 215;
-        if (obj->is_series_n())
-        {
-            m_filament_load_img->SetBitmap(create_scaled_bitmap("filament_load_n_series", this, load_img_size));
-        }
-        else if (obj->is_series_x())
-        {
-            m_filament_load_img->SetBitmap(create_scaled_bitmap("filament_load_x_series", this, load_img_size));
-        }
-        else if (obj->is_series_p())
-        {
-            m_filament_load_img->SetBitmap(create_scaled_bitmap("filament_load_p_series", this, load_img_size));
-        }
-        else if (obj->is_series_o())
-        {
-            if (obj->get_current_extruder().id == MAIN_NOZZLE_ID)
-            {
-                m_filament_load_img->SetBitmap(create_scaled_bitmap("filament_load_o_series_right", this, load_img_size));
-            }
-            else if (obj->get_current_extruder().id == DEPUTY_NOZZLE_ID)
-            {
-                m_filament_load_img->SetBitmap(create_scaled_bitmap("filament_load_o_series_left", this, load_img_size));
+        const auto &ext_system    = obj->GetExtderSystem();
+        int cur_ext_id = (ext_system && ext_system->GetTotalExtderCount() > 1) ? ext_system->GetCurrentExtderId() : 0;
+        bool has_nozzle_rack = obj->GetNozzleSystem()->GetNozzleRack()->IsSupported();
+        std::string img_name = DevPrinterConfigUtil::get_filament_load_img(obj->printer_type, cur_ext_id, has_nozzle_rack);
+
+        if (!img_name.empty()) {
+            try {
+                m_filament_load_img->SetBitmap(create_scaled_bitmap(img_name, this, load_img_size));
+            } catch (const std::exception& e) {
+                BOOST_LOG_TRIVIAL(error) << "Failed to load filament image: error";
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(error) << "Failed to load filament image: unknown error";
             }
         }
+        m_fila_change_abort->Show(obj->is_support_fila_change_abort || DevPrinterConfigUtil::support_ams_fila_change_abort(obj->printer_type));
     }
 
     m_filament_load_box->Show(tag_show);
-    ///m_button_retry->Show(tag_show);
+    /// m_button_retry->Show(tag_show);
     m_filament_step->Show(tag_show);
     Layout();
     Fit();
@@ -2085,9 +2236,10 @@ void StatusBasePanel::show_ams_group(bool show)
         m_ams_control->Fit();
         Layout();
         Fit();
-        wxGetApp().mainframe->m_monitor->get_status_panel()->Layout();
         wxGetApp().mainframe->m_monitor->Layout();
     }
+
+    if (show && m_ams_rack_switch->IsShown() && (m_ams_rack_switch->switch_left != true)) { return; }
 
     if (m_ams_control_box->IsShown() != show) {
         m_ams_control_box->Show(show);
@@ -2095,70 +2247,103 @@ void StatusBasePanel::show_ams_group(bool show)
         m_ams_control->Fit();
         Layout();
         Fit();
-        wxGetApp().mainframe->m_monitor->get_status_panel()->Layout();
         wxGetApp().mainframe->m_monitor->Layout();
     }
 }
 
 void StatusBasePanel::show_filament_load_group(bool show)
 {
-    if (m_show_filament_group != show ) {
-        if (!show) {
-            m_filament_load_box->Show(show);
-            m_img_filament_loading->SetBitmap(create_scaled_bitmap("filament_load_fold", this, 24));
-        }
+    if (m_scale_panel->IsShown() != show) {
         m_scale_panel->Show(show);
-        m_filament_step->SetupSteps(obj->get_current_extruder().ext_has_filament);
+        if (!show) {
+            m_img_filament_loading->SetBitmap(create_scaled_bitmap("filament_load_fold", this, 24));
+            m_img_filament_loading->Refresh();
+        }
 
-        m_show_filament_group = show;
+        // m_scale_panel control the display of m_filament_load_box
+        if (!show && m_filament_load_box->IsShown()) { m_filament_load_box->Show(false); }
+
+        auto cur_ext = obj->GetExtderSystem()->GetCurrentExtder();
+        m_filament_step->SetupSteps(obj, cur_ext ? cur_ext->HasFilamentInExt() : false);
+
         Layout();
         Fit();
+
         wxGetApp().mainframe->m_monitor->get_status_panel()->Layout();
         wxGetApp().mainframe->m_monitor->Layout();
     }
 }
 
-void StatusPanel::update_camera_state(MachineObject* obj)
+void StatusBasePanel::jump_to_Rack()
+{
+    if (obj && obj->GetNozzleRack()->IsSupported()) {
+        m_ams_rack_switch->updateState("right");
+        m_ams_control_box->Show(false);
+        m_panel_nozzle_rack->Show(true);
+        Layout();
+    }
+}
+
+void StatusBasePanel::on_ams_rack_switch(wxCommandEvent &e)
+{
+    if (!m_ams_control_box->IsShown() && e.GetInt() == 1) {
+        m_ams_control_box->Show(e.GetInt() == 1);
+        m_panel_nozzle_rack->Show(e.GetInt() == 0);
+        Layout();
+    } else if (!m_panel_nozzle_rack->IsShown() && e.GetInt() == 0) {
+        m_ams_control_box->Show(e.GetInt() == 1);
+        m_panel_nozzle_rack->Show(e.GetInt() == 0);
+        Layout();
+    }
+
+    e.Skip();
+}
+
+void StatusPanel::update_camera_state(MachineObject *obj)
 {
     if (!obj) return;
 
-    //sdcard
-    if (m_last_sdcard != (int)obj->get_sdcard_state()) {
-        if (obj->get_sdcard_state() == MachineObject::SdcardState::NO_SDCARD) {
+    // sdcard
+    auto sdcard_state = obj->GetStorage()->get_sdcard_state();
+    if (m_last_sdcard != sdcard_state) {
+        if (sdcard_state == DevStorage::NO_SDCARD) {
             m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_no.bmp());
             m_bitmap_sdcard_img->SetToolTip(_L("No Storage"));
-        } else if (obj->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_NORMAL) {
+        } else if (sdcard_state == DevStorage::HAS_SDCARD_NORMAL) {
             m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_normal.bmp());
             m_bitmap_sdcard_img->SetToolTip(_L("Storage"));
-        } else if (obj->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_ABNORMAL) {
+        } else if (sdcard_state == DevStorage::HAS_SDCARD_ABNORMAL) {
             m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_abnormal.bmp());
             m_bitmap_sdcard_img->SetToolTip(_L("Storage Abnormal"));
         } else {
             m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_normal.bmp());
             m_bitmap_sdcard_img->SetToolTip(_L("Storage"));
         }
-        m_last_sdcard = (int)obj->get_sdcard_state();
+        m_last_sdcard = sdcard_state;
+        m_panel_monitoring_title->Layout();
     }
 
-    //recording
+    // recording
     if (m_last_recording != (obj->is_recording() ? 1 : 0)) {
         if (obj->is_recording()) {
             m_bitmap_recording_img->SetBitmap(m_bitmap_recording_on.bmp());
-        }
-        else {
+        } else {
             m_bitmap_recording_img->SetBitmap(m_bitmap_recording_off.bmp());
         }
         m_last_recording = obj->is_recording() ? 1 : 0;
     }
-    if (!m_bitmap_recording_img->IsShown())
+
+    if (!m_bitmap_recording_img->IsShown()) {
         m_bitmap_recording_img->Show();
+        m_panel_monitoring_title->Layout();
+    }
 
     /*if (m_bitmap_recording_img->IsShown())
         m_bitmap_recording_img->Hide();*/
 
-    //timelapse
+    // timelapse
     if (obj->is_support_timelapse) {
-        if (m_last_timelapse != (obj->is_timelapse() ? 1: 0)) {
+        if (m_last_timelapse != (obj->is_timelapse() ? 1 : 0)) {
             if (obj->is_timelapse()) {
                 m_bitmap_timelapse_img->SetBitmap(m_bitmap_timelapse_on.bmp());
             } else {
@@ -2166,16 +2351,21 @@ void StatusPanel::update_camera_state(MachineObject* obj)
             }
             m_last_timelapse = obj->is_timelapse() ? 1 : 0;
         }
-        if (!m_bitmap_timelapse_img->IsShown())
+
+        if (!m_bitmap_timelapse_img->IsShown()) {
             m_bitmap_timelapse_img->Show();
+            m_panel_monitoring_title->Layout();
+        }
     } else {
-        if (m_bitmap_timelapse_img->IsShown())
+        if (m_bitmap_timelapse_img->IsShown()) {
             m_bitmap_timelapse_img->Hide();
+            m_panel_monitoring_title->Layout();
+        }
     }
 
-    //vcamera
+    // vcamera
     if (obj->virtual_camera) {
-        if (m_last_vcamera != (m_media_play_ctrl->IsStreaming() ? 1: 0)) {
+        if (m_last_vcamera != (m_media_play_ctrl->IsStreaming() ? 1 : 0)) {
             if (m_media_play_ctrl->IsStreaming()) {
                 m_bitmap_vcamera_img->SetBitmap(m_bitmap_vcamera_on.bmp());
             } else {
@@ -2183,20 +2373,23 @@ void StatusPanel::update_camera_state(MachineObject* obj)
             }
             m_last_vcamera = m_media_play_ctrl->IsStreaming() ? 1 : 0;
         }
-        if (!m_bitmap_vcamera_img->IsShown())
+
+        if (!m_bitmap_vcamera_img->IsShown()) {
             m_bitmap_vcamera_img->Show();
+            m_panel_monitoring_title->Layout();
+        }
     } else {
-        if (m_bitmap_vcamera_img->IsShown())
+        if (m_bitmap_vcamera_img->IsShown()) {
             m_bitmap_vcamera_img->Hide();
+            m_panel_monitoring_title->Layout();
+        }
     }
 
-    //camera setting
+    // camera setting
     if (m_camera_popup && m_camera_popup->IsShown()) {
         bool show_vcamera = m_media_play_ctrl->IsStreaming();
         m_camera_popup->update(show_vcamera);
     }
-
-    m_panel_monitoring_title->Layout();
 }
 
 StatusPanel::StatusPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, const wxSize &size, long style, const wxString &name)
@@ -2210,34 +2403,34 @@ StatusPanel::StatusPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, co
     m_buttons.push_back(m_bpButton_e_10);
     m_buttons.push_back(m_bpButton_e_down_10);
 
-    obj = nullptr;
-    m_score_data         = new ScoreData;
+    obj                     = nullptr;
+    m_score_data            = new ScoreData;
     m_score_data->rating_id = -1;
     /* set default values */
     m_switch_lamp->SetValue(false);
     /*m_switch_printing_fan->SetValue(false);
     m_switch_nozzle_fan->SetValue(false);
     m_switch_cham_fan->SetValue(false);*/
-    //m_switch_fan->SetValue(false);
+    // m_switch_fan->SetValue(false);
 
     /* set default enable state */
+    m_project_task_panel->enable_partskip_button(nullptr, false);
     m_project_task_panel->enable_pause_resume_button(false, "resume_disable");
     m_project_task_panel->enable_abort_button(false);
-
 
     Bind(wxEVT_WEBREQUEST_STATE, &StatusPanel::on_webrequest_state, this);
 
     Bind(wxCUSTOMEVT_SET_TEMP_FINISH, [this](wxCommandEvent e) {
-        int  id   = e.GetInt();
+        int id = e.GetInt();
         if (id == m_tempCtrl_bed->GetType()) {
             on_set_bed_temp();
         } else if (id == m_tempCtrl_nozzle->GetType()) {
-            if (e.GetString() == wxString::Format("%d", MAIN_NOZZLE_ID)) {
-                on_set_nozzle_temp(MAIN_NOZZLE_ID);
-            } else if (e.GetString() == wxString::Format("%d", DEPUTY_NOZZLE_ID)) {
-                on_set_nozzle_temp(DEPUTY_NOZZLE_ID);
+            if (e.GetString() == wxString::Format("%d", MAIN_EXTRUDER_ID)) {
+                on_set_nozzle_temp(MAIN_EXTRUDER_ID);
+            } else if (e.GetString() == wxString::Format("%d", DEPUTY_EXTRUDER_ID)) {
+                on_set_nozzle_temp(DEPUTY_EXTRUDER_ID);
             } else {
-                on_set_nozzle_temp(UNIQUE_NOZZLE_ID);//there is only one nozzle
+                on_set_nozzle_temp(UNIQUE_EXTRUDER_ID); // there is only one nozzle
             }
         } else if (id == m_tempCtrl_chamber->GetType()) {
             if (!m_tempCtrl_chamber->IsOnChanging()) {
@@ -2248,9 +2441,9 @@ StatusPanel::StatusPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, co
         }
     });
 
-
     // Connect Events
     m_project_task_panel->get_bitmap_thumbnail()->Connect(wxEVT_LEFT_DOWN, wxMouseEventHandler(StatusPanel::refresh_thumbnail_webrequest), NULL, this);
+    m_project_task_panel->get_partskip_button()->Connect(wxEVT_LEFT_DOWN, wxCommandEventHandler(StatusPanel::on_subtask_partskip), NULL, this);
     m_project_task_panel->get_pause_resume_button()->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_subtask_pause_resume), NULL, this);
     m_project_task_panel->get_abort_button()->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_subtask_abort), NULL, this);
     m_project_task_panel->get_market_scoring_button()->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_market_scoring), NULL, this);
@@ -2268,13 +2461,13 @@ StatusPanel::StatusPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, co
     m_tempCtrl_chamber->Connect(wxEVT_KILL_FOCUS, wxFocusEventHandler(StatusPanel::on_cham_temp_kill_focus), NULL, this);
     m_tempCtrl_chamber->Connect(wxEVT_SET_FOCUS, wxFocusEventHandler(StatusPanel::on_cham_temp_set_focus), NULL, this);
     m_switch_lamp->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_lamp_switch), NULL, this);
-    //m_switch_nozzle_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this); // TODO
-    //m_switch_printing_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
-    //m_switch_cham_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_nozzle_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this); // TODO
+    // m_switch_printing_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_cham_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
 
     m_switch_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this); // TODO
-    //m_switch_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
-    //m_switch_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_fan->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
 
     m_bpButton_xy->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_axis_ctrl_xy), NULL, this); // TODO
     m_bpButton_z_10->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_axis_ctrl_z_up_10), NULL, this);
@@ -2295,17 +2488,19 @@ StatusPanel::StatusPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, co
     Bind(EVT_AMS_ON_SELECTED, &StatusPanel::on_ams_selected, this);
     Bind(EVT_AMS_ON_FILAMENT_EDIT, &StatusPanel::on_filament_edit, this);
     Bind(EVT_VAMS_ON_FILAMENT_EDIT, &StatusPanel::on_ext_spool_edit, this);
-    //Bind(EVT_VAMS_ON_FILAMENT_EDIT, &StatusPanel::on_filament_edit, this);
+    // Bind(EVT_VAMS_ON_FILAMENT_EDIT, &StatusPanel::on_filament_edit, this);
     Bind(EVT_AMS_GUIDE_WIKI, &StatusPanel::on_ams_guide, this);
     Bind(EVT_AMS_RETRY, &StatusPanel::on_ams_retry, this);
     Bind(EVT_FAN_CHANGED, &StatusPanel::on_fan_changed, this);
-    Bind(EVT_SECONDARY_CHECK_DONE, &StatusPanel::on_print_error_done, this);
     Bind(EVT_SECONDARY_CHECK_RESUME, &StatusPanel::on_subtask_pause_resume, this);
-    Bind(EVT_ERROR_DIALOG_BTN_CLICKED, &StatusPanel::on_print_error_dlg_btn_clicked, this);
+    Bind(EVT_SECONDARY_CHECK_RETRY, [this](auto &e) {
+        if (m_ams_control) { m_ams_control->on_retry(); }
+    });
 
     m_switch_speed->Connect(wxEVT_LEFT_DOWN, wxCommandEventHandler(StatusPanel::on_switch_speed), NULL, this);
     m_calibration_btn->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_start_calibration), NULL, this);
     m_options_btn->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_print_options), NULL, this);
+    m_safety_btn->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_safety_options), NULL, this);
     m_parts_btn->Connect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_parts_options), NULL, this);
 }
 
@@ -2313,6 +2508,7 @@ StatusPanel::~StatusPanel()
 {
     // Disconnect Events
     m_project_task_panel->get_bitmap_thumbnail()->Disconnect(wxEVT_LEFT_DOWN, wxMouseEventHandler(StatusPanel::refresh_thumbnail_webrequest), NULL, this);
+    m_project_task_panel->get_partskip_button()->Disconnect(wxEVT_LEFT_DOWN, wxCommandEventHandler(StatusPanel::on_subtask_partskip), NULL, this);
     m_project_task_panel->get_pause_resume_button()->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_subtask_pause_resume), NULL, this);
     m_project_task_panel->get_abort_button()->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_subtask_abort), NULL, this);
     m_project_task_panel->get_market_scoring_button()->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_market_scoring), NULL, this);
@@ -2334,8 +2530,8 @@ StatusPanel::~StatusPanel()
     m_switch_printing_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
     m_switch_cham_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);*/
 
-    //m_switch_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
-    //m_switch_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
+    // m_switch_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
     m_switch_fan->Disconnect(wxEVT_COMMAND_TOGGLEBUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_nozzle_fan_switch), NULL, this);
 
     m_bpButton_xy->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_axis_ctrl_xy), NULL, this);
@@ -2349,24 +2545,17 @@ StatusPanel::~StatusPanel()
     m_switch_speed->Disconnect(wxEVT_LEFT_DOWN, wxCommandEventHandler(StatusPanel::on_switch_speed), NULL, this);
     m_calibration_btn->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_start_calibration), NULL, this);
     m_options_btn->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_print_options), NULL, this);
+    m_safety_btn->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_safety_options), NULL, this);
     m_parts_btn->Disconnect(wxEVT_COMMAND_BUTTON_CLICKED, wxCommandEventHandler(StatusPanel::on_show_parts_options), NULL, this);
 
     // remove warning dialogs
-    if (m_print_error_dlg != nullptr)
-        delete m_print_error_dlg;
+    if (abort_dlg != nullptr) delete abort_dlg;
 
-    if (abort_dlg != nullptr)
-        delete abort_dlg;
+    if (ctrl_e_hint_dlg != nullptr) delete ctrl_e_hint_dlg;
 
-    if (ctrl_e_hint_dlg != nullptr)
-        delete ctrl_e_hint_dlg;
+    if (sdcard_hint_dlg != nullptr) delete sdcard_hint_dlg;
 
-    if (sdcard_hint_dlg != nullptr)
-        delete sdcard_hint_dlg;
-
-    if (m_score_data != nullptr) {
-        delete m_score_data;
-    }
+    if (m_score_data != nullptr) { delete m_score_data; }
 }
 
 void StatusPanel::init_scaled_buttons()
@@ -2386,13 +2575,14 @@ void StatusPanel::init_scaled_buttons()
     m_bpButton_e_down_10->SetCornerRadius(FromDIP(12));
 }
 
-void StatusPanel::on_market_scoring(wxCommandEvent &event) {
+void StatusPanel::on_market_scoring(wxCommandEvent &event)
+{
     if (obj && obj->is_makeworld_subtask() && obj->rating_info && obj->rating_info->request_successful) { // model is mall model and has rating_id
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": on_market_scoring" ;
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": on_market_scoring";
         if (m_score_data && m_score_data->rating_id == obj->rating_info->rating_id) { // current score data for model is same as mall model
             if (m_score_data->star_count != m_project_task_panel->get_star_count()) m_score_data->star_count = m_project_task_panel->get_star_count();
             ScoreDialog m_score_dlg(this, m_score_data);
-            int ret = m_score_dlg.ShowModal();
+            int         ret = m_score_dlg.ShowModal();
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": old data";
 
             if (ret == wxID_OK) {
@@ -2409,7 +2599,7 @@ void StatusPanel::on_market_scoring(wxCommandEvent &event) {
             m_score_data = new ScoreData(m_score_dlg.get_score_data()); // when user do not submit score, store the data for next opening the score dialog
             m_project_task_panel->set_star_count(m_score_data->star_count);
         } else {
-            int star_count      = m_project_task_panel->get_star_count_dirty() ? m_project_task_panel->get_star_count() : obj->rating_info->start_count;
+            int         star_count    = m_project_task_panel->get_star_count_dirty() ? m_project_task_panel->get_star_count() : obj->rating_info->start_count;
             bool        success_print = obj->rating_info->success_printed;
             ScoreDialog m_score_dlg(this, obj->get_modeltask()->design_id, obj->get_modeltask()->model_id, obj->get_modeltask()->profile_id, obj->rating_info->rating_id,
                                     success_print, star_count);
@@ -2444,9 +2634,37 @@ void StatusPanel::on_market_scoring(wxCommandEvent &event) {
 void StatusPanel::on_market_retry(wxCommandEvent &event)
 {
     if (obj) {
-    obj->get_model_mall_result_need_retry = true;
+        obj->get_model_mall_result_need_retry = true;
     } else {
-        BOOST_LOG_TRIVIAL(info)<< __FUNCTION__ << "retury failed";
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "retury failed";
+    }
+}
+
+void StatusPanel::update_partskip_button(MachineObject *obj)
+{
+    if (!obj) return;
+
+    auto partskip_button = m_project_task_panel->get_partskip_button();
+    if (obj->is_support_partskip) {
+        partskip_button->Show();
+    } else {
+        partskip_button->Hide();
+    }
+    BOOST_LOG_TRIVIAL(info) << "part skip: is_support_partskip: " << obj->is_support_partskip;
+}
+
+void StatusPanel::on_subtask_partskip(wxCommandEvent &event)
+{
+    if (m_partskip_dlg == nullptr) { m_partskip_dlg = new PartSkipDialog(this->GetParent()); }
+
+    auto dm = GUI::wxGetApp().getDeviceManager();
+    m_partskip_dlg->InitSchedule(dm->get_selected_machine());
+    BOOST_LOG_TRIVIAL(info) << "part skip: initial part skip dialog.";
+    if (m_partskip_dlg->ShowModal() == wxID_OK) {
+        int cnt = m_partskip_dlg->GetAllSkippedPartsNum();
+        m_project_task_panel->set_part_skipped_count(cnt);
+        m_project_task_panel->set_part_skipped_dirty(5);
+        BOOST_LOG_TRIVIAL(info) << "part skip: prepare to filter printer dirty data.";
     }
 }
 
@@ -2454,19 +2672,12 @@ void StatusPanel::on_subtask_pause_resume(wxCommandEvent &event)
 {
     if (obj) {
         if (obj->can_resume()) {
-            BOOST_LOG_TRIVIAL(info) << "monitor: resume current print task dev_id =" << obj->dev_id;
+            BOOST_LOG_TRIVIAL(info) << "monitor: resume current print task dev_id =" << BBLCrossTalk::Crosstalk_DevId(obj->get_dev_id());
             obj->command_task_resume();
-        }
-        else {
-            BOOST_LOG_TRIVIAL(info) << "monitor: pause current print task dev_id =" << obj->dev_id;
+        } else {
+            BOOST_LOG_TRIVIAL(info) << "monitor: pause current print task dev_id =" << BBLCrossTalk::Crosstalk_DevId(obj->get_dev_id());
             obj->command_task_pause();
         }
-        if (m_print_error_dlg) {
-            m_print_error_dlg->on_hide();
-        }if (m_print_error_dlg_no_action) {
-            m_print_error_dlg_no_action->on_hide();
-        }
-
     }
 }
 
@@ -2476,7 +2687,7 @@ void StatusPanel::on_subtask_abort(wxCommandEvent &event)
         abort_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Cancel print"));
         abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent &e) {
             if (obj) {
-                BOOST_LOG_TRIVIAL(info) << "monitor: stop current print task dev_id =" << obj->dev_id;
+                BOOST_LOG_TRIVIAL(info) << "monitor: stop current print task dev_id =" << BBLCrossTalk::Crosstalk_DevId(obj->get_dev_id());
                 obj->command_task_abort();
             }
         });
@@ -2496,10 +2707,7 @@ void StatusPanel::on_subtask_abort(wxCommandEvent &event)
     abort_dlg->Raise();
 }
 
-void StatusPanel::error_info_reset()
-{
-    m_project_task_panel->error_info_reset();
-}
+void StatusPanel::error_info_reset() { m_project_task_panel->error_info_reset(); }
 
 void StatusPanel::on_print_error_clean(wxCommandEvent &event)
 {
@@ -2516,11 +2724,12 @@ void StatusPanel::on_webrequest_state(wxWebRequestEvent &evt)
     BOOST_LOG_TRIVIAL(trace) << "monitor: monitor_panel web request state = " << evt.GetState();
     switch (evt.GetState()) {
     case wxWebRequest::State_Completed: {
-        if (m_current_print_mode != PrintingTaskType::CALIBRATION ||(m_calib_mode == CalibMode::Calib_Flow_Rate && m_calib_method == CalibrationMethod::CALI_METHOD_MANUAL)) {
+        if (m_current_print_mode != PrintingTaskType::CALIBRATION || (m_calib_mode == CalibMode::Calib_Flow_Rate && m_calib_method == CalibrationMethod::CALI_METHOD_MANUAL)) {
             wxImage img(*evt.GetResponse().GetStream());
             img_list.insert(std::make_pair(m_request_url, img));
-            wxImage resize_img = img.Scale(m_project_task_panel->get_bitmap_thumbnail()->GetSize().x, m_project_task_panel->get_bitmap_thumbnail()->GetSize().y, wxIMAGE_QUALITY_HIGH);
-            m_project_task_panel->set_thumbnail_img(resize_img);
+            wxImage resize_img = img.Scale(m_project_task_panel->get_bitmap_thumbnail()->GetSize().x, m_project_task_panel->get_bitmap_thumbnail()->GetSize().y,
+                                           wxIMAGE_QUALITY_HIGH);
+            m_project_task_panel->set_thumbnail_img(resize_img, "");
             m_project_task_panel->set_brightness_value(get_brightness_value(resize_img));
         }
         if (obj) {
@@ -2534,7 +2743,7 @@ void StatusPanel::on_webrequest_state(wxWebRequestEvent &evt)
     case wxWebRequest::State_Failed:
     case wxWebRequest::State_Cancelled:
     case wxWebRequest::State_Unauthorized: {
-        m_project_task_panel->set_thumbnail_img(m_thumbnail_brokenimg.bmp());
+        m_project_task_panel->set_thumbnail_img(m_thumbnail_brokenimg.bmp(), m_thumbnail_brokenimg.name());
         m_project_task_panel->set_plate_index(-1);
         task_thumbnail_state = ThumbnailState::BROKEN_IMG;
         break;
@@ -2545,7 +2754,7 @@ void StatusPanel::on_webrequest_state(wxWebRequestEvent &evt)
     }
 }
 
-void StatusPanel::refresh_thumbnail_webrequest(wxMouseEvent& event)
+void StatusPanel::refresh_thumbnail_webrequest(wxMouseEvent &event)
 {
     if (!obj) return;
     if (task_thumbnail_state != ThumbnailState::BROKEN_IMG) return;
@@ -2554,27 +2763,21 @@ void StatusPanel::refresh_thumbnail_webrequest(wxMouseEvent& event)
         m_request_url = wxString(obj->slice_info->thumbnail_url);
         if (!m_request_url.IsEmpty()) {
             web_request = wxWebSession::GetDefault().CreateRequest(this, m_request_url);
-            BOOST_LOG_TRIVIAL(trace) << "monitor: create new webrequest, state = " << web_request.GetState() << ", url = " << m_request_url;
-            if (web_request.GetState() == wxWebRequest::State_Idle)
-                web_request.Start();
-            BOOST_LOG_TRIVIAL(trace) << "monitor: start new webrequest, state = " << web_request.GetState() << ", url = " << m_request_url;
+            BOOST_LOG_TRIVIAL(trace) << "monitor: create new webrequest, state = " << web_request.GetState();
+            if (web_request.GetState() == wxWebRequest::State_Idle) web_request.Start();
+            BOOST_LOG_TRIVIAL(trace) << "monitor: start new webrequest, state = " << web_request.GetState();
         }
     }
 }
 
-
-bool StatusPanel::is_task_changed(MachineObject* obj)
+bool StatusPanel::is_task_changed(MachineObject *obj)
 {
-    if (!obj)
-        return false;
+    if (!obj) return false;
 
-    if (last_subtask != obj->subtask_
-        || last_profile_id != obj->profile_id_
-        || last_task_id != obj->task_id_
-        ) {
-        last_subtask = obj->subtask_;
-        last_profile_id = obj->profile_id_;
-        last_task_id = obj->task_id_;
+    if (last_subtask != obj->subtask_ || last_profile_id != obj->profile_id_ || last_task_id != obj->task_id_) {
+        last_subtask            = obj->subtask_;
+        last_profile_id         = obj->profile_id_;
+        last_task_id            = obj->task_id_;
         request_model_info_flag = false;
         m_project_task_panel->set_star_count_dirty(false);
         return true;
@@ -2584,15 +2787,14 @@ bool StatusPanel::is_task_changed(MachineObject* obj)
 
 void StatusPanel::update(MachineObject *obj)
 {
-    if (!obj || !obj->is_info_ready())
-    {
+    if (!obj || !obj->is_info_ready()) {
         m_nozzle_btn_panel->Disable();
         return;
     }
 
-    //m_project_task_panel->Freeze();
+    // m_project_task_panel->Freeze();
     update_subtask(obj);
-    //m_project_task_panel->Thaw();
+    // m_project_task_panel->Thaw();
 
 #if !BBL_RELEASE_TO_PUBLIC
     auto delay1 = std::chrono::duration_cast<std::chrono::milliseconds>(obj->last_utc_time - std::chrono::system_clock::now()).count();
@@ -2603,11 +2805,23 @@ void StatusPanel::update(MachineObject *obj)
     m_bmToggleBtn_timelapse->SetValue(obj->is_tunnel_mqtt);
 #endif
 
+#if !BBL_RELEASE_TO_PUBLIC
+    if (obj->HasRecentCloudMessage() && obj->HasRecentLanMessage()) m_mqtt_source->SetLabel("Cloud+Lan");
+    else if (obj->HasRecentCloudMessage()) m_mqtt_source->SetLabel("Cloud");
+    else if (obj->HasRecentLanMessage()) m_mqtt_source->SetLabel("Lan");
+    else m_mqtt_source->SetLabel("None");
+    m_mqtt_source->Show();
+#endif
+
     //m_machine_ctrl_panel->Freeze();
-    if (obj->is_in_printing() && !obj->can_resume())
+    if (obj->is_in_printing() && !obj->can_resume()) {
         show_printing_status(false, true);
-    else
+    } else {
         show_printing_status();
+    }
+
+    /*STUDIO-12573*/
+    if (!obj->GetInfo()->IsFdmMode()) { m_switch_lamp->Enable(false); }
 
     update_temp_ctrl(obj);
     update_misc_ctrl(obj);
@@ -2615,9 +2829,11 @@ void StatusPanel::update(MachineObject *obj)
     update_ams(obj);
     update_cali(obj);
 
+    update_rack(obj);
+
     if (obj) {
-        //nozzle ui
-        //m_button_left_of_extruder->SetSelected();
+        // nozzle ui
+        // m_button_left_of_extruder->SetSelected();
 
         // update extrusion calibration
         if (m_extrusion_cali_dlg) {
@@ -2631,12 +2847,13 @@ void StatusPanel::update(MachineObject *obj)
             calibration_dlg->update_cali(obj);
         }
 
+        std::string current_printer_type = obj->printer_type;
+        bool        supports_safety      = DevPrinterConfigUtil::support_safety_options(current_printer_type);
 
+        DevConfig *config = obj->GetConfig();
 
-        if (obj->is_support_first_layer_inspect
-            || obj->is_support_ai_monitoring
-            || obj->is_support_build_plate_marker_detect
-            || obj->is_support_auto_recovery_step_loss) {
+        if (config->SupportFirstLayerInspect() || config->SupportAIMonitor() || obj->GetPrintOptions()->GetDetectionOption(PrintOptionEnum::Buildplate_Mark_Detection)->is_support_detect ||
+            obj->GetPrintOptions()->GetDetectionOption(PrintOptionEnum::Auto_Recovery_Detection)->is_support_detect) {
             m_options_btn->Show();
             if (print_options_dlg) {
                 print_options_dlg->update_machine_obj(obj);
@@ -2645,23 +2862,35 @@ void StatusPanel::update(MachineObject *obj)
         } else {
             m_options_btn->Hide();
         }
+
+        if (obj->support_door_open_check()) {
+            if (supports_safety) {
+                m_safety_btn->Show();
+                if (safety_options_dlg) {
+                    safety_options_dlg->update_machine_obj(obj);
+                    safety_options_dlg->update_options(obj);
+                }
+            } else {
+                m_safety_btn->Hide();
+            }
+        } else {
+            m_safety_btn->Hide();
+        }
+
         m_parts_btn->Show();
 
-        if (!obj->dev_connection_type.empty()) {
-            auto iter_connect_type = m_print_connect_types.find(obj->dev_id);
+        if (m_panel_control_title) { m_panel_control_title->Layout(); }
+
+        if (!obj->connection_type().empty()) {
+            auto iter_connect_type = m_print_connect_types.find(obj->get_dev_id());
             if (iter_connect_type != m_print_connect_types.end()) {
-                if (iter_connect_type->second != obj->dev_connection_type) {
+                if (iter_connect_type->second != obj->connection_type()) {
+                    if (iter_connect_type->second == "lan" && obj->connection_type() == "cloud") { m_print_connect_types[obj->get_dev_id()] = obj->connection_type(); }
 
-                    if (iter_connect_type->second == "lan" && obj->dev_connection_type == "cloud") {
-                        m_print_connect_types[obj->dev_id] = obj->dev_connection_type;
-                    }
-
-                    if (iter_connect_type->second == "cloud" && obj->dev_connection_type == "lan") {
-                        m_print_connect_types[obj->dev_id] = obj->dev_connection_type;
-                    }
+                    if (iter_connect_type->second == "cloud" && obj->connection_type() == "lan") { m_print_connect_types[obj->get_dev_id()] = obj->connection_type(); }
                 }
             }
-             m_print_connect_types[obj->dev_id] = obj->dev_connection_type;
+            m_print_connect_types[obj->get_dev_id()] = obj->connection_type();
         }
 
         update_error_message();
@@ -2669,118 +2898,47 @@ void StatusPanel::update(MachineObject *obj)
 
     update_camera_state(obj);
 
-    //m_machine_ctrl_panel->Thaw();
+    // m_machine_ctrl_panel->Thaw();
+    Layout();
 }
 
-void StatusPanel::show_recenter_dialog() {
-    RecenterDialog dlg(this);
-    if (dlg.ShowModal() == wxID_OK)
-        obj->command_go_home();
-}
-
-void StatusPanel::show_error_message(MachineObject *obj, bool is_exist, wxString msg, std::string print_error_str, wxString image_url, std::vector<int> used_button)
+void StatusPanel::show_recenter_dialog()
 {
-    const std::string &dev_id = obj ? obj->dev_id : string();
-
-    if (is_exist && msg.IsEmpty()) {
-        error_info_reset();
-    } else {
-        if (msg.IsEmpty()) { msg = _L("Unknown error."); }
-        m_project_task_panel->show_error_msg(msg);
-
-        if (!used_button.empty()) {
-            BOOST_LOG_TRIVIAL(info) << "show print error! error_msg = " << msg;
-            if (m_print_error_dlg != nullptr) {
-                delete m_print_error_dlg;
-                m_print_error_dlg = nullptr;
-            }
-
-            m_print_error_dlg = new PrintErrorDialog(this->GetParent(), wxID_ANY, _L("Error"));
-            m_print_error_dlg->update_title_style(_L("Error"), used_button, this);
-            m_print_error_dlg->update_text_image(msg, print_error_str, image_url);
-            m_print_error_dlg->on_show();
-        }
-        else {
-            //old error code dialog
-            auto it_retry = std::find(message_containing_retry.begin(), message_containing_retry.end(), print_error_str);
-            auto it_done = std::find(message_containing_done.begin(), message_containing_done.end(), print_error_str);
-            auto it_resume = std::find(message_containing_resume.begin(), message_containing_resume.end(), print_error_str);
-
-            BOOST_LOG_TRIVIAL(info) << "show print error! error_msg = " << msg;
-
-            wxDateTime now = wxDateTime::Now();
-            wxString show_time = now.Format("%H%M%d");
-            wxString error_code_msg = wxString::Format("%S\n[%S %S]", msg, print_error_str, show_time);
-
-            if (m_print_error_dlg_no_action != nullptr) {
-                delete m_print_error_dlg_no_action;
-                m_print_error_dlg_no_action = nullptr;
-            }
-
-            m_print_error_dlg_no_action = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Warning"), SecondaryCheckDialog::ButtonStyle::ONLY_CONFIRM);
-            if (it_done != message_containing_done.end() && it_retry != message_containing_retry.end()) {
-                m_print_error_dlg_no_action->update_title_style(_L("Warning"), SecondaryCheckDialog::ButtonStyle::DONE_AND_RETRY, this);
-            }
-            else if (it_done != message_containing_done.end()) {
-                m_print_error_dlg_no_action->update_title_style(_L("Warning"), SecondaryCheckDialog::ButtonStyle::CONFIRM_AND_DONE, this);
-            }
-            else if (it_retry != message_containing_retry.end()) {
-                m_print_error_dlg_no_action->update_title_style(_L("Warning"), SecondaryCheckDialog::ButtonStyle::CONFIRM_AND_RETRY, this);
-            }
-            else if (it_resume != message_containing_resume.end()) {
-                m_print_error_dlg_no_action->update_title_style(_L("Warning"), SecondaryCheckDialog::ButtonStyle::CONFIRM_AND_RESUME, this);
-            }
-            else {
-                m_print_error_dlg_no_action->update_title_style(_L("Warning"), SecondaryCheckDialog::ButtonStyle::ONLY_CONFIRM, this);
-            }
-            m_print_error_dlg_no_action->update_text(error_code_msg);
-            m_print_error_dlg_no_action->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this, dev_id](wxCommandEvent &e) {
-                MachineObject *the_obj = wxGetApp().getDeviceManager()->get_my_machine(dev_id);
-                if (the_obj) { the_obj->command_clean_print_error(the_obj->subtask_id_, the_obj->print_error); }
-            });
-
-            m_print_error_dlg_no_action->Bind(EVT_SECONDARY_CHECK_RETRY, [this](wxCommandEvent& e) {
-                if (m_ams_control) {
-                    m_ams_control->on_retry();
-                }
-                });
-
-            m_print_error_dlg_no_action->on_show();
-        }
-        wxGetApp().mainframe->RequestUserAttention(wxUSER_ATTENTION_ERROR);
+    RecenterDialog dlg(this);
+    if (dlg.ShowModal() == wxID_OK) {
+        if (obj) { obj->GetAxis()->Ctrl_GoHome(); }
     }
 }
 
 void StatusPanel::update_error_message()
 {
+    if (!obj) return;
+
+    static int last_error = -1;
+
     if (obj->print_error <= 0) {
-        before_error_code = obj->print_error;
-        show_error_message(obj, true, wxEmptyString);
-        return;
-    } else if (before_error_code != obj->print_error && obj->print_error != skip_print_error) {
-        before_error_code = obj->print_error;
-
-        if (wxGetApp().get_hms_query()) {
-            char buf[32];
-            ::sprintf(buf, "%08X", obj->print_error);
-            std::string print_error_str = std::string(buf);
-            if (print_error_str.size() > 4) { print_error_str.insert(4, "-"); }
-
-            wxString error_msg = wxGetApp().get_hms_query()->query_print_error_msg(obj, obj->print_error);
-            if (wxGetApp().get_hms_query()->is_internal_error(obj, obj->print_error))
-            {
-                return;
-            }
-
-            std::vector<int> used_button;
-            wxString error_image_url = wxGetApp().get_hms_query()->query_print_image_action(obj, obj->print_error, used_button);
-            // special case
-            if (print_error_str == "0300-8003" || print_error_str == "0300-8002" || print_error_str == "0300-800A") {
-                used_button.emplace_back(PrintErrorDialog::PrintErrorButton::JUMP_TO_LIVEVIEW);
-            }
-            show_error_message(obj, !error_msg.empty(), error_msg, print_error_str, error_image_url, used_button);
+        error_info_reset();
+        if (m_print_error_dlg) {
+            delete m_print_error_dlg;
+            m_print_error_dlg = nullptr;
         }
+    } else if (obj->print_error != last_error) {
+        /* clear old dialog */
+        if (m_print_error_dlg) {
+            delete m_print_error_dlg;
+            m_print_error_dlg = nullptr;
+        }
+
+        /* show device error message*/
+        m_print_error_dlg  = new DeviceErrorDialog(obj, this);
+        wxString error_msg = m_print_error_dlg->show_error_code(obj->print_error);
+        BOOST_LOG_TRIVIAL(info) << "print error: device error code = " << obj->print_error;
+
+        /* show error message on task panel */
+        if (!error_msg.IsEmpty()) { m_project_task_panel->show_error_msg(error_msg); }
     }
+
+    last_error = obj->print_error;
 }
 
 void StatusPanel::show_printing_status(bool ctrl_area, bool temp_area)
@@ -2794,10 +2952,10 @@ void StatusPanel::show_printing_status(bool ctrl_area, bool temp_area)
         m_bpButton_e_10->Enable(false);
         m_bpButton_e_down_10->Enable(false);
 
-		m_bpButton_z_10->SetIcon("monitor_bed_up_disable");
-		m_bpButton_z_1->SetIcon("monitor_bed_up_disable");
-		m_bpButton_z_down_1->SetIcon("monitor_bed_down_disable");
-		m_bpButton_z_down_10->SetIcon("monitor_bed_down_disable");
+        m_bpButton_z_10->SetIcon("monitor_bed_up_disable");
+        m_bpButton_z_1->SetIcon("monitor_bed_up_disable");
+        m_bpButton_z_down_1->SetIcon("monitor_bed_down_disable");
+        m_bpButton_z_down_10->SetIcon("monitor_bed_down_disable");
         m_bpButton_e_10->SetIcon("monitor_extruder_up_disable");
         m_bpButton_e_down_10->SetIcon("monitor_extrduer_down_disable");
 
@@ -2812,7 +2970,7 @@ void StatusPanel::show_printing_status(bool ctrl_area, bool temp_area)
         m_bpButton_e_10->Enable();
         m_bpButton_e_down_10->Enable();
 
-	    m_bpButton_z_10->SetIcon("monitor_bed_up");
+        m_bpButton_z_10->SetIcon("monitor_bed_up");
         m_bpButton_z_1->SetIcon("monitor_bed_up");
         m_bpButton_z_down_1->SetIcon("monitor_bed_down");
         m_bpButton_z_down_10->SetIcon("monitor_bed_down");
@@ -2854,12 +3012,13 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
 {
     if (!obj) return;
 
-    m_tempCtrl_bed->SetCurrTemp((int) obj->bed_temp);
+    DevBed *bed             = obj->GetBed();
+    int     bed_cur_temp    = bed->GetBedTemp();
+    int     bed_target_temp = bed->GetBedTempTarget();
+    m_tempCtrl_bed->SetCurrTemp((int) bed_cur_temp);
 
     auto limit = obj->get_bed_temperature_limit();
-    if (obj->bed_temp_range.size() > 1) {
-        limit = obj->bed_temp_range[1];
-    }
+    if (obj->bed_temp_range.size() > 1) { limit = obj->bed_temp_range[1]; }
     m_tempCtrl_bed->SetMaxTemp(limit);
 
     if (obj->nozzle_temp_range.size() >= 2) {
@@ -2874,112 +3033,103 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     if (m_temp_bed_timeout > 0) {
         m_temp_bed_timeout--;
     } else {
-        if (!bed_temp_input) { m_tempCtrl_bed->SetTagTemp((int) obj->bed_temp_target); }
+        if (!bed_temp_input) { m_tempCtrl_bed->SetTagTemp((int) bed_target_temp); }
     }
 
-    if ((obj->bed_temp_target - obj->bed_temp) >= TEMP_THRESHOLD_VAL) {
+    if ((bed_target_temp - bed_cur_temp) >= TEMP_THRESHOLD_VAL) {
         m_tempCtrl_bed->SetIconActive();
     } else {
         m_tempCtrl_bed->SetIconNormal();
     }
 
     bool to_update_layout = false;
-    int nozzle_num = obj->m_extder_data.total_extder_count;
-    if (nozzle_num == 1 && obj->m_extder_data.extders.size() > MAIN_NOZZLE_ID)
-    {
+    int  nozzle_num       = obj->GetExtderSystem()->GetTotalExtderCount();
+    if (nozzle_num == 1) {
+        m_tempCtrl_nozzle->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(MAIN_EXTRUDER_ID));
         m_tempCtrl_nozzle->SetCurrType(TEMP_OF_NORMAL_TYPE);
-        m_tempCtrl_nozzle->SetCurrTemp((int)obj->m_extder_data.extders[MAIN_NOZZLE_ID].temp);
-        if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON)
-        {
-            to_update_layout = true;
-            m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON);
-        }
 
         m_tempCtrl_nozzle_deputy->SetCurrType(TEMP_OF_NORMAL_TYPE);
         m_tempCtrl_nozzle_deputy->SetLabel(TEMP_BLANK_STR);
         m_tempCtrl_nozzle_deputy->Hide();
-    }
-    else if (nozzle_num == 2 && obj->m_extder_data.extders.size() > 1)
-    {
+
+        if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON) {
+            to_update_layout = true;
+            m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON);
+        }
+    } else if (nozzle_num == 2) {
         m_tempCtrl_nozzle->SetCurrType(TEMP_OF_MAIN_NOZZLE_TYPE);
+        m_tempCtrl_nozzle->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(MAIN_EXTRUDER_ID));
         m_tempCtrl_nozzle->Show();
-        m_tempCtrl_nozzle->SetCurrTemp((int)obj->m_extder_data.extders[MAIN_NOZZLE_ID].temp);
-        if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON)
-        {
+
+        m_tempCtrl_nozzle_deputy->SetCurrType(TEMP_OF_DEPUTY_NOZZLE_TYPE);
+        m_tempCtrl_nozzle_deputy->SetCurrTemp(obj->GetExtderSystem()->GetNozzleTempCurrent(DEPUTY_EXTRUDER_ID));
+        m_tempCtrl_nozzle_deputy->Show();
+
+        if (m_tempCtrl_nozzle->GetMinSize() != TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON) {
             to_update_layout = true;
             m_tempCtrl_nozzle->SetMinSize(TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON);
         }
-
-        m_tempCtrl_nozzle_deputy->SetCurrType(TEMP_OF_DEPUTY_NOZZLE_TYPE);
-        m_tempCtrl_nozzle_deputy->Show();
-        m_tempCtrl_nozzle_deputy->SetCurrTemp((int)obj->m_extder_data.extders[DEPUTY_NOZZLE_ID].temp);
     }
 
     if (m_temp_nozzle_timeout > 0) {
         m_temp_nozzle_timeout--;
     } else {
         if (!nozzle_temp_input) {
-            m_tempCtrl_nozzle->SetTagTemp((int) obj->m_extder_data.extders[MAIN_NOZZLE_ID].target_temp);
+            auto main_extder = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID);
+            if (main_extder) {
+                m_tempCtrl_nozzle->SetTagTemp(main_extder->GetTargetTemp());
+                m_tempCtrl_nozzle->SetCurrTemp((int) main_extder->GetCurrentTemp());
+                if (main_extder->GetTargetTemp() - main_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL) {
+                    m_tempCtrl_nozzle->SetIconActive();
+                } else {
+                    m_tempCtrl_nozzle->SetIconNormal();
+                }
+            }
         }
     }
 
     if (m_temp_nozzle_deputy_timeout > 0) {
         m_temp_nozzle_deputy_timeout--;
-    }
-    else {
-        if (!nozzle_temp_input && nozzle_num >= 2) {
-            m_tempCtrl_nozzle_deputy->SetTagTemp((int)obj->m_extder_data.extders[DEPUTY_NOZZLE_ID].target_temp);
-        }
-    }
-
-    if ((obj->m_extder_data.extders[MAIN_NOZZLE_ID].target_temp - obj->m_extder_data.extders[MAIN_NOZZLE_ID].temp) >= TEMP_THRESHOLD_VAL) {
-        m_tempCtrl_nozzle->SetIconActive();
     } else {
-        m_tempCtrl_nozzle->SetIconNormal();
-    }
-
-    if (nozzle_num >= 2 && obj->m_extder_data.extders.size() > 1){
-        if ((obj->m_extder_data.extders[DEPUTY_NOZZLE_ID].target_temp - obj->m_extder_data.extders[DEPUTY_NOZZLE_ID].temp) >= TEMP_THRESHOLD_VAL) {
-            m_tempCtrl_nozzle_deputy->SetIconActive();
-        }
-        else {
-            m_tempCtrl_nozzle_deputy->SetIconNormal();
+        if (!nozzle_temp_input && nozzle_num >= 2) {
+            auto deputy_extder = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID);
+            if (deputy_extder) {
+                m_tempCtrl_nozzle_deputy->SetTagTemp(deputy_extder->GetTargetTemp());
+                m_tempCtrl_nozzle_deputy->SetCurrTemp((int) deputy_extder->GetCurrentTemp());
+                if (deputy_extder->GetTargetTemp() - deputy_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL) {
+                    m_tempCtrl_nozzle_deputy->SetIconActive();
+                } else {
+                    m_tempCtrl_nozzle_deputy->SetIconNormal();
+                }
+            }
         }
     }
 
     // support current temp for chamber
-    if (obj->get_printer_series() == PrinterSeries::SERIES_X1)
-    {
-        m_tempCtrl_chamber->SetCurrTemp(obj->chamber_temp);
-    }
-    else
-    {
+    const auto &chamber = obj->GetChamber();
+    if (chamber->SupportChamberTempDisplay()) {
+        m_tempCtrl_chamber->SetCurrTemp(chamber->GetChamberTemp());
+    } else {
         m_tempCtrl_chamber->SetCurrTemp(TEMP_BLANK_STR);
     }
 
     // support edit chamber temp
-    if (obj->is_support_chamber_edit)
-    {
+    if (chamber->SupportChamberEdit()) {
         m_tempCtrl_chamber->SetReadOnly(false);
         m_tempCtrl_chamber->Enable();
-        m_tempCtrl_chamber->SetMinTemp(obj->chamber_temp_edit_min);
-        m_tempCtrl_chamber->SetMaxTemp(obj->chamber_temp_edit_max);
+        m_tempCtrl_chamber->SetMinTemp(chamber->GetChamberTempEditMin());
+        m_tempCtrl_chamber->SetMaxTemp(chamber->GetChamberTempEditMax());
         m_tempCtrl_chamber->AddTemp(0); // zero is default temp
         wxCursor cursor(wxCURSOR_IBEAM);
         m_tempCtrl_chamber->GetTextCtrl()->SetCursor(cursor);
 
-        if (m_temp_chamber_timeout > 0)
-        {
+        if (m_temp_chamber_timeout > 0) {
             m_temp_chamber_timeout--;
-        }
-        else
-        {
+        } else {
             /*update temprature if not input temp target*/
-            if (!cham_temp_input) { m_tempCtrl_chamber->SetTagTemp(obj->chamber_temp_target); }
+            if (!cham_temp_input) { m_tempCtrl_chamber->SetTagTemp(chamber->GetChamberTempTarget()); }
         }
-    }
-    else
-    {
+    } else {
         m_tempCtrl_chamber->SetReadOnly(true);
         m_tempCtrl_chamber->SetTagTemp(TEMP_BLANK_STR);
 
@@ -2987,23 +3137,18 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
         m_tempCtrl_chamber->GetTextCtrl()->SetCursor(cursor);
     }
 
-    if ((obj->chamber_temp_target - obj->chamber_temp) >= TEMP_THRESHOLD_VAL) {
+    if ((chamber->GetChamberTempTarget() - chamber->GetChamberTemp()) >= TEMP_THRESHOLD_VAL) {
         m_tempCtrl_chamber->SetIconActive();
-    }
-    else {
+    } else {
         m_tempCtrl_chamber->SetIconNormal();
     }
 
-    if (to_update_layout)
-    {
-        this->Layout();
-    }
+    if (to_update_layout) { this->Layout(); }
 }
 
 void StatusPanel::update_misc_ctrl(MachineObject *obj)
 {
-    auto get_extder_shown_state = [](bool ext_has_filament) -> ExtruderState
-    {
+    auto get_extder_shown_state = [](bool ext_has_filament) -> ExtruderState {
         // no data to distinguish ExtruderState::UNLOAD or LOAD, use LOAD png as default
         return ext_has_filament ? ExtruderState::FILLED_LOAD : ExtruderState::EMPTY_LOAD;
     };
@@ -3011,56 +3156,46 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
     if (!obj) return;
 
     /*extder*/
-    m_nozzle_num     = obj->m_extder_data.total_extder_count;
-    int select_index = m_nozzle_num - 1;
+    auto extder_system = obj->GetExtderSystem();
+    m_nozzle_num       = extder_system->GetTotalExtderCount();
+    int select_index   = m_nozzle_num - 1;
 
     if (m_nozzle_num >= 2) {
         m_extruder_book->SetSelection(m_nozzle_num);
 
         /*style*/
+        m_nozzle_btn_panel->SetLabels(
+            _L(DevPrinterConfigUtil::get_toolhead_display_name(obj->printer_type, DEPUTY_EXTRUDER_ID, ToolHeadComponent::Extruder, ToolHeadNameCase::TitleCase, true)),
+            _L(DevPrinterConfigUtil::get_toolhead_display_name(obj->printer_type, MAIN_EXTRUDER_ID, ToolHeadComponent::Extruder, ToolHeadNameCase::TitleCase, true)));
         m_nozzle_btn_panel->Show();
         m_extruderImage[select_index]->setExtruderCount(m_nozzle_num);
 
-        assert(obj->m_extder_data.extders.size() > 1);
-        if (obj->m_extder_data.extders.size() > 1)
-        {
-            const Extder& left_extder = obj->m_extder_data.extders[0];
-            const Extder& right_extder = obj->m_extder_data.extders[1];
-            m_extruderImage[select_index]->update(get_extder_shown_state(left_extder.ext_has_filament),
-                                                  get_extder_shown_state(right_extder.ext_has_filament));
+        if (obj->GetExtderSystem()->GetTotalExtderSize() > 1) {
+            m_extruderImage[select_index]->update(get_extder_shown_state(obj->GetExtderSystem()->HasFilamentInExt(0)),
+                                                  get_extder_shown_state(obj->GetExtderSystem()->HasFilamentInExt(1)));
         }
 
         /*current*/
         /*update when extder position changed or the machine changed*/
-        if (obj->flag_update_nozzle || (m_nozzle_btn_panel->GetClientData() != obj))
-        {
-            if (obj->m_extder_data.current_extder_id == 0xf) {
-                m_extruderImage[select_index]->setExtruderUsed("");
-                m_nozzle_btn_panel->updateState("");
-            }
-            else if (obj->m_extder_data.current_extder_id == MAIN_NOZZLE_ID) {
-                m_extruderImage[select_index]->setExtruderUsed("right");
-                m_nozzle_btn_panel->updateState("right");
-            }
-            else if (obj->m_extder_data.current_extder_id == DEPUTY_NOZZLE_ID) {
-                m_extruderImage[select_index]->setExtruderUsed("left");
-                m_nozzle_btn_panel->updateState("left");
-            }
-
-            obj->flag_update_nozzle = false;
-            m_nozzle_btn_panel->SetClientData(obj);
+        if (obj->GetExtderSystem()->GetCurrentExtderId() == 0xf) {
+            m_extruderImage[select_index]->setExtruderUsed("");
+            m_nozzle_btn_panel->updateState("");
+        } else if (obj->GetExtderSystem()->GetCurrentExtderId() == MAIN_EXTRUDER_ID) {
+            m_extruderImage[select_index]->setExtruderUsed("right");
+            m_nozzle_btn_panel->updateState("right");
+        } else if (obj->GetExtderSystem()->GetCurrentExtderId() == DEPUTY_EXTRUDER_ID) {
+            m_extruderImage[select_index]->setExtruderUsed("left");
+            m_nozzle_btn_panel->updateState("left");
         }
+
+        m_nozzle_btn_panel->SetClientData(obj);
 
         /*enable status*/
         /* Can do switch while printing pause STUDIO-9789*/
-        if ((obj->is_in_printing() && !obj->is_in_printing_pause()) ||
-            obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE ||
-            obj->targ_nozzle_id_from_pc != INVALID_NOZZLE_ID)
-        {
+        if ((obj->is_in_printing() && !obj->is_in_printing_pause()) || obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE ||
+            obj->targ_nozzle_id_from_pc != INVALID_EXTRUDER_ID) {
             m_nozzle_btn_panel->Disable();
-        }
-        else
-        {
+        } else {
             m_nozzle_btn_panel->Enable();
         }
     } else {
@@ -3068,24 +3203,18 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
         m_extruder_book->SetSelection(m_nozzle_num);
         m_extruderImage[select_index]->setExtruderCount(m_nozzle_num);
 
-        assert(!obj->m_extder_data.extders.empty());
-        if (!obj->m_extder_data.extders.empty())
-        {
-            const Extder& extder = obj->m_extder_data.extders[0];
-            ExtruderState shown_state = get_extder_shown_state(extder.ext_has_filament);
+        if (extder_system->GetTotalExtderSize() > 0) {
+            ExtruderState shown_state = get_extder_shown_state(extder_system->HasFilamentInExt(0));
             m_extruderImage[select_index]->update(shown_state);
         }
     }
 
     /*switch extder*/
-    /*for (auto i = 0; i < obj->m_extder_data.extders.size(); i++) {
-        obj->m_extder_data.extders[i].ams_stat;
-    }*/
     m_extruder_switching_status->updateBy(obj);
-    m_extruder_label->Show(!m_extruder_switching_status->has_content_shown());/*hide the label if there are shown infos from m_extruder_switching_status*/
+    m_extruder_label->Show(!m_extruder_switching_status->has_content_shown()); /*hide the label if there are shown infos from m_extruder_switching_status*/
 
     /*other*/
-    if (obj->is_core_xy()) {
+    if (obj->GetAxis()->IsArchCoreXY()) {
         m_staticText_z_tip->SetLabel(_L("Bed"));
     } else {
         m_staticText_z_tip->SetLabel("Z");
@@ -3094,27 +3223,23 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
     // update extruder icon
     update_extruder_status(obj);
 
-    if (obj->is_fdm_type()) {
-        if (!m_fan_panel->IsShown())
-            m_fan_panel->Show();
+    if (obj->GetInfo()->IsFdmMode()) {
+        if (!m_fan_panel->IsShown()) m_fan_panel->Show();
         bool is_suppt_part_fun = true;
-        bool is_suppt_aux_fun  = obj->is_support_aux_fan;
-        bool is_suppt_cham_fun = obj->is_support_chamber_fan;
+        bool is_suppt_aux_fun  = obj->GetFan()->GetSupportAuxFanData();
+        bool is_suppt_cham_fun = obj->GetFan()->GetSupportChamberFan();
         if (m_fan_control_popup) { m_fan_control_popup->update_fan_data(obj); }
     } else {
-        if (m_fan_panel->IsShown()) {
-            m_fan_panel->Hide();
-        }
-        if (m_fan_control_popup && m_fan_control_popup->IsShown())
-            m_fan_control_popup->Hide();
+        if (m_fan_panel->IsShown()) { m_fan_panel->Hide(); }
+        if (m_fan_control_popup && m_fan_control_popup->IsShown()) m_fan_control_popup->Hide();
     }
 
     obj->is_series_o() ? m_switch_fan->UseTextAirCondition() : m_switch_fan->UseTextFan();
 
-    //update cham fan
+    // update cham fan
 
     /*other*/
-    bool light_on = obj->chamber_light != MachineObject::LIGHT_EFFECT::LIGHT_EFFECT_OFF;
+    bool light_on = obj->GetLamp()->IsChamberLightOn();
     BOOST_LOG_TRIVIAL(trace) << "light: " << light_on ? "on" : "off";
     if (m_switch_lamp_timeout > 0)
         m_switch_lamp_timeout--;
@@ -3128,13 +3253,13 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
         speed_lvl_timeout--;
     else {
         // update speed
-        this->speed_lvl = obj->printing_speed_lvl;
-            wxString text_speed = wxString::Format("%d%%", obj->printing_speed_mag);
-            m_switch_speed->SetLabels(text_speed, text_speed);
+        this->speed_lvl     = obj->GetPrintingSpeedLevel();
+        wxString text_speed = wxString::Format("%d%%", obj->printing_speed_mag);
+        m_switch_speed->SetLabels(text_speed, text_speed);
     }
 }
 
-void StatusPanel::update_extruder_status(MachineObject* obj)
+void StatusPanel::update_extruder_status(MachineObject *obj)
 {
     if (!obj) return;
 }
@@ -3142,36 +3267,30 @@ void StatusPanel::update_extruder_status(MachineObject* obj)
 void StatusPanel::update_ams(MachineObject *obj)
 {
     // update obj in sub dlg
-    if (m_ams_setting_dlg) {
-        m_ams_setting_dlg->obj = obj;
-
-        if (obj && m_ams_setting_dlg->IsShown()) {
-            update_ams_insert_material(obj);
-            m_ams_setting_dlg->update_starting_read_mode(obj->ams_power_on_flag);
-            m_ams_setting_dlg->update_remain_mode(obj->ams_calibrate_remain_flag);
-            m_ams_setting_dlg->update_switch_filament(obj->ams_auto_switch_filament_flag);
-            m_ams_setting_dlg->update_air_printing_detection(obj->ams_air_print_status);
-        }
-    }
+    if (m_ams_setting_dlg && m_ams_setting_dlg->IsShown()) { m_ams_setting_dlg->UpdateByObj(obj); }
     if (m_filament_setting_dlg) { m_filament_setting_dlg->obj = obj; }
 
-    if (obj && (obj->last_cali_version != obj->cali_version)) {
+    if (obj && obj->GetCalib()->IsVersionExpired() && obj->is_security_control_ready()) {
+        obj->GetCalib()->SyncCalibVersion();
+
         PACalibExtruderInfo cali_info;
-        cali_info.nozzle_diameter        = obj->m_extder_data.extders[0].current_nozzle_diameter;
+        cali_info.nozzle_diameter        = obj->GetExtderSystem()->GetNozzleDiameter(0);
         cali_info.use_extruder_id        = false;
         cali_info.use_nozzle_volume_type = false;
         CalibUtils::emit_get_PA_calib_infos(cali_info);
+
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " calibration: sync calib version for device " << BBLCrossTalk::Crosstalk_DevName(obj->get_dev_name());
     }
 
-    bool     is_support_virtual_tray    = obj->ams_support_virtual_tray;
-    bool     is_support_filament_backup = obj->is_support_filament_backup;
-    AMSModel ams_mode                   = AMSModel::GENERIC_AMS;
+    if (obj && obj->is_security_control_ready()) { obj->check_ams_filament_valid(); }
 
-    if (obj) {
-        if (obj->get_printer_ams_type() == "f1") { ams_mode = AMSModel::AMS_LITE; }
-        obj->check_ams_filament_valid();
+    DevAmsType ams_mode = DevAmsType::AMS;
+    if ((obj->is_enable_np || obj->is_enable_ams_np) && obj->GetFilaSystem()->GetAmsList().size() > 0) {
+        ams_mode = obj->GetFilaSystem()->GetAmsList().begin()->second->GetAmsType();
+    } else if (obj->get_printer_ams_type() == "f1") {
+        ams_mode = DevAmsType::AMS_LITE; // STUDIO-14066
     }
-    if (obj->is_enable_np && obj->amsList.size() > 0) { ams_mode = AMSModel(obj->amsList.begin()->second->type); }
+
     if (!obj || !obj->is_connected()) {
         last_tray_exist_bits  = -1;
         last_ams_exist_bits   = -1;
@@ -3179,9 +3298,9 @@ void StatusPanel::update_ams(MachineObject *obj)
         last_read_done_bits   = -1;
         last_reading_bits     = -1;
         last_ams_version      = -1;
-        BOOST_LOG_TRIVIAL(trace) << "machine object" << obj->dev_name << " was disconnected, set show_ams_group is false";
+        BOOST_LOG_TRIVIAL(trace) << "machine object" << BBLCrossTalk::Crosstalk_DevName(obj->get_dev_name()) << " was disconnected, set show_ams_group is false";
 
-        m_ams_control->SetAmsModel(AMSModel::EXT_AMS, ams_mode);
+        m_ams_control->SetAmsModel(DevAmsType::EXT_SPOOL, ams_mode);
         show_ams_group(false);
         show_filament_load_group(false);
         m_ams_control->show_auto_refill(false);
@@ -3189,27 +3308,23 @@ void StatusPanel::update_ams(MachineObject *obj)
         m_ams_control->SetAmsModel(ams_mode, ams_mode);
         m_filament_step->SetAmsModel(ams_mode, ams_mode);
         show_ams_group(true);
-        //show_filament_load_group(true);
+        // show_filament_load_group(true);
 
-        if (obj->amsList.empty() || obj->ams_exist_bits == 0) {
+        if (obj->GetFilaSystem()->GetAmsList().empty() || obj->ams_exist_bits == 0) {
             m_ams_control->show_auto_refill(false);
-            m_ams_control->enable_ams_setting(false);
         } else {
             m_ams_control->show_auto_refill(true);
-            m_ams_control->enable_ams_setting(true);
         }
     }
 
-    //if (is_support_virtual_tray) m_ams_control->update_vams_kn_value(obj->vt_slot[0], obj);
     if (m_filament_setting_dlg) m_filament_setting_dlg->update();
 
     std::vector<AMSinfo> ams_info;
-    ams_info.clear();
-    for (auto ams = obj->amsList.begin(); ams != obj->amsList.end(); ams++) {
+    const auto          &ams_list = obj->GetFilaSystem()->GetAmsList();
+    for (auto ams = ams_list.begin(); ams != ams_list.end(); ams++) {
         AMSinfo info;
         info.ams_id = ams->first;
-        if (ams->second->is_exists && info.parse_ams_info(obj, ams->second, obj->ams_calibrate_remain_flag, obj->is_support_ams_humidity)) {
-            if (ams_mode == AMSModel::AMS_LITE) { info.ams_type = AMSModel::AMS_LITE; }
+        if (ams->second->IsExist() && info.parse_ams_info(obj, ams->second, obj->GetFilaSystem()->IsDetectRemainEnabled(), obj->is_support_ams_humidity)) {
             ams_info.push_back(info);
         }
     }
@@ -3219,14 +3334,13 @@ void StatusPanel::update_ams(MachineObject *obj)
     for (auto slot : obj->vt_slot) {
         AMSinfo info;
         info.parse_ext_info(obj, slot);
-        if (ams_mode == AMSModel::AMS_LITE) info.ext_type = AMSModelOriginType::LITE_EXT;
+        if (ams_mode == DevAmsType::AMS_LITE) info.ext_type = AMSModelOriginType::LITE_EXT;
         ext_info.push_back(info);
     }
-    std::string dev_id = obj->dev_id;
-    ExtderData  data   = obj->m_extder_data;
 
     // must select a current can
-    m_ams_control->UpdateAms(obj->get_printer_series_str(), obj->printer_type, ams_info, ext_info, data, dev_id, false);
+    m_ams_control->UpdateAms(obj->get_printer_series_str(), obj->printer_type, ams_info, ext_info, *obj->GetExtderSystem(), obj->get_dev_id(), obj, false);
+    m_ams_control->UpdateAmsDryControl(obj);
 
     last_tray_exist_bits  = obj->tray_exist_bits;
     last_ams_exist_bits   = obj->ams_exist_bits;
@@ -3235,192 +3349,40 @@ void StatusPanel::update_ams(MachineObject *obj)
     last_reading_bits     = obj->tray_reading_bits;
     last_ams_version      = obj->ams_version;
 
-    std::string curr_ams_id = m_ams_control->GetCurentAms();
-    std::string curr_can_id = m_ams_control->GetCurrentCan(curr_ams_id);
-    bool        is_vt_tray  = false;
-    if (obj->m_tray_tar == std::to_string(VIRTUAL_TRAY_MAIN_ID)) is_vt_tray = true;
-
-    // set segment 1, 2
-    //if (!obj->is_enable_np) {
-    //    if (obj->m_tray_now == std::to_string(255) || obj->m_tray_now == std::to_string(254)) {
-    //        m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-    //    } else {
-    //        /*if (obj->m_tray_now != "255" && obj->is_filament_at_extruder() && !obj->m_tray_id.empty()) {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-    //        } else if (obj->m_tray_now != "255") {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP1);
-    //        } else {
-    //            m_ams_control->SetAmsStep(obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id,
-    //                                      AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-    //        }*/
-    //        if () {
-
-    //        }
-    //    }
-
-    //    m_ams_control->SetExtruder(obj->is_filament_at_extruder(), obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id, obj->m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id);
-    //} else {
-        /*right*/
-        if (obj->m_extder_data.extders.size() > 0) {
-            auto ext = obj->m_extder_data.extders[MAIN_NOZZLE_ID];
-            if (ext.ext_has_filament) {
-                if (ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, "0", AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP3);
-                } else {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-                }
-            } else {
-                m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-            }
-            m_ams_control->SetExtruder(ext.ext_has_filament, MAIN_NOZZLE_ID, ext.snow.ams_id, ext.snow.slot_id);
+    /*right*/
+    if (auto ext = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID); ext.has_value()) {
+        if (ext->HasFilamentInExt()) {
+            m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, MAIN_EXTRUDER_ID,
+                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
+        } else {
+            m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, MAIN_EXTRUDER_ID,
+                                      AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
         }
 
-        /*left*/
-        if (obj->m_extder_data.extders.size() > 1) {
-            auto ext = obj->m_extder_data.extders[DEPUTY_NOZZLE_ID];
-            if (ext.ext_has_filament) {
-                if (ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, "0", AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP3);
-                } else {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-                }
-            } else {
-                m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
-            }
-            m_ams_control->SetExtruder(ext.ext_has_filament, DEPUTY_NOZZLE_ID, ext.snow.ams_id, ext.snow.slot_id);
-        }
-    //}
-
-    bool ams_loading_state = false;
-    auto ams_status_sub    = obj->ams_status_sub;
-
-    if (obj->is_enable_np) {
-        if (obj->m_extder_data.current_busy_for_loading) {
-            ams_loading_state = true;
-        }
-    } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
-        ams_loading_state = true;
+        m_ams_control->SetExtruder(ext->HasFilamentInExt(), MAIN_EXTRUDER_ID, ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id);
     }
 
-    if (ams_loading_state) {
-        update_load_with_temp();
-        m_filament_step->updateID(std::atoi(obj->m_ams_id.c_str()), std::atoi(obj->m_tray_id.c_str()));
-
-        bool busy_for_vt_loading = false;
-        if (!obj->is_enable_np) {
-            busy_for_vt_loading = (obj->m_tray_tar == "254"  && (obj->m_tray_now != "254" || obj->m_tray_now != "255"));
+    /*left*/
+    if(auto ext = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID); ext.has_value()){
+        if (ext->HasFilamentInExt()) {
+            m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, DEPUTY_EXTRUDER_ID,
+                                      AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
         } else {
-            if (obj->m_extder_data.current_busy_for_loading && obj->m_extder_data.current_loading_extder_id != -1 ) {
-                auto tar = obj->m_extder_data.extders[obj->m_extder_data.current_loading_extder_id].star;
-                auto now = obj->m_extder_data.extders[obj->m_extder_data.current_loading_extder_id].snow;
-
-                if ((tar.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || tar.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) &&
-                    (tar.slot_id == std::to_string(VIRTUAL_TRAY_MAIN_ID))) {
-                    busy_for_vt_loading = false;
-                } else if ((tar.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || tar.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) &&
-                           ((now.ams_id != std::to_string(VIRTUAL_TRAY_MAIN_ID) || now.ams_id != std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) || (now.ams_id != "255"))) {
-                    busy_for_vt_loading = true;
-                }
-            }
+            m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, DEPUTY_EXTRUDER_ID,
+                                      AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
         }
 
-        if (busy_for_vt_loading) {
-            // wait to heat hotend
-            if (ams_status_sub == 0x02) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x05) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x06) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_CONFIRM_EXTRUDED, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else if (ams_status_sub == 0x07) {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
-            } else {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_VT_LOAD);
-                ams_loading_state = false;
-            }
-        } else {
-            // wait to heat hotend
-            if (ams_status_sub == 0x02) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x03) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x04) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x05) {
-                if (!obj->is_ams_unload()) {
-                    if (m_is_load_with_temp) {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    } else {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    }
-
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x06) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x07) {
-                if (!obj->is_ams_unload()) {
-                    if (m_is_load_with_temp) {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    } else {
-                        m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
-                    }
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x08) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else if (ams_status_sub == 0x09) {
-                //just wait
-            } else if (ams_status_sub == 0x0B) {
-                if (!obj->is_ams_unload()) {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
-                } else {
-                    m_filament_step->SetFilamentStep(FilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
-                }
-            } else {
-                m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_UNLOAD);
-                ams_loading_state = false;
-            }
-        }
-    } else if (obj->ams_status_main == AMS_STATUS_MAIN_ASSIST) {
-        m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_LOAD);
-        ams_loading_state = false;
-    } else {
-        m_filament_step->SetFilamentStep(FilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_LOAD);
-        ams_loading_state = false;
+        m_ams_control->SetExtruder(ext->HasFilamentInExt(), DEPUTY_EXTRUDER_ID, ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id);
     }
 
-    show_filament_load_group(ams_loading_state);
+    update_filament_loading_panel(obj);
 
-    for (auto ams_it = obj->amsList.begin(); ams_it != obj->amsList.end(); ams_it++) {
+    const auto &amslist = obj->GetFilaSystem()->GetAmsList();
+    for (auto ams_it = amslist.begin(); ams_it != amslist.end(); ams_it++) {
         std::string ams_id = ams_it->first;
         try {
             int ams_id_int = atoi(ams_id.c_str());
-            for (auto tray_it = ams_it->second->trayList.begin(); tray_it != ams_it->second->trayList.end(); tray_it++) {
+            for (auto tray_it = ams_it->second->GetTrays().begin(); tray_it != ams_it->second->GetTrays().end(); tray_it++) {
                 std::string tray_id     = tray_it->first;
                 int         tray_id_int = atoi(tray_id.c_str());
                 // new protocol
@@ -3442,81 +3404,131 @@ void StatusPanel::update_ams(MachineObject *obj)
         } catch (...) {}
     }
 
+    const std::string& curr_ams_id = m_ams_control->GetCurentAms();
+    const std::string& curr_can_id = m_ams_control->GetCurrentCan(curr_ams_id);
     update_ams_control_state(curr_ams_id, curr_can_id);
 }
 
-void StatusPanel::update_ams_insert_material(MachineObject* obj) {
-    std::string extra_ams_str = (boost::format("ams_f1/%1%") % 0).str();
-    auto extra_ams_it = obj->module_vers.find(extra_ams_str);
-    if (extra_ams_it != obj->module_vers.end()) {
-        m_ams_setting_dlg->update_insert_material_read_mode(obj->ams_insert_flag, extra_ams_it->second.sw_ver);
-    }
-    else {
-        m_ams_setting_dlg->update_insert_material_read_mode(obj->ams_insert_flag, "");
-    }
-}
+void sGetSwitchInfo(MachineObject* obj,
+                    const std::string& ams_id,
+                    const std::string& slot_id,
+                    wxString& load_error_info,
+                    wxString& unload_error_info)
+{
 
+    load_error_info.clear();
+    unload_error_info.clear();
+
+    if (!obj) {
+        load_error_info = "Please select a printer";
+        unload_error_info = "Please select a printer";
+        return;
+    }
+
+    if (obj->is_in_printing() && !obj->can_resume()) {
+        const auto& err_info = _L("The printer is busy on other print job");
+        load_error_info = err_info;
+        unload_error_info = err_info;
+        return;
+    }
+
+    if (obj->can_resume() && !devPrinterUtil::IsVirtualSlot(ams_id)) {
+        const auto& err_info = _L("When printing is paused, filament loading and unloading are only supported for external slots.");
+        load_error_info = err_info;
+        unload_error_info = err_info;
+        return;
+    }
+
+    bool in_switch_filament = false;
+    if (obj->is_enable_np && obj->GetExtderSystem()->IsBusyLoading()) {
+        in_switch_filament = true;
+    } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
+        in_switch_filament = true;
+    }
+
+    if (in_switch_filament) {
+        const auto& err_info = _L("Current extruder is busy changing filament");
+        load_error_info = err_info;
+        unload_error_info = err_info;
+        return;
+    }
+
+    auto tray_item = obj->get_tray(ams_id, slot_id);
+    if (!tray_item) {
+        const auto& err_info = _L("Choose an AMS slot then press \"Load\" or \"Unload\" button to automatically load or unload filaments.");
+        load_error_info = err_info;
+        unload_error_info = err_info;
+        return;
+    }
+
+    if (obj->GetFilaSwitch()->IsInstalled()) {
+        if (devPrinterUtil::IsVirtualSlot(ams_id)) {
+            const auto& err_info = _L("\"Load\" or \"Unload\" is not supported for external spool while using Filament Track Switch.");
+            load_error_info = err_info;
+            unload_error_info = err_info;
+            return;
+        }
+
+        if (!obj->GetFilaSwitch()->IsReady()) {
+            const auto& err_info = _L("The Filament Track Switch has not been setup. Please setup on printer.");
+            load_error_info = err_info;
+            unload_error_info = err_info;
+            return;
+        }
+    }
+
+    for (auto ext : obj->GetExtderSystem()->GetExtruders()) {
+        if (obj->GetFilaSwitch()->IsInstalled()) {
+            continue;
+        }
+        if (ext.GetSlotNow().ams_id == ams_id && ext.GetSlotNow().slot_id == slot_id && ext.HasFilamentInExt()) {
+            load_error_info = _L("Current slot has alread been loaded");
+        }
+    }
+    if (!devPrinterUtil::IsVirtualSlot(ams_id) && !tray_item->is_exists) {
+        load_error_info = _L("The selected slot is empty.");
+    }
+
+    auto ams_item = obj->GetFilaSystem()->GetAmsById(ams_id);
+    if (ams_item) {
+        if (auto extder_id_opt = ams_item->GetCurrentExtruderId(); extder_id_opt.has_value()) {
+            auto extder = obj->GetExtderSystem()->GetExtderById(extder_id_opt.value());
+            if (extder && !extder->HasFilamentInExt() ||
+                (extder->GetSlotNow().ams_id != ams_id || extder->GetSlotNow().slot_id != slot_id)) {
+                unload_error_info = _L("The selected slot is not loaded in the extruder.");
+            };
+        } else {
+            if (obj->GetFilaSwitch()->IsInstalled()) {
+                unload_error_info = _L("The selected slot is not loaded in the extruder.");
+            } else {
+                unload_error_info = _L("No extruder found for the selected slot.");
+            }
+        }
+    }
+};
 
 void StatusPanel::update_ams_control_state(std::string ams_id, std::string slot_id)
 {
-    // set default value to true
-    bool enable[ACTION_BTN_COUNT];
-    enable[ACTION_BTN_LOAD] = true;
-    enable[ACTION_BTN_UNLOAD] = true;
-
-    if (obj->is_in_printing() && !obj->can_resume()) {
-        if (!obj->can_resume() || obj->is_in_extrusion_cali()) {
-            enable[ACTION_BTN_LOAD]   = false;
-            enable[ACTION_BTN_UNLOAD] = false;
-        }
-    } else {
-        /*switch now*/
-        bool in_switch_filament = false;
-
-        if (obj->is_enable_np) {
-            if (obj->m_extder_data.current_busy_for_loading) { in_switch_filament = true; }
-        } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
-            in_switch_filament = true;
-        }
-
-        if (in_switch_filament) {
-            enable[ACTION_BTN_LOAD]   = false;
-            enable[ACTION_BTN_UNLOAD] = false;
-        }
-
-        if (ams_id.empty() || slot_id.empty()) {
-            enable[ACTION_BTN_LOAD]   = false;
-            enable[ACTION_BTN_UNLOAD] = false;
-        } else if (ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-            for (auto ext : obj->m_extder_data.extders) {
-                if (ext.snow.ams_id == ams_id && ext.snow.slot_id == slot_id) { enable[ACTION_BTN_LOAD] = false; }
-            }
-        } else {
-            for (auto ext : obj->m_extder_data.extders) {
-                if (ext.snow.ams_id == ams_id && ext.snow.slot_id == slot_id) { enable[ACTION_BTN_LOAD] = false; }
-            }
-
-            /*empty*/
-            std::map<std::string, Ams *>::iterator it = obj->amsList.find(ams_id);
-            if (it == obj->amsList.end()) {
-                enable[ACTION_BTN_LOAD] = false;
-
-            } else {
-                auto tray_it = it->second->trayList.find(slot_id);
-
-                if (tray_it == it->second->trayList.end()) { enable[ACTION_BTN_LOAD] = false; }
-
-                if (!tray_it->second->is_exists) { enable[ACTION_BTN_LOAD] = false; }
-            }
-        }
-    }
-
-    m_ams_control->SetActionState(enable);
+    wxString load_error_info, unload_error_info;
+    sGetSwitchInfo(obj, ams_id, slot_id, load_error_info, unload_error_info);
+    m_ams_control->EnableLoadFilamentBtn(load_error_info.empty(), ams_id, slot_id, load_error_info);
+    m_ams_control->EnableUnLoadFilamentBtn(unload_error_info.empty(), ams_id, slot_id, unload_error_info);
 }
 
 void StatusPanel::update_cali(MachineObject *obj)
 {
     if (!obj) return;
+
+    // disable calibration button in 2D
+    if (!obj->GetInfo()->IsFdmMode()) {
+        m_calibration_btn->SetToolTip(_L("Printer 2D mode does not support 3D calibration"));
+        m_calibration_btn->SetLabel(_L("Calibration"));
+        m_calibration_btn->Disable();
+        return;
+    } else if (!m_calibration_btn->IsEnabled()) {
+        m_calibration_btn->SetToolTip(wxEmptyString);
+        m_calibration_btn->Enable();
+    }
 
     if (obj->is_calibration_running()) {
         m_calibration_btn->SetLabel(_L("Calibrating"));
@@ -3537,13 +3549,26 @@ void StatusPanel::update_cali(MachineObject *obj)
     }
 }
 
-void StatusPanel::update_calib_bitmap() {
-    m_current_print_mode = PrintingTaskType::NOT_CLEAR;  //printing task might be changed when updating.
+void StatusPanel::update_calib_bitmap()
+{
+    m_current_print_mode = PrintingTaskType::NOT_CLEAR; // printing task might be changed when updating.
     if (calib_bitmap != nullptr) {
         delete calib_bitmap;
         calib_bitmap = nullptr;
     }
 }
+
+void StatusPanel::update_market_scoring(bool show)
+{
+    if (m_project_task_panel->is_market_scoring_show() != show)
+    {
+        m_project_task_panel->market_scoring_show(show);
+        Layout();
+    }
+}
+
+
+
 
 void StatusPanel::update_basic_print_data(bool def)
 {
@@ -3551,37 +3576,31 @@ void StatusPanel::update_basic_print_data(bool def)
         if (!obj) return;
         if (!obj->slice_info) return;
         wxString prediction = wxString::Format("%s", get_bbl_time_dhms(obj->slice_info->prediction));
-        wxString weight = wxString::Format("%.2fg", obj->slice_info->weight);
+        wxString weight     = wxString::Format("%.2fg", obj->slice_info->weight);
 
         m_project_task_panel->show_priting_use_info(true, prediction, weight);
-    }
-    else {
+    } else {
         m_project_task_panel->show_priting_use_info(false, "0m", "0g");
     }
 }
 
 void StatusPanel::update_model_info()
 {
-    auto get_subtask_fn = [this](BBLModelTask* subtask) {
+    auto get_subtask_fn = [this](BBLModelTask *subtask) {
         CallAfter([this, subtask]() {
-            if (obj && obj->subtask_id_ == subtask->task_id) {
-                obj->set_modeltask(subtask);
-            }
+            if (obj && obj->subtask_id_ == subtask->task_id) { obj->set_modeltask(subtask); }
         });
     };
 
-
     if (wxGetApp().getAgent() && obj) {
-        BBLSubTask* curr_task = obj->get_subtask();
+        BBLSubTask *curr_task = obj->get_subtask();
         if (curr_task) {
-            BBLModelTask* curr_model_task = obj->get_modeltask();
+            BBLModelTask *curr_model_task = obj->get_modeltask();
             if (!curr_model_task && !request_model_info_flag) {
-                curr_model_task = new BBLModelTask();
+                curr_model_task          = new BBLModelTask();
                 curr_model_task->task_id = curr_task->task_id;
-                request_model_info_flag = true;
-                if (!curr_model_task->task_id.empty() && curr_model_task->task_id.compare("0") != 0) {
-                    wxGetApp().getAgent()->get_subtask(curr_model_task,  get_subtask_fn);
-                }
+                request_model_info_flag  = true;
+                if (!curr_model_task->task_id.empty() && curr_model_task->task_id.compare("0") != 0) { wxGetApp().getAgent()->get_subtask(curr_model_task, get_subtask_fn); }
             }
         }
     }
@@ -3593,69 +3612,62 @@ void StatusPanel::update_subtask(MachineObject *obj)
     if (m_current_print_mode != PRINGINT) {
         if (calib_bitmap == nullptr) {
             m_calib_mode = get_obj_calibration_mode(obj, m_calib_method, cali_stage);
-            if (m_calib_mode == CalibMode::Calib_None)
-                m_current_print_mode = PRINGINT;
+            if (m_calib_mode == CalibMode::Calib_None) m_current_print_mode = PRINGINT;
             // the printing task is calibrattion, not normal printing.
             else if (m_calib_mode != CalibMode::Calib_None) {
                 m_current_print_mode = CALIBRATION;
-                auto get_bitmap = [](wxString& png_path, int width, int height) {
+                auto get_bitmap      = [](wxString &png_path, int width, int height) {
                     wxImage image(width, height);
                     image.LoadFile(png_path, wxBITMAP_TYPE_PNG);
                     image = image.Scale(width, height, wxIMAGE_QUALITY_NORMAL);
                     return wxBitmap(image);
                 };
                 wxString png_path = "";
-                int width = m_project_task_panel->get_bitmap_thumbnail()->GetSize().x;
-                int height = m_project_task_panel->get_bitmap_thumbnail()->GetSize().y;
-                if (m_calib_method == CALI_METHOD_AUTO) {
+                int      width    = m_project_task_panel->get_bitmap_thumbnail()->GetSize().x;
+                int      height   = m_project_task_panel->get_bitmap_thumbnail()->GetSize().y;
+                if (m_calib_method == CALI_METHOD_AUTO || m_calib_method == CalibrationMethod::CALI_METHOD_NEW_AUTO) {
+                    std::string image_name = obj->get_auto_pa_cali_thumbnail_img_str();
                     if (m_calib_mode == CalibMode::Calib_PA_Line) {
                         if (obj->is_multi_extruders()) {
-                            if (obj->m_extder_data.current_extder_id == 0) {
-                                png_path = (boost::format("%1%/images/fd_calibration_auto_multi_extruders_right.png") % resources_dir()).str();
-                            }
-                            else {
-                                assert(obj->m_extder_data.current_extder_id == 1);
-                                png_path = (boost::format("%1%/images/fd_calibration_auto_multi_extruders_left.png") % resources_dir()).str();
+                            int cur_ext_id = obj->GetExtderSystem()->GetCurrentExtderId();
+                            if (cur_ext_id == 0) {
+                                image_name += "_right";
+                            } else {
+                                image_name += "_left";
                             }
                         }
-                        else if (obj->get_printer_arch() == PrinterArch::ARCH_I3)
-                            png_path = (boost::format("%1%/images/fd_calibration_auto_i3.png") % resources_dir()).str();
-                        else
-                            png_path = (boost::format("%1%/images/fd_calibration_auto.png") % resources_dir()).str();
-                    }
-                    else if (m_calib_mode == CalibMode::Calib_Flow_Rate) {
+                        png_path = (boost::format("%1%/images/%2%.png") % resources_dir() % image_name).str();
+                    } else if (m_calib_mode == CalibMode::Calib_Flow_Rate) {
                         png_path = (boost::format("%1%/images/flow_rate_calibration_auto.png") % resources_dir()).str();
                     }
 
-                }
-                else if (m_calib_method == CALI_METHOD_MANUAL) {
-                    if (m_calib_mode== CalibMode::Calib_PA_Line) {
-                        if (cali_stage == 0) {  // Line mode
+                } else if (m_calib_method == CALI_METHOD_MANUAL) {
+                    if (m_calib_mode == CalibMode::Calib_PA_Line) {
+                        if (cali_stage == 0) { // Line mode
                             png_path = (boost::format("%1%/images/fd_calibration_manual.png") % resources_dir()).str();
-                        }
-                        else if (cali_stage == 1) { // Pattern mode
+                        } else if (cali_stage == 1) { // Pattern mode
                             png_path = (boost::format("%1%/images/fd_pattern_manual_device.png") % resources_dir()).str();
                         }
                     }
                 }
                 if (png_path != "") {
-                    calib_bitmap = new wxBitmap;
+                    calib_bitmap  = new wxBitmap;
                     *calib_bitmap = get_bitmap(png_path, width, height);
                 }
             }
         }
-        if (calib_bitmap != nullptr)
-            m_project_task_panel->set_thumbnail_img(*calib_bitmap);
+        if (calib_bitmap != nullptr) m_project_task_panel->set_thumbnail_img(*calib_bitmap, "");
     }
 
     m_project_task_panel->show_layers_num(obj->is_support_layer_num);
 
     update_model_info();
+    update_partskip_button(obj);
+    update_printer_parts_options(obj);
 
     if (obj->is_system_printing() || obj->is_in_calibration()) {
         reset_printing_values();
     } else if (obj->is_in_printing() || obj->print_status == "FINISH") {
-
         m_project_task_panel->update_subtask_name(wxString::Format("%s", GUI::from_u8(obj->subtask_name)));
 
         if (obj->get_modeltask() && obj->get_modeltask()->design_id > 0) {
@@ -3673,18 +3685,20 @@ void StatusPanel::update_subtask(MachineObject *obj)
             update_cloud_subtask(obj);
         }
 
+        update_partskip_subtask(obj);
+
         if (obj->is_in_prepare() || obj->print_status == "SLICING") {
-            m_project_task_panel->market_scoring_hide();
+            m_project_task_panel->market_scoring_show(false);
             m_project_task_panel->get_request_failed_panel()->Hide();
+            m_project_task_panel->enable_partskip_button(nullptr, false);
             m_project_task_panel->enable_abort_button(false);
             m_project_task_panel->enable_pause_resume_button(false, "pause_disable");
             wxString prepare_text;
-            bool show_percent = true;
+            bool     show_percent = true;
 
             if (obj->is_in_prepare()) {
                 prepare_text = wxString::Format(_L("Downloading..."));
-            }
-            else if (obj->print_status == "SLICING") {
+            } else if (obj->print_status == "SLICING") {
                 if (obj->queue_number <= 0) {
                     prepare_text = wxString::Format(_L("Cloud Slicing..."));
                 } else {
@@ -3697,17 +3711,15 @@ void StatusPanel::update_subtask(MachineObject *obj)
             if (obj->gcode_file_prepare_percent >= 0 && obj->gcode_file_prepare_percent <= 100 && show_percent)
                 prepare_text += wxString::Format("(%d%%)", obj->gcode_file_prepare_percent);
 
-            m_project_task_panel->update_stage_value(prepare_text, 0);
+            m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage().IsEmpty()? prepare_text : obj->get_curr_stage(), 0, obj);
             m_project_task_panel->update_progress_percent(NA_STR, wxEmptyString);
             m_project_task_panel->update_left_time(NA_STR);
             m_project_task_panel->update_layers_num(true, wxString::Format(_L("Layer: %s"), NA_STR));
             m_project_task_panel->update_subtask_name(wxString::Format("%s", GUI::from_u8(obj->subtask_name)));
 
-
             if (obj->get_modeltask() && obj->get_modeltask()->design_id > 0) {
                 m_project_task_panel->show_profile_info(true, wxString::FromUTF8(obj->get_modeltask()->profile_name));
-            }
-            else {
+            } else {
                 m_project_task_panel->show_profile_info(false);
             }
             update_basic_print_data(false);
@@ -3715,18 +3727,19 @@ void StatusPanel::update_subtask(MachineObject *obj)
             if (obj->can_resume()) {
                 m_project_task_panel->enable_pause_resume_button(true, "resume");
             } else {
-                 m_project_task_panel->enable_pause_resume_button(true, "pause");
+                m_project_task_panel->enable_pause_resume_button(true, "pause");
             }
 
+            m_project_task_panel->enable_partskip_button(obj, true);
             // update printing stage
             m_project_task_panel->update_left_time(obj->mc_left_time);
             if (obj->subtask_) {
-                m_project_task_panel->update_stage_value(obj->get_curr_stage(), obj->subtask_->task_progress);
+                m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage(), obj->subtask_->task_progress, obj);
                 m_project_task_panel->update_progress_percent(wxString::Format("%d", obj->subtask_->task_progress), "%");
                 m_project_task_panel->update_layers_num(true, wxString::Format(_L("Layer: %d/%d"), obj->curr_layer, obj->total_layers));
 
             } else {
-                m_project_task_panel->update_stage_value(obj->get_curr_stage(), 0);
+                m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage(), 0, obj);
                 m_project_task_panel->update_progress_percent(NA_STR, wxEmptyString);
                 m_project_task_panel->update_layers_num(true, wxString::Format(_L("Layer: %s"), NA_STR));
             }
@@ -3734,6 +3747,7 @@ void StatusPanel::update_subtask(MachineObject *obj)
             if (obj->is_printing_finished()) {
                 obj->update_model_task();
                 m_project_task_panel->enable_abort_button(false);
+                m_project_task_panel->enable_partskip_button(nullptr, false);
                 m_project_task_panel->enable_pause_resume_button(false, "resume_disable");
                 // is makeworld subtask
                 if (wxGetApp().has_model_mall() && obj->is_makeworld_subtask()) {
@@ -3756,9 +3770,7 @@ void StatusPanel::update_subtask(MachineObject *obj)
                                 m_project_task_panel->set_has_reted_text(false);
                             }
                         }
-
-                        m_project_task_panel->market_scoring_show();
-
+                        update_market_scoring(true);
                     } else if (obj && obj->rating_info && !obj->rating_info->request_successful) {
                         BOOST_LOG_TRIVIAL(info) << "model mall result request failed";
                         if (403 != obj->rating_info->http_code) {
@@ -3770,11 +3782,11 @@ void StatusPanel::update_subtask(MachineObject *obj)
                         }
                     }
                 } else {
-                    m_project_task_panel->market_scoring_hide();
+                    update_market_scoring(false);
                 }
             } else { // model printing is not finished, hide scoring page
                 m_project_task_panel->enable_abort_button(true);
-                m_project_task_panel->market_scoring_hide();
+                m_project_task_panel->market_scoring_show(false);
                 m_project_task_panel->get_request_failed_panel()->Hide();
             }
         }
@@ -3782,7 +3794,33 @@ void StatusPanel::update_subtask(MachineObject *obj)
         reset_printing_values();
     }
 
-    Layout();
+    m_project_task_panel->update_pausing_state(obj->GetStatus()->GetJobState() == DevJobState::JobStatePausing);
+    m_project_task_panel->update_stopping_state(obj->GetStatus()->GetJobState() == DevJobState::JobStateStoppping);
+}
+
+void StatusPanel::update_partskip_subtask(MachineObject *obj)
+{
+    if (!obj) return;
+    if (!obj->subtask_) return;
+
+    auto partskip_button = m_project_task_panel->get_partskip_button();
+    if (partskip_button) {
+        int part_cnt = 0;
+        if (m_project_task_panel->get_part_skipped_dirty() > 0) {
+            m_project_task_panel->set_part_skipped_dirty(m_project_task_panel->get_part_skipped_dirty() - 1);
+            part_cnt = m_project_task_panel->get_part_skipped_count();
+            BOOST_LOG_TRIVIAL(info) << "part skip: stop recv printer dirty data.";
+        } else {
+            part_cnt = obj->m_partskip_ids.size();
+            BOOST_LOG_TRIVIAL(info) << "part skip: recv printer normal data.";
+        }
+        if (part_cnt > 0)
+            partskip_button->SetLabel(wxString::Format(_L("(%d)"), part_cnt));
+        else
+            partskip_button->SetLabel("");
+    }
+
+    if (m_partskip_dlg && m_partskip_dlg->IsShown()) { m_partskip_dlg->UpdatePartsStateFromPrinter(obj); }
 }
 
 void StatusPanel::update_cloud_subtask(MachineObject *obj)
@@ -3810,10 +3848,11 @@ void StatusPanel::update_cloud_subtask(MachineObject *obj)
                 wxImage                               img;
                 std::map<wxString, wxImage>::iterator it = img_list.find(m_request_url);
                 if (it != img_list.end()) {
-                    if (m_current_print_mode != PrintingTaskType::CALIBRATION  ||(m_calib_mode == CalibMode::Calib_Flow_Rate && m_calib_method == CalibrationMethod::CALI_METHOD_MANUAL)) {
-                        img = it->second;
+                    if (m_current_print_mode != PrintingTaskType::CALIBRATION ||
+                        (m_calib_mode == CalibMode::Calib_Flow_Rate && m_calib_method == CalibrationMethod::CALI_METHOD_MANUAL)) {
+                        img                = it->second;
                         wxImage resize_img = img.Scale(m_project_task_panel->get_bitmap_thumbnail()->GetSize().x, m_project_task_panel->get_bitmap_thumbnail()->GetSize().y);
-                        m_project_task_panel->set_thumbnail_img(resize_img);
+                        m_project_task_panel->set_thumbnail_img(resize_img, "");
                         m_project_task_panel->set_brightness_value(get_brightness_value(resize_img));
                     }
                     if (this->obj) {
@@ -3825,7 +3864,10 @@ void StatusPanel::update_cloud_subtask(MachineObject *obj)
                     BOOST_LOG_TRIVIAL(trace) << "web_request: use cache image";
                 } else {
                     web_request = wxWebSession::GetDefault().CreateRequest(this, m_request_url);
+
+#if !BBL_RELEASE_TO_PUBLIC
                     BOOST_LOG_TRIVIAL(trace) << "monitor: start request thumbnail, url = " << m_request_url;
+#endif
                     web_request.Start();
                     m_start_loading_thumbnail = false;
                 }
@@ -3841,24 +3883,29 @@ void StatusPanel::update_sdcard_subtask(MachineObject *obj)
     if (!m_load_sdcard_thumbnail) {
         update_calib_bitmap();
         if (m_current_print_mode != PrintingTaskType::CALIBRATION) {
-            m_project_task_panel->get_bitmap_thumbnail()->SetBitmap(m_thumbnail_sdcard.bmp());
+            m_project_task_panel->set_thumbnail_img(m_thumbnail_sdcard.bmp(), m_thumbnail_sdcard.name());
         }
-        task_thumbnail_state = ThumbnailState::SDCARD_THUMBNAIL;
+        task_thumbnail_state    = ThumbnailState::SDCARD_THUMBNAIL;
         m_load_sdcard_thumbnail = true;
     }
 }
 
 void StatusPanel::reset_printing_values()
 {
+    m_project_task_panel->update_pausing_state(false);
+    m_project_task_panel->update_stopping_state(false);
+    m_project_task_panel->enable_partskip_button(nullptr, false);
     m_project_task_panel->enable_pause_resume_button(false, "pause_disable");
     m_project_task_panel->enable_abort_button(false);
     m_project_task_panel->reset_printing_value();
     m_project_task_panel->update_subtask_name(NA_STR);
     m_project_task_panel->show_profile_info(false);
-    m_project_task_panel->update_stage_value(wxEmptyString, 0);
+    // m_project_task_panel->update_stage_value_with_machine(wxEmptyString, 0, obj);
+    m_project_task_panel->update_stage_value_with_machine(wxEmptyString, 0, obj);
+    // obj->get_curr_stage()
     m_project_task_panel->update_progress_percent(NA_STR, wxEmptyString);
 
-    m_project_task_panel->market_scoring_hide();
+    m_project_task_panel->market_scoring_show(false);
     m_project_task_panel->get_request_failed_panel()->Hide();
     update_basic_print_data(false);
     m_project_task_panel->update_left_time(NA_STR);
@@ -3866,70 +3913,64 @@ void StatusPanel::reset_printing_values()
     m_project_task_panel->update_layers_num(true, wxString::Format(_L("Layer: %s"), NA_STR));
     update_calib_bitmap();
 
-    task_thumbnail_state = ThumbnailState::PLACE_HOLDER;
+    task_thumbnail_state      = ThumbnailState::PLACE_HOLDER;
     m_start_loading_thumbnail = false;
     m_load_sdcard_thumbnail   = false;
-    skip_print_error = 0;
+    skip_print_error          = 0;
 }
 
 void StatusPanel::on_axis_ctrl_xy(wxCommandEvent &event)
 {
     if (!obj) return;
-    if (event.GetInt() == 0) { obj->command_axis_control("Y", 1.0, 10.0f, 3000); }
-    if (event.GetInt() == 1) { obj->command_axis_control("X", 1.0, -10.0f, 3000); }
-    if (event.GetInt() == 2) { obj->command_axis_control("Y", 1.0, -10.0f, 3000); }
-    if (event.GetInt() == 3) { obj->command_axis_control("X", 1.0, 10.0f, 3000); }
-    if (event.GetInt() == 4) { obj->command_axis_control("Y", 1.0, 1.0f, 3000); }
-    if (event.GetInt() == 5) { obj->command_axis_control("X", 1.0, -1.0f, 3000); }
-    if (event.GetInt() == 6) { obj->command_axis_control("Y", 1.0, -1.0f, 3000); }
-    if (event.GetInt() == 7) { obj->command_axis_control("X", 1.0, 1.0f, 3000); }
-    if (event.GetInt() == 8) {
+
+    // check is at home
+    static std::unordered_set<int> s_x_ctrl_idxes{1, 3, 5, 7};
+    static std::unordered_set<int> s_y_ctrl_idxes{0, 2, 4, 6};
+    if (s_x_ctrl_idxes.count(event.GetInt()) != 0 && !obj->GetAxis()->IsAxisAtHomeX()) {
+        BOOST_LOG_TRIVIAL(info) << "axis x is not at home";
+        show_recenter_dialog();
+        return;
+    } else if (s_y_ctrl_idxes.count(event.GetInt()) != 0 && !obj->GetAxis()->IsAxisAtHomeY()) {
+        BOOST_LOG_TRIVIAL(info) << "axis y is not at home";
+        show_recenter_dialog();
+        return;
+    }
+
+    if (event.GetInt() == 0) {
+        obj->GetAxis()->Ctrl_Axis("Y", 1.0, 10.0f, 3000);
+    } else if (event.GetInt() == 1) {
+        obj->GetAxis()->Ctrl_Axis("X", 1.0, -10.0f, 3000);
+    } else if (event.GetInt() == 2) {
+        obj->GetAxis()->Ctrl_Axis("Y", 1.0, -10.0f, 3000);
+    } else if (event.GetInt() == 3) {
+        obj->GetAxis()->Ctrl_Axis("X", 1.0, 10.0f, 3000);
+    } else if (event.GetInt() == 4) {
+        obj->GetAxis()->Ctrl_Axis("Y", 1.0, 1.0f, 3000);
+    } else if (event.GetInt() == 5) {
+        obj->GetAxis()->Ctrl_Axis("X", 1.0, -1.0f, 3000);
+    } else if (event.GetInt() == 6) {
+        obj->GetAxis()->Ctrl_Axis("Y", 1.0, -1.0f, 3000);
+    } else if (event.GetInt() == 7) {
+        obj->GetAxis()->Ctrl_Axis("X", 1.0, 1.0f, 3000);
+    } else if (event.GetInt() == 8) {
         if (axis_go_home_dlg == nullptr) {
             axis_go_home_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Auto homing"));
             axis_go_home_dlg->update_text(_L("Are you sure you want to trigger auto homing?"));
             axis_go_home_dlg->m_button_ok->SetLabel(_L("Homing"));
-            axis_go_home_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent& e) {
+            axis_go_home_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent &e) {
                 if (obj) {
-                    BOOST_LOG_TRIVIAL(info) << "Axis have go home";
-                    if (obj->is_support_command_homing) {
-                        obj->command_go_home2();
-                    } else {
-                        obj->command_go_home();
-                    }
-
+                    obj->GetAxis()->Ctrl_GoHome();
                 }
             });
         }
         axis_go_home_dlg->on_show();
     }
-
-    //check is at home
-    if (event.GetInt() == 1
-        || event.GetInt() == 3
-        || event.GetInt() == 5
-        || event.GetInt() == 7) {
-        if (!obj->is_axis_at_home("X")) {
-            BOOST_LOG_TRIVIAL(info) << "axis x is not at home";
-            show_recenter_dialog();
-            return;
-        }
-    }
-    else if (event.GetInt() == 0
-        || event.GetInt() == 2
-        || event.GetInt() == 4
-        || event.GetInt() == 6) {
-        if (!obj->is_axis_at_home("Y")) {
-            BOOST_LOG_TRIVIAL(info) << "axis y is not at home";
-            show_recenter_dialog();
-            return;
-        }
-    }
 }
 
-bool StatusPanel::check_axis_z_at_home(MachineObject* obj)
+bool StatusPanel::check_axis_z_at_home(MachineObject *obj)
 {
     if (obj) {
-        if (!obj->is_axis_at_home("Z")) {
+        if (!obj->GetAxis()->IsAxisAtHomeZ()) {
             BOOST_LOG_TRIVIAL(info) << "axis z is not at home";
             show_recenter_dialog();
             return false;
@@ -3942,36 +3983,32 @@ bool StatusPanel::check_axis_z_at_home(MachineObject* obj)
 void StatusPanel::on_axis_ctrl_z_up_10(wxCommandEvent &event)
 {
     if (obj) {
-        obj->command_axis_control("Z", 1.0, -10.0f, 900);
-        if (!check_axis_z_at_home(obj))
-            return;
+        obj->GetAxis()->Ctrl_Axis("Z", 1.0, -10.0f, 900);
+        if (!check_axis_z_at_home(obj)) return;
     }
 }
 
 void StatusPanel::on_axis_ctrl_z_up_1(wxCommandEvent &event)
 {
     if (obj) {
-        obj->command_axis_control("Z", 1.0, -1.0f, 900);
-        if (!check_axis_z_at_home(obj))
-            return;
+        obj->GetAxis()->Ctrl_Axis("Z", 1.0, -1.0f, 900);
+        if (!check_axis_z_at_home(obj)) return;
     }
 }
 
 void StatusPanel::on_axis_ctrl_z_down_1(wxCommandEvent &event)
 {
     if (obj) {
-        obj->command_axis_control("Z", 1.0, 1.0f, 900);
-        if (!check_axis_z_at_home(obj))
-            return;
+        obj->GetAxis()->Ctrl_Axis("Z", 1.0, 1.0f, 900);
+        if (!check_axis_z_at_home(obj)) return;
     }
 }
 
 void StatusPanel::on_axis_ctrl_z_down_10(wxCommandEvent &event)
 {
     if (obj) {
-        obj->command_axis_control("Z", 1.0, 10.0f, 900);
-        if (!check_axis_z_at_home(obj))
-            return;
+        obj->GetAxis()->Ctrl_Axis("Z", 1.0, 10.0f, 900);
+        if (!check_axis_z_at_home(obj)) return;
     }
 }
 
@@ -3985,46 +4022,49 @@ void StatusPanel::axis_ctrl_e_hint(bool up_down)
          ctrl_e_hint_dlg->m_staticText_release_note->SetMaxSize(wxSize(FromDIP(360), -1));
          ctrl_e_hint_dlg->m_staticText_release_note->SetMinSize(wxSize(FromDIP(360), -1));
          ctrl_e_hint_dlg->Fit();*/
-        ctrl_e_hint_dlg = new MessageDialog(this, _L("Please heat the nozzle to above 170 degree before loading or unloading filament."), wxString(_L("Warning")), wxOK | wxCENTER);
+        ctrl_e_hint_dlg = new MessageDialog(this, _L("Please heat the nozzle to above 170 degree before loading or unloading filament."), wxString(_L("Warning")),
+                                            wxOK | wxCENTER);
     }
-      ctrl_e_hint_dlg->ShowModal();
-   // ctrl_e_hint_dlg->on_show();
+    ctrl_e_hint_dlg->ShowModal();
+    // ctrl_e_hint_dlg->on_show();
 }
 
-void StatusPanel::on_axis_ctrl_e_up_10(wxCommandEvent &event)
+void StatusPanel::on_axis_ctrl_e_up_10(wxCommandEvent& event)
 {
     if (obj) {
-        auto current_nozzle_id = obj->m_extder_data.current_extder_id;
-        if (obj->m_extder_data.extders[current_nozzle_id].temp >= TEMP_THRESHOLD_ALLOW_E_CTRL)
+        auto ext = obj->GetExtderSystem()->GetCurrentExtder();
+        if (ext && ext->GetCurrentTemp() >= TEMP_THRESHOLD_ALLOW_E_CTRL) {
             if (obj->is_enable_np) {
-                obj->command_extruder_control(current_nozzle_id, -10.0f);
+                obj->command_extruder_control(ext->GetExtId(), -10.0f);
             } else {
-                obj->command_axis_control("E", 1.0, -10.0f, 900);
+                obj->GetAxis()->Ctrl_Axis("E", 1.0, -10.0f, 900);
             }
-
-        else
+        } else {
             axis_ctrl_e_hint(true);
+        }
     }
 }
 
-void StatusPanel::on_axis_ctrl_e_down_10(wxCommandEvent &event)
+void StatusPanel::on_axis_ctrl_e_down_10(wxCommandEvent& event)
 {
     if (obj) {
-        auto current_nozzle_id = obj->m_extder_data.current_extder_id;
-        if (obj->m_extder_data.extders[current_nozzle_id].temp >= TEMP_THRESHOLD_ALLOW_E_CTRL)
+        auto ext = obj->GetExtderSystem()->GetCurrentExtder();
+        if (ext && ext->GetCurrentTemp() >= TEMP_THRESHOLD_ALLOW_E_CTRL)
+        {
             if (obj->is_enable_np) {
-                obj->command_extruder_control(current_nozzle_id, 10.0f);
+                obj->command_extruder_control(ext->GetExtId(), 10.0f);
             } else {
-                obj->command_axis_control("E", 1.0, 10.0f, 900);
+                obj->GetAxis()->Ctrl_Axis("E", 1.0, 10.0f, 900);
             }
-        else
+        } else {
             axis_ctrl_e_hint(false);
+        }
     }
 }
 
 void StatusPanel::on_set_bed_temp()
 {
-    if (!obj) {return;}
+    if (!obj) { return; }
 
     wxString str = m_tempCtrl_bed->GetTextCtrl()->GetValue();
     try {
@@ -4033,9 +4073,7 @@ void StatusPanel::on_set_bed_temp()
             set_hold_count(m_temp_bed_timeout);
 
             int limit = obj->get_bed_temperature_limit();
-            if (obj->bed_temp_range.size() > 1) {
-                limit = obj->bed_temp_range[1];
-            }
+            if (obj->bed_temp_range.size() > 1) { limit = obj->bed_temp_range[1]; }
 
             if (bed_temp >= limit) {
                 BOOST_LOG_TRIVIAL(info) << "can not set over limit = " << limit << ", set temp = " << bed_temp;
@@ -4052,12 +4090,24 @@ void StatusPanel::on_set_bed_temp()
 
 void StatusPanel::on_set_nozzle_temp(int nozzle_id)
 {
-    if (!obj) {return;}
+    if (!obj) { return; }
 
     try {
         long nozzle_temp;
 
-        if (nozzle_id == MAIN_NOZZLE_ID) {
+        const auto& extder = obj->GetExtderSystem()->GetExtderById(nozzle_id);
+        if (!extder) {
+            return;
+        }
+
+        if (!extder->HasNozzleInstalled()) {
+            // en: The extruder hotend not detected. Cannot set nozzle temperature.
+            MessageDialog msg_dlg(this, _L("Right extruder hotend not detected. Cannot set nozzle temperature."), _L("Warning"), wxICON_WARNING | wxOK);
+            msg_dlg.ShowModal();
+            return;
+        }
+
+        if (nozzle_id == MAIN_EXTRUDER_ID) {
             wxString str = m_tempCtrl_nozzle->GetTextCtrl()->GetValue();
             if (str.ToLong(&nozzle_temp) && obj) {
                 set_hold_count(m_temp_nozzle_timeout);
@@ -4069,12 +4119,12 @@ void StatusPanel::on_set_nozzle_temp(int nozzle_id)
                 if (m_tempCtrl_nozzle->GetCurrType() == TempInputType::TEMP_OF_NORMAL_TYPE) {
                     obj->command_set_nozzle(nozzle_temp);
                 } else {
-                    obj->command_set_nozzle_new(MAIN_NOZZLE_ID, nozzle_temp);
+                    obj->command_set_nozzle_new(MAIN_EXTRUDER_ID, nozzle_temp);
                 }
             }
         }
 
-        if (nozzle_id == DEPUTY_NOZZLE_ID) {
+        if (nozzle_id == DEPUTY_EXTRUDER_ID) {
             wxString str = m_tempCtrl_nozzle_deputy->GetTextCtrl()->GetValue();
             if (str.ToLong(&nozzle_temp) && obj) {
                 set_hold_count(m_temp_nozzle_deputy_timeout);
@@ -4083,7 +4133,7 @@ void StatusPanel::on_set_nozzle_temp(int nozzle_id)
                     m_tempCtrl_nozzle_deputy->SetTagTemp(wxString::Format("%d", nozzle_temp));
                     m_tempCtrl_nozzle_deputy->Warning(false);
                 }
-                obj->command_set_nozzle_new(DEPUTY_NOZZLE_ID, nozzle_temp);
+                obj->command_set_nozzle_new(DEPUTY_EXTRUDER_ID, nozzle_temp);
             }
         }
     } catch (...) {
@@ -4093,7 +4143,7 @@ void StatusPanel::on_set_nozzle_temp(int nozzle_id)
 
 void StatusPanel::on_set_chamber_temp()
 {
-    if (!obj) {return;}
+    if (!obj) { return; }
 
     wxString str = m_tempCtrl_chamber->GetTextCtrl()->GetValue();
     try {
@@ -4106,23 +4156,33 @@ void StatusPanel::on_set_chamber_temp()
                 m_tempCtrl_chamber->Warning(false);
             }
 
-            if (!obj->is_at_heating_mode() && chamber_temp >= obj->chamber_temp_switch_heat)
-            {
+            if (obj->is_in_printing() && obj->GetFan()->GetSupportAirduct() && obj->GetFan()->is_at_cooling_mode()) {
 #ifndef __APPLE__
-                MessageDialog champer_switch_head_dlg(this, _L("If the chamber temperature exceeds 40\u2103, the system will automatically switch to heating mode. "
-                                                                "Please confirm whether to switch."), wxEmptyString, wxICON_WARNING | wxOK | wxCANCEL);
+                MessageDialog champer_switch_head_dlg(this, _L("Chamber temperature cannot be changed in cooling mode while printing."), wxEmptyString, wxICON_WARNING | wxOK);
+#else
+                wxMessageDialog champer_switch_head_dlg(this, _L("Chamber temperature cannot be changed in cooling mode while printing."), wxEmptyString, wxICON_WARNING | wxOK);
+#endif
+                champer_switch_head_dlg.ShowModal();
+                return;
+            } else if (!obj->GetFan()->is_at_heating_mode() && chamber_temp >= obj->GetConfig()->GetChamberTempSwitchHeat()) {
+#ifndef __APPLE__
+                MessageDialog champer_switch_head_dlg(this,
+                                                      _L("If the chamber temperature exceeds 40\u2103, the system will automatically switch to heating mode. "
+                                                         "Please confirm whether to switch."),
+                                                      wxEmptyString, wxICON_WARNING | wxOK | wxCANCEL);
 #else
                 /*STUDIO-10386 MessageDialog here may cause block in macOS, use wxMessageDialog*/
-                wxMessageDialog champer_switch_head_dlg(this, _L("If the chamber temperature exceeds 40\u2103, the system will automatically switch to heating mode. "
-                                                                   "Please confirm whether to switch."), wxEmptyString, wxICON_WARNING | wxOK | wxCANCEL);
+                wxMessageDialog champer_switch_head_dlg(this,
+                                                        _L("If the chamber temperature exceeds 40\u2103, the system will automatically switch to heating mode. "
+                                                           "Please confirm whether to switch."),
+                                                        wxEmptyString, wxICON_WARNING | wxOK | wxCANCEL);
 #endif
                 if (champer_switch_head_dlg.ShowModal() != wxID_OK) { return; }
             }
 
-            obj->command_set_chamber(chamber_temp);
+            obj->GetChamber()->CtrlSetChamberTemp(chamber_temp);
         }
-    }
-    catch (...) {
+    } catch (...) {
         ;
     }
 }
@@ -4137,33 +4197,79 @@ void StatusPanel::update_load_with_temp()
 {
     if (!obj->is_filament_at_extruder()) {
         m_is_load_with_temp = true;
-    }
-    else {
+    } else {
         m_is_load_with_temp = false;
     }
+}
+
+wxString StatusPanel::getTrayName(const std::string amsID, const std::string slotID)
+{
+    if (!amsID.empty() && !slotID.empty())
+    {
+        std::shared_ptr<DevFilaSystem> filaSys = obj->GetFilaSystem();
+        if (filaSys != nullptr)
+        {
+            DevAms* ams = filaSys->GetAmsById(amsID);
+            if (ams != nullptr)
+            {
+               int tray_id = ams->GetTrayId(atoi(slotID.c_str()));
+               return wxGetApp().transition_tridid(tray_id);
+            }
+        }
+    }
+    return wxString();
 }
 
 void StatusPanel::on_ams_load_curr()
 {
     if (obj) {
-        std::string                            curr_ams_id = m_ams_control->GetCurentAms();
-        std::string                            curr_can_id = m_ams_control->GetCurrentCan(curr_ams_id);
+        std::string curr_ams_id = m_ams_control->GetCurentAms();
+        std::string curr_can_id = m_ams_control->GetCurrentCan(curr_ams_id);
 
-
-        update_load_with_temp();
-        //virtual tray
-        if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0 ||
-            curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) == 0)
-        {
-            int vt_slot_idx = 0;
-            if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) == 0)
-            {
-                vt_slot_idx = 1;
+        std::optional<int> extruder_id = std::nullopt;
+        if (obj->GetFilaSwitch() && obj->GetFilaSwitch()->IsInstalled()) {
+            if (!obj->GetFilaSwitch()->IsReady()) {
+                MessageDialog msg_dlg(nullptr, _L("The Filament Track Switch has not been setup. Please setup on printer."), wxEmptyString, wxICON_WARNING | wxOK);
+                msg_dlg.ShowModal();
+                return;
             }
 
-            int old_temp = -1;
-            int new_temp = -1;
-            AmsTray* curr_tray = &obj->vt_slot[vt_slot_idx];
+            std::vector<std::pair<std::string, std::string>> extruderSlots(2, {"", ""});
+            if (auto ext = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID); ext.has_value())
+            {
+                if (ext->HasFilamentInExt())
+                {
+                    extruderSlots[MAIN_EXTRUDER_ID] = {ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id};
+                }
+            }
+            if (auto ext = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID); ext.has_value())
+            {
+                if (ext->HasFilamentInExt())
+                {
+                    extruderSlots[DEPUTY_EXTRUDER_ID] = {ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id};
+                }
+            }
+
+            FeedDirectionDialog dialog(nullptr, 2, obj->printer_type);
+            dialog.SetExtruderMapping(obj, curr_ams_id, curr_can_id, extruderSlots);
+            auto rtn = dialog.ShowModal();
+
+            if (rtn != wxID_OK)
+            {
+                return;
+            }
+            extruder_id = dialog.GetExtruderID();
+        }
+
+        update_load_with_temp();
+        // virtual tray
+        if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0 || curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) == 0) {
+            int vt_slot_idx = 0;
+            if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) == 0) { vt_slot_idx = 1; }
+
+            int         old_temp  = -1;
+            int         new_temp  = -1;
+            DevAmsTray *curr_tray = &obj->vt_slot[vt_slot_idx];
 
             if (!curr_tray) return;
 
@@ -4172,34 +4278,31 @@ void StatusPanel::on_ams_load_curr()
                     old_temp = (atoi(curr_tray->nozzle_temp_min.c_str()) + atoi(curr_tray->nozzle_temp_max.c_str())) / 2;
                 if (!curr_tray->nozzle_temp_max.empty() && !curr_tray->nozzle_temp_min.empty())
                     new_temp = (atoi(curr_tray->nozzle_temp_min.c_str()) + atoi(curr_tray->nozzle_temp_max.c_str())) / 2;
-            }
-            catch (...) {
+            } catch (...) {
                 ;
             }
 
             if (obj->is_enable_np || obj->is_enable_ams_np) {
                 try {
-                    if (!curr_ams_id.empty() && !curr_can_id.empty()) {
-                        obj->command_ams_change_filament(true, curr_ams_id, "0", old_temp, new_temp);
-                    }
+                    if (!curr_ams_id.empty() && !curr_can_id.empty()) { obj->command_ams_change_filament(true, curr_ams_id, "0", old_temp, new_temp, extruder_id); }
                 } catch (...) {}
             } else {
-                obj->command_ams_change_filament(true, "254", "0", old_temp, new_temp);
+                obj->command_ams_change_filament(true, "254", "0", old_temp, new_temp, extruder_id);
             }
         }
 
-        std::map<std::string, Ams*>::iterator it = obj->amsList.find(curr_ams_id);
-        if (it == obj->amsList.end()) {
+        std::map<std::string, DevAms *>::iterator it = obj->GetFilaSystem()->GetAmsList().find(curr_ams_id);
+        if (it == obj->GetFilaSystem()->GetAmsList().end()) {
             BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_ams_id << " failed";
             return;
         }
-        auto tray_it = it->second->trayList.find(curr_can_id);
-        if (tray_it == it->second->trayList.end()) {
+        auto tray_it = it->second->GetTrays().find(curr_can_id);
+        if (tray_it == it->second->GetTrays().end()) {
             BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_can_id << " failed";
             return;
         }
-        AmsTray* curr_tray = obj->get_curr_tray();
-        AmsTray* targ_tray = obj->get_ams_tray(curr_ams_id, curr_can_id);
+        DevAmsTray *curr_tray = obj->get_curr_tray();
+        DevAmsTray *targ_tray = obj->get_ams_tray(curr_ams_id, curr_can_id);
 
         int old_temp = -1;
         int new_temp = -1;
@@ -4219,59 +4322,49 @@ void StatusPanel::on_ams_load_curr()
 
         if (obj->is_enable_np) {
             try {
-                if (!curr_ams_id.empty() && !curr_can_id.empty()) {
-                    obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp);
-                }
-            }
-            catch (...){}
+                if (!curr_ams_id.empty() && !curr_can_id.empty()) { obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp, extruder_id); }
+            } catch (...) {}
         } else {
-            obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp);
+            obj->command_ams_change_filament(true, curr_ams_id, curr_can_id, old_temp, new_temp, extruder_id);
         }
     }
 }
 
-void StatusPanel::on_ams_load_vams(wxCommandEvent& event) {
+void StatusPanel::on_ams_load_vams(wxCommandEvent &event)
+{
     BOOST_LOG_TRIVIAL(info) << "on_ams_load_vams_tray";
 
     m_ams_control->SwitchAms(std::to_string(VIRTUAL_TRAY_MAIN_ID));
     on_ams_load_curr();
-    if (m_print_error_dlg) {
-        m_print_error_dlg->on_hide();
-    }
 }
 
 void StatusPanel::on_ams_switch(SimpleEvent &event)
 {
-    if(obj){
-
+    if (obj) {
         /*right*/
-        if (obj->m_extder_data.extders.size() > 0) {
-            auto ext = obj->m_extder_data.extders[MAIN_NOZZLE_ID];
-            if (ext.ext_has_filament) {
-                if (ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, "0", AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP3);
-                } else {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-                }
+        if (auto ext = obj->GetExtderSystem()->GetExtderById(MAIN_EXTRUDER_ID); ext.has_value()) {
+            if (ext->HasFilamentInExt()) {
+                m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, MAIN_EXTRUDER_ID,
+                                          AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
             } else {
-                m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
+                m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, MAIN_EXTRUDER_ID,
+                                          AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
             }
-            m_ams_control->SetExtruder(ext.ext_has_filament, MAIN_NOZZLE_ID, ext.snow.ams_id, ext.snow.slot_id);
+
+            m_ams_control->SetExtruder(ext->HasFilamentInExt(), MAIN_EXTRUDER_ID, ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id);
         }
 
         /*left*/
-        if (obj->m_extder_data.extders.size() > 1) {
-            auto ext = obj->m_extder_data.extders[DEPUTY_NOZZLE_ID];
-            if (ext.ext_has_filament) {
-                if (ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || ext.snow.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, "0", AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP3);
-                } else {
-                    m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
-                }
+        if (auto ext = obj->GetExtderSystem()->GetExtderById(DEPUTY_EXTRUDER_ID); ext.has_value()) {
+            if (ext->HasFilamentInExt()) {
+                m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, DEPUTY_EXTRUDER_ID,
+                                          AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
             } else {
-                m_ams_control->SetAmsStep(ext.snow.ams_id, ext.snow.slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
+                m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, DEPUTY_EXTRUDER_ID,
+                                          AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
             }
-            m_ams_control->SetExtruder(ext.ext_has_filament, DEPUTY_NOZZLE_ID, ext.snow.ams_id, ext.snow.slot_id);
+
+            m_ams_control->SetExtruder(ext->HasFilamentInExt(), DEPUTY_EXTRUDER_ID, ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id);
         }
     }
 }
@@ -4284,8 +4377,8 @@ void StatusPanel::on_ams_unload(SimpleEvent &event)
 
         if (obj->is_enable_np) {
             try {
-                for (auto ext : obj->m_extder_data.extders) {
-                    if (ext.snow.ams_id == curr_ams_id && ext.snow.slot_id == curr_can_id) { obj->command_ams_change_filament(false, curr_ams_id, "255"); }
+                for (auto ext : obj->GetExtderSystem()->GetExtruders()) {
+                    if (ext.GetSlotNow().ams_id == curr_ams_id && ext.GetSlotNow().slot_id == curr_can_id) { obj->command_ams_change_filament(false, curr_ams_id, "255"); }
                 }
             } catch (...) {}
         } else {
@@ -4294,10 +4387,10 @@ void StatusPanel::on_ams_unload(SimpleEvent &event)
     }
 }
 
-void StatusPanel::on_ams_filament_backup(SimpleEvent& event)
+void StatusPanel::on_ams_filament_backup(SimpleEvent &event)
 {
     if (obj) {
-        AmsReplaceMaterialDialog* m_replace_material_popup = new AmsReplaceMaterialDialog(this);
+        AmsReplaceMaterialDialog *m_replace_material_popup = new AmsReplaceMaterialDialog(this);
         m_replace_material_popup->update_machine_obj(obj);
         m_replace_material_popup->ShowModal();
     }
@@ -4305,42 +4398,24 @@ void StatusPanel::on_ams_filament_backup(SimpleEvent& event)
 
 void StatusPanel::on_ams_setting_click(SimpleEvent &event)
 {
-    if (!m_ams_setting_dlg) m_ams_setting_dlg = new AMSSetting((wxWindow *) this, wxID_ANY);
     if (obj) {
-        update_ams_insert_material(obj);
-        m_ams_setting_dlg->update_starting_read_mode(obj->ams_power_on_flag);
-        m_ams_setting_dlg->update_ams_img(DeviceManager::get_printer_ams_img(obj->printer_type));
-        std::string ams_id = m_ams_control->GetCurentShowAms();
-        if (obj->amsList.size() == 0) {
-            /* wxString txt = _L("AMS settings are not supported for external spool");
-             MessageDialog msg_dlg(nullptr, txt, wxEmptyString, wxICON_WARNING | wxOK);
-             msg_dlg.ShowModal();*/
-            return;
-        } else {
-            try {
-                int ams_id_int = atoi(ams_id.c_str());
-                m_ams_setting_dlg->ams_id = ams_id_int;
-                m_ams_setting_dlg->ams_support_remain = obj->is_support_update_remain;
-                m_ams_setting_dlg->Show();
-            }
-            catch (...) {
-                ;
-            }
-        }
+        if (!m_ams_setting_dlg) { m_ams_setting_dlg = new AMSSetting((wxWindow *) this, wxID_ANY); }
+
+        m_ams_setting_dlg->UpdateByObj(obj);
+        m_ams_setting_dlg->Show();
     }
 }
 
 void StatusPanel::on_filament_extrusion_cali(wxCommandEvent &event)
 {
-    if (!m_extrusion_cali_dlg)
-        m_extrusion_cali_dlg = new ExtrusionCalibration((wxWindow*)this, wxID_ANY);
+    if (!m_extrusion_cali_dlg) m_extrusion_cali_dlg = new ExtrusionCalibration((wxWindow *) this, wxID_ANY);
 
     if (obj) {
         m_extrusion_cali_dlg->obj = obj;
-        std::string ams_id = m_ams_control->GetCurentAms();
-        std::string tray_id = m_ams_control->GetCurrentCan(ams_id);
+        std::string ams_id        = m_ams_control->GetCurentAms();
+        std::string tray_id       = m_ams_control->GetCurrentCan(ams_id);
         if (tray_id.empty() && ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) != 0) {
-            wxString txt = _L("Please select an AMS slot before calibration");
+            wxString      txt = _L("Please select an AMS slot before calibration");
             MessageDialog msg_dlg(nullptr, txt, wxEmptyString, wxICON_WARNING | wxOK);
             msg_dlg.ShowModal();
             return;
@@ -4349,34 +4424,28 @@ void StatusPanel::on_filament_extrusion_cali(wxCommandEvent &event)
         int ams_id_int  = 0;
         int tray_id_int = 0;
 
-
         // set ams_filament id is is bbl filament
-        if (ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
-            tray_id_int = VIRTUAL_TRAY_MAIN_ID;
+        if (devPrinterUtil::IsVirtualSlot(ams_id)) {
+            // tray_id_int                           = VIRTUAL_TRAY_MAIN_ID;
             m_extrusion_cali_dlg->ams_filament_id = "";
-        }
-        else {
-            ams_id_int = atoi(ams_id.c_str());
+        } else {
+            ams_id_int  = atoi(ams_id.c_str());
             tray_id_int = atoi(tray_id.c_str());
 
-            auto it = obj->amsList.find(ams_id);
-            if (it != obj->amsList.end()) {
-                auto tray_it = it->second->trayList.find(tray_id);
-                if (tray_it != it->second->trayList.end()) {
-                    if (MachineObject::is_bbl_filament(tray_it->second->tag_uid))
-                        m_extrusion_cali_dlg->ams_filament_id = tray_it->second->setting_id;
-                    else
-                        m_extrusion_cali_dlg->ams_filament_id = "";
-                }
+            if (auto tray = obj->GetFilaSystem()->GetAmsTray(ams_id, tray_id)) {
+                if (DevFilaSystem::IsBBL_Filament(tray->tag_uid))
+                    m_extrusion_cali_dlg->ams_filament_id = tray->setting_id;
+                else
+                    m_extrusion_cali_dlg->ams_filament_id = "";
             }
         }
 
         try {
-            m_extrusion_cali_dlg->ams_id = ams_id_int;
-            m_extrusion_cali_dlg->tray_id = tray_id_int;
+            m_extrusion_cali_dlg->m_ams_id  = ams_id_int;
+            m_extrusion_cali_dlg->m_slot_id = tray_id_int;
             m_extrusion_cali_dlg->SetPosition(m_staticText_control->GetScreenPosition());
             m_extrusion_cali_dlg->Popup();
-        } catch(...) {
+        } catch (...) {
             ;
         }
     }
@@ -4387,15 +4456,15 @@ void StatusPanel::on_filament_edit(wxCommandEvent &event)
     // update params
     if (!m_filament_setting_dlg) m_filament_setting_dlg = new AMSMaterialsSetting((wxWindow *) this, wxID_ANY);
 
-    int current_position_x = m_ams_control->GetScreenPosition().x;
-    int current_position_y = m_ams_control->GetScreenPosition().y - FromDIP(40);
-    auto drect = wxDisplay(GetParent()).GetGeometry().GetHeight() - FromDIP(50);
+    int  current_position_x = m_ams_control->GetScreenPosition().x;
+    int  current_position_y = m_ams_control->GetScreenPosition().y - FromDIP(40);
+    auto drect              = wxDisplay(GetParent()).GetGeometry().GetHeight() - FromDIP(50);
     current_position_y = current_position_y + m_filament_setting_dlg->GetSize().GetHeight() > drect ? drect - m_filament_setting_dlg->GetSize().GetHeight() : current_position_y;
 
     if (obj) {
         m_filament_setting_dlg->obj = obj;
 
-        int ams_id = event.GetInt();
+        int ams_id  = event.GetInt();
         int slot_id = event.GetString().IsEmpty() ? 0 : std::stoi(event.GetString().ToStdString());
 
         try {
@@ -4408,34 +4477,32 @@ void StatusPanel::on_filament_edit(wxCommandEvent &event)
             std::string temp_min;
             wxString    k_val;
             wxString    n_val;
-            auto        it = obj->amsList.find(std::to_string(ams_id));
-            if (it != obj->amsList.end()) {
-                auto tray_it = it->second->trayList.find(std::to_string(slot_id));
-                if (tray_it != it->second->trayList.end()) {
-                    k_val         = wxString::Format("%.3f", tray_it->second->k);
-                    n_val         = wxString::Format("%.3f", tray_it->second->n);
-                    wxColor color = AmsTray::decode_color(tray_it->second->color);
-                    // m_filament_setting_dlg->set_color(color);
 
-                    std::vector<wxColour> cols;
-                    for (auto col : tray_it->second->cols) { cols.push_back(AmsTray::decode_color(col)); }
-                    m_filament_setting_dlg->set_ctype(tray_it->second->ctype);
-                    m_filament_setting_dlg->ams_filament_id = tray_it->second->setting_id;
+            auto tray = obj->GetFilaSystem()->GetAmsTray(std::to_string(ams_id), std::to_string(slot_id));
+            if (tray) {
+                k_val         = wxString::Format("%.3f", tray->k);
+                n_val         = wxString::Format("%.3f", tray->n);
+                wxColor color = DevAmsTray::decode_color(tray->color);
+                // m_filament_setting_dlg->set_color(color);
 
-                    if (m_filament_setting_dlg->ams_filament_id.empty()) {
-                        m_filament_setting_dlg->set_empty_color(color);
-                    } else {
-                        m_filament_setting_dlg->set_color(color);
-                        m_filament_setting_dlg->set_colors(cols);
-                    }
+                std::vector<wxColour> cols;
+                for (auto col : tray->cols) { cols.push_back(DevAmsTray::decode_color(col)); }
+                m_filament_setting_dlg->set_ctype(tray->ctype);
+                m_filament_setting_dlg->ams_filament_id = tray->setting_id;
 
-                    m_filament_setting_dlg->m_is_third = !MachineObject::is_bbl_filament(tray_it->second->tag_uid);
-                    if (!m_filament_setting_dlg->m_is_third) {
-                        sn_number = tray_it->second->uuid;
-                        filament  = tray_it->second->sub_brands;
-                        temp_max  = tray_it->second->nozzle_temp_max;
-                        temp_min  = tray_it->second->nozzle_temp_min;
-                    }
+                if (m_filament_setting_dlg->ams_filament_id.empty()) {
+                    m_filament_setting_dlg->set_empty_color(color);
+                } else {
+                    m_filament_setting_dlg->set_color(color);
+                    m_filament_setting_dlg->set_colors(cols);
+                }
+
+                m_filament_setting_dlg->m_is_third = !DevFilaSystem::IsBBL_Filament(tray->tag_uid);
+                if (!m_filament_setting_dlg->m_is_third) {
+                    sn_number = tray->uuid;
+                    filament  = tray->sub_brands;
+                    temp_max  = tray->nozzle_temp_max;
+                    temp_min  = tray->nozzle_temp_min;
                 }
             }
 
@@ -4450,49 +4517,47 @@ void StatusPanel::on_filament_edit(wxCommandEvent &event)
 void StatusPanel::on_ext_spool_edit(wxCommandEvent &event)
 {
     // update params
-    if (!m_filament_setting_dlg) m_filament_setting_dlg = new AMSMaterialsSetting((wxWindow*)this, wxID_ANY);
+    if (!m_filament_setting_dlg) m_filament_setting_dlg = new AMSMaterialsSetting((wxWindow *) this, wxID_ANY);
 
-    int current_position_x = m_ams_control->GetScreenPosition().x;
-    int current_position_y = m_ams_control->GetScreenPosition().y - FromDIP(40);
-    auto drect = wxDisplay(GetParent()).GetGeometry().GetHeight() - FromDIP(50);
+    int  current_position_x = m_ams_control->GetScreenPosition().x;
+    int  current_position_y = m_ams_control->GetScreenPosition().y - FromDIP(40);
+    auto drect              = wxDisplay(GetParent()).GetGeometry().GetHeight() - FromDIP(50);
     current_position_y = current_position_y + m_filament_setting_dlg->GetSize().GetHeight() > drect ? drect - m_filament_setting_dlg->GetSize().GetHeight() : current_position_y;
 
     if (obj) {
         m_filament_setting_dlg->obj = obj;
 
-        int ams_id                     = event.GetInt();
-        int slot_id                    = event.GetString().IsEmpty() ? 0 : std::stoi(event.GetString().ToStdString());
+        int ams_id  = event.GetInt();
+        int slot_id = event.GetString().IsEmpty() ? 0 : std::stoi(event.GetString().ToStdString());
 
-        m_filament_setting_dlg->ams_id = ams_id;
-        m_filament_setting_dlg->slot_id  = slot_id;
-        int nozzle_index = ams_id == VIRTUAL_TRAY_MAIN_ID ? 0 : 1;
+        m_filament_setting_dlg->ams_id  = ams_id;
+        m_filament_setting_dlg->slot_id = slot_id;
+        int nozzle_index                = ams_id == VIRTUAL_TRAY_MAIN_ID ? 0 : 1;
 
         try {
             std::string sn_number;
             std::string filament;
             std::string temp_max;
             std::string temp_min;
-            wxString k_val;
-            wxString n_val;
+            wxString    k_val;
+            wxString    n_val;
             k_val                                   = wxString::Format("%.3f", obj->vt_slot[nozzle_index].k);
             n_val                                   = wxString::Format("%.3f", obj->vt_slot[nozzle_index].n);
-            wxColor color                           = AmsTray::decode_color(obj->vt_slot[nozzle_index].color);
+            wxColor color                           = DevAmsTray::decode_color(obj->vt_slot[nozzle_index].color);
             m_filament_setting_dlg->ams_filament_id = obj->vt_slot[nozzle_index].setting_id;
 
             std::vector<wxColour> cols;
-            for (auto col : obj->vt_slot[nozzle_index].cols) {
-                cols.push_back(AmsTray::decode_color(col));
-            }
+            for (auto col : obj->vt_slot[nozzle_index].cols) { cols.push_back(DevAmsTray::decode_color(col)); }
             m_filament_setting_dlg->set_ctype(obj->vt_slot[nozzle_index].ctype);
 
             if (m_filament_setting_dlg->ams_filament_id.empty()) {
                 m_filament_setting_dlg->set_empty_color(color);
-            }
-            else {
+            } else {
                 m_filament_setting_dlg->set_color(color);
+                m_filament_setting_dlg->set_colors(cols);
             }
 
-            m_filament_setting_dlg->m_is_third = !MachineObject::is_bbl_filament(obj->vt_slot[nozzle_index].tag_uid);
+            m_filament_setting_dlg->m_is_third = !DevFilaSystem::IsBBL_Filament(obj->vt_slot[nozzle_index].tag_uid);
             if (!m_filament_setting_dlg->m_is_third) {
                 sn_number = obj->vt_slot[nozzle_index].uuid;
                 filament  = obj->vt_slot[nozzle_index].sub_brands;
@@ -4500,10 +4565,9 @@ void StatusPanel::on_ext_spool_edit(wxCommandEvent &event)
                 temp_min  = obj->vt_slot[nozzle_index].nozzle_temp_min;
             }
 
-            m_filament_setting_dlg->Move(wxPoint(current_position_x,current_position_y));
+            m_filament_setting_dlg->Move(wxPoint(current_position_x, current_position_y));
             m_filament_setting_dlg->Popup(filament, sn_number, temp_min, temp_max, k_val, n_val);
-        }
-        catch (...) {
+        } catch (...) {
             ;
         }
     }
@@ -4512,48 +4576,43 @@ void StatusPanel::on_ext_spool_edit(wxCommandEvent &event)
 void StatusPanel::on_ams_refresh_rfid(wxCommandEvent &event)
 {
     if (obj) {
-
-        //std::string curr_ams_id = m_ams_control->GetCurentAms();
-        if (event.GetInt() < 0 || event.GetInt() > VIRTUAL_TRAY_MAIN_ID){
-            return;
-        }
+        // std::string curr_ams_id = m_ams_control->GetCurentAms();
+        if (event.GetInt() < 0 || event.GetInt() > VIRTUAL_TRAY_MAIN_ID) { return; }
         std::string curr_ams_id = std::to_string(event.GetInt());
         // do not support refresh rfid for VIRTUAL_TRAY_MAIN_ID
-        if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
-            return;
-        }
+        if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) { return; }
         std::string curr_can_id = event.GetString().ToStdString();
 
-        std::map<std::string, Ams *>::iterator ams_it = obj->amsList.find(curr_ams_id);
-        if (ams_it == obj->amsList.end()) {
+        std::map<std::string, DevAms *>::iterator it = obj->GetFilaSystem()->GetAmsList().find(curr_ams_id);
+        if (it == obj->GetFilaSystem()->GetAmsList().end()) {
             BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_ams_id << " failed";
             return;
         }
-        auto slot_it = ams_it->second->trayList.find(curr_can_id);
-        if (slot_it == ams_it->second->trayList.end()) {
+        auto slot_it = it->second->GetTrays().find(curr_can_id);
+        if (slot_it == it->second->GetTrays().end()) {
             BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_can_id << " failed";
             return;
         }
 
         auto has_filament_at_extruder = false;
-        auto use_new_command = false;
+        auto use_new_command          = false;
 
         if (obj->is_enable_np || obj->is_enable_ams_np) {
             use_new_command = true;
-            if (ams_it->second->nozzle < obj->m_extder_data.extders.size()) {
-                has_filament_at_extruder = obj->m_extder_data.extders[ams_it->second->nozzle].ext_has_filament;
+            auto current_extruder_id = it->second->GetCurrentExtruderId();
+            if (current_extruder_id.has_value()) {
+                has_filament_at_extruder = obj->GetExtderSystem()->HasFilamentInExt(current_extruder_id.value());
             }
         } else {
             has_filament_at_extruder = obj->is_filament_at_extruder();
         }
 
         if (has_filament_at_extruder) {
-            MessageDialog msg_dlg(nullptr, _L("Cannot read filament info: the filament is loaded to the tool head,please unload the filament and try again."), wxEmptyString,
+            MessageDialog msg_dlg(nullptr, _L("Cannot read filament info: the filament is loaded to the toolhead, please unload the filament and try again."), wxEmptyString,
                                   wxICON_WARNING | wxYES);
             msg_dlg.ShowModal();
             return;
         }
-
 
         try {
             if (!use_new_command) {
@@ -4561,9 +4620,7 @@ void StatusPanel::on_ams_refresh_rfid(wxCommandEvent &event)
                 obj->command_ams_refresh_rfid(std::to_string(tray_index));
             }
 
-            if (use_new_command) {
-                obj->command_ams_refresh_rfid2(stoi(curr_ams_id), stoi(curr_can_id));
-            }
+            if (use_new_command) { obj->command_ams_refresh_rfid2(stoi(curr_ams_id), stoi(curr_can_id)); }
 
         } catch (...) {
             ;
@@ -4574,20 +4631,20 @@ void StatusPanel::on_ams_refresh_rfid(wxCommandEvent &event)
 void StatusPanel::on_ams_selected(wxCommandEvent &event)
 {
     if (obj) {
-        std::string curr_ams_id = m_ams_control->GetCurentAms();
+        std::string curr_ams_id          = m_ams_control->GetCurentAms();
         std::string curr_selected_ams_id = std::to_string(event.GetInt());
 
         if (curr_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
             return;
         } else {
-            std::string curr_can_id = event.GetString().ToStdString();
-            std::map<std::string, Ams *>::iterator it = obj->amsList.find(curr_ams_id);
-            if (it == obj->amsList.end()) {
+            std::string                               curr_can_id = event.GetString().ToStdString();
+            std::map<std::string, DevAms *>::iterator it          = obj->GetFilaSystem()->GetAmsList().find(curr_ams_id);
+            if (it == obj->GetFilaSystem()->GetAmsList().end()) {
                 BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_ams_id << " failed";
                 return;
             }
-            auto tray_it = it->second->trayList.find(curr_can_id);
-            if (tray_it == it->second->trayList.end()) {
+            auto tray_it = it->second->GetTrays().find(curr_can_id);
+            if (tray_it == it->second->GetTrays().end()) {
                 BOOST_LOG_TRIVIAL(trace) << "ams: find " << curr_can_id << " failed";
                 return;
             }
@@ -4601,162 +4658,40 @@ void StatusPanel::on_ams_selected(wxCommandEvent &event)
     }
 }
 
-void StatusPanel::on_ams_guide(wxCommandEvent& event)
+void StatusPanel::on_ams_guide(wxCommandEvent &event)
 {
     wxString ams_wiki_url;
-    if (m_ams_control && m_ams_control->m_is_none_ams_mode == AMSModel::GENERIC_AMS) {
+    if (m_ams_control && m_ams_control->m_is_none_ams_mode == DevAmsType::AMS) {
         ams_wiki_url = "https://wiki.bambulab.com/en/software/bambu-studio/use-ams-on-bambu-studio";
-    }
-    else if (m_ams_control && m_ams_control->m_is_none_ams_mode == AMSModel::AMS_LITE) {
+    } else if (m_ams_control && m_ams_control->m_is_none_ams_mode == DevAmsType::AMS_LITE) {
         ams_wiki_url = "https://wiki.bambulab.com/en/ams-lite";
-    }
-    else {
+    } else {
         ams_wiki_url = "https://wiki.bambulab.com/en/software/bambu-studio/use-ams-on-bambu-studio";
     }
 
     wxLaunchDefaultBrowser(ams_wiki_url);
 }
 
-void StatusPanel::on_ams_retry(wxCommandEvent& event)
+void StatusPanel::on_ams_retry(wxCommandEvent &event)
 {
     BOOST_LOG_TRIVIAL(info) << "on_ams_retry";
-    if (obj) {
-        obj->command_ams_control("resume");
-    }
+    if (obj) { obj->command_ams_control("resume"); }
 }
 
-void StatusPanel::on_print_error_done(wxCommandEvent& event)
+void StatusPanel::on_fan_changed(wxCommandEvent &event)
 {
-    BOOST_LOG_TRIVIAL(info) << "on_print_error_done";
-    if (obj) {
-        obj->command_ams_control("done");
-        if (m_print_error_dlg) {
-            m_print_error_dlg->on_hide();
-        }if (m_print_error_dlg_no_action) {
-            m_print_error_dlg_no_action->on_hide();
-        }
-    }
-}
-
-void StatusPanel::on_print_error_dlg_btn_clicked(wxCommandEvent& event)
-{
-    if (obj)
-    {
-        PrintErrorDialog::PrintErrorButton btn_id = static_cast<PrintErrorDialog::PrintErrorButton>(event.GetInt());
-        switch (btn_id) {
-            case Slic3r::GUI::PrintErrorDialog::RESUME_PRINTING: {
-                obj->command_hms_resume(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::RESUME_PRINTING_DEFECTS: {
-                obj->command_hms_resume(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::RESUME_PRINTING_PROBELM_SOLVED: {
-                obj->command_hms_resume(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::STOP_PRINTING: {
-                obj->command_hms_stop(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::CHECK_ASSISTANT: {
-                wxGetApp().mainframe->m_monitor->jump_to_HMS(event); // go to assistant page
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::FILAMENT_EXTRUDED: {
-                obj->command_ams_control("done");
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::RETRY_FILAMENT_EXTRUDED: {
-                obj->command_ams_control("resume");
-                return;// do not hide the dialogs
-            }
-            case Slic3r::GUI::PrintErrorDialog::CONTINUE: {
-                obj->command_ams_control("resume");
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::LOAD_VIRTUAL_TRAY: {
-                m_ams_control->SwitchAms(std::to_string(VIRTUAL_TRAY_MAIN_ID));
-                on_ams_load_curr();
-                break;/*AP, unknown what it is*/
-            }
-            case Slic3r::GUI::PrintErrorDialog::OK_BUTTON: {
-                obj->command_clean_print_error(obj->subtask_id_, obj->print_error);
-                break;/*do nothing*/
-            }
-            case Slic3r::GUI::PrintErrorDialog::FILAMENT_LOAD_RESUME: {
-                obj->command_hms_resume(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::JUMP_TO_LIVEVIEW: {
-                m_media_play_ctrl->jump_to_play();
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::NO_REMINDER_NEXT_TIME: {
-                obj->command_hms_idle_ignore(std::to_string(before_error_code), 0); /*the type is 0, supported by AP*/
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::IGNORE_NO_REMINDER_NEXT_TIME: {
-                obj->command_hms_ignore(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::IGNORE_RESUME: {
-                obj->command_hms_ignore(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::PROBLEM_SOLVED_RESUME: {
-                obj->command_hms_resume(std::to_string(before_error_code), obj->job_id_);
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::STOP_BUZZER: {
-                obj->command_stop_buzzer();
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::RETRY_PROBLEM_SOLVED: {
-                obj->command_ams_control("resume");
-                break;
-            }
-            case Slic3r::GUI::PrintErrorDialog::ERROR_BUTTON_COUNT: break;
-            default: break;
-        }
-
-        if (m_print_error_dlg) { m_print_error_dlg->on_hide(); }
-        if (m_print_error_dlg_no_action) { m_print_error_dlg_no_action->on_hide();}
-    }
-}
-
-void StatusPanel::on_fan_changed(wxCommandEvent& event)
-{
-    auto type = event.GetInt();
+    auto type  = event.GetInt();
     auto speed = atoi(event.GetString().c_str());
     set_hold_count(this->m_switch_cham_fan_timeout);
-    return;
-
-    if (type == MachineObject::FanType::COOLING_FAN) {
-        set_hold_count(this->m_switch_nozzle_fan_timeout);
-        /*m_switch_nozzle_fan->SetValue(speed > 0 ? true : false);
-        m_switch_nozzle_fan->setFanValue(speed * 10);*/
-    }
-    else if (type == MachineObject::FanType::BIG_COOLING_FAN) {
-        set_hold_count(this->m_switch_printing_fan_timeout);
-        /*m_switch_printing_fan->SetValue(speed > 0 ? true : false);
-        m_switch_printing_fan->setFanValue(speed * 10);*/
-    }
-    else if (type == MachineObject::FanType::CHAMBER_FAN) {
-        set_hold_count(this->m_switch_cham_fan_timeout);
-        /*m_switch_cham_fan->SetValue(speed > 0 ? true : false);
-        m_switch_cham_fan->setFanValue(speed * 10);*/
-    }
 }
 
-void StatusPanel::on_cham_temp_kill_focus(wxFocusEvent& event)
+void StatusPanel::on_cham_temp_kill_focus(wxFocusEvent &event)
 {
     event.Skip();
     cham_temp_input = false;
 }
 
-void StatusPanel::on_cham_temp_set_focus(wxFocusEvent& event)
+void StatusPanel::on_cham_temp_set_focus(wxFocusEvent &event)
 {
     event.Skip();
     cham_temp_input = true;
@@ -4799,9 +4734,12 @@ void StatusPanel::on_switch_speed(wxCommandEvent &event)
 #else
     PopupWindow *popUp = new PopupWindow(m_switch_speed);
 #endif
+#ifdef __WXMSW__
+    popUp->BindUnfocusEvent();
+#endif
     popUp->SetBackgroundColour(StateColor::darkModeColorFor(0xeeeeee));
-    StepCtrl *step = new StepCtrl(popUp, wxID_ANY);
-    wxSizer *sizer = new wxBoxSizer(wxHORIZONTAL);
+    StepCtrl *step  = new StepCtrl(popUp, wxID_ANY);
+    wxSizer  *sizer = new wxBoxSizer(wxHORIZONTAL);
     sizer->Add(step, 1, wxEXPAND, 0);
     popUp->SetSizer(sizer);
     auto em = em_unit(this);
@@ -4815,23 +4753,20 @@ void StatusPanel::on_switch_speed(wxCommandEvent &event)
     // default speed lvl
     int selected_item = 1;
     if (obj) {
-        int speed_lvl_idx = obj->printing_speed_lvl - 1;
-        if (speed_lvl_idx >= 0 && speed_lvl_idx < 4) {
-            selected_item = speed_lvl_idx;
-        }
+        int speed_lvl_idx = obj->GetPrintingSpeedLevel() - 1;
+        if (speed_lvl_idx >= 0 && speed_lvl_idx < 4) { selected_item = speed_lvl_idx; }
     }
     step->SelectItem(selected_item);
 
     if (!obj->is_in_printing()) {
-        step->Bind(wxEVT_LEFT_DOWN, [](auto& e) {
-            return; });
+        step->Bind(wxEVT_LEFT_DOWN, [](auto &e) { return; });
     }
 
     step->Bind(EVT_STEP_CHANGED, [this](auto &e) {
-        this->speed_lvl        = e.GetInt() + 1;
+        this->speed_lvl = e.GetInt() + 1;
         if (obj) {
             set_hold_count(this->speed_lvl_timeout);
-            obj->command_set_printing_speed((PrintingSpeedLevel)this->speed_lvl);
+            obj->command_set_printing_speed((DevPrintingSpeedLevel) this->speed_lvl);
         }
     });
     popUp->Bind(wxEVT_SHOW, [this, popUp](auto &e) {
@@ -4839,7 +4774,7 @@ void StatusPanel::on_switch_speed(wxCommandEvent &event)
             popUp->Destroy();
             speed_dismiss_time = boost::posix_time::microsec_clock::universal_time();
         }
-        });
+    });
 
     wxPoint pos = m_switch_speed->ClientToScreen(wxPoint(0, -6));
     popUp->Position(pos, {0, m_switch_speed->GetSize().y + 12});
@@ -4848,19 +4783,19 @@ void StatusPanel::on_switch_speed(wxCommandEvent &event)
 
 void StatusPanel::on_printing_fan_switch(wxCommandEvent &event)
 {
-   /* if (!obj) return;
+    /* if (!obj) return;
 
-    bool value = m_switch_printing_fan->GetValue();
+     bool value = m_switch_printing_fan->GetValue();
 
-    if (value) {
-        obj->command_control_fan(MachineObject::FanType::BIG_COOLING_FAN, true);
-        m_switch_printing_fan->SetValue(true);
-        set_hold_count(this->m_switch_printing_fan_timeout);
-    } else {
-        obj->command_control_fan(MachineObject::FanType::BIG_COOLING_FAN, false);
-        m_switch_printing_fan->SetValue(false);
-        set_hold_count(this->m_switch_printing_fan_timeout);
-    }*/
+     if (value) {
+         obj->command_control_fan(MachineObject::FanType::BIG_COOLING_FAN, true);
+         m_switch_printing_fan->SetValue(true);
+         set_hold_count(this->m_switch_printing_fan_timeout);
+     } else {
+         obj->command_control_fan(MachineObject::FanType::BIG_COOLING_FAN, false);
+         m_switch_printing_fan->SetValue(false);
+         set_hold_count(this->m_switch_printing_fan_timeout);
+     }*/
 }
 
 void StatusPanel::on_nozzle_fan_switch(wxCommandEvent &event)
@@ -4871,47 +4806,25 @@ void StatusPanel::on_nozzle_fan_switch(wxCommandEvent &event)
     }
 
     if (!obj) { return; }
-    if (obj->m_air_duct_data.modes.empty())
-    {
-        obj->converse_to_duct(true, obj->is_support_aux_fan, obj->is_support_chamber_fan);
-    }
+    if (obj->GetFan()->GetAirDuctData().modes.empty()) { obj->GetFan()->converse_to_duct(true, obj->GetFan()->GetSupportAuxFanData(), obj->GetFan()->GetSupportChamberFan()); }
 
-    m_fan_control_popup = new FanControlPopupNew(this, obj, obj->m_air_duct_data);
+    m_fan_control_popup = new FanControlPopupNew(this, obj, obj->GetFan()->GetAirDuctData());
 
     auto pos = m_switch_fan->GetScreenPosition();
-    pos.y = pos.y + m_switch_fan->GetSize().y;
+    pos.y    = pos.y + m_switch_fan->GetSize().y;
 
-    int display_idx = wxDisplay::GetFromWindow(this);
-    auto display = wxDisplay(display_idx).GetClientArea();
+    int  display_idx = wxDisplay::GetFromWindow(this);
+    auto display     = wxDisplay(display_idx).GetClientArea();
 
-
-    wxSize screenSize = wxSize(display.GetWidth(), display.GetHeight());
+    wxSize screenSize     = wxSize(display.GetWidth(), display.GetHeight());
     wxSize fan_popup_size = m_fan_control_popup->GetSize();
 
     pos.x -= FromDIP(150);
     pos.y -= FromDIP(20);
-    if (screenSize.y - fan_popup_size.y < FromDIP(300)) {
-        pos.y = (screenSize.y - fan_popup_size.y) / 2;
-    }
+    if (screenSize.y - fan_popup_size.y < FromDIP(300)) { pos.y = (screenSize.y - fan_popup_size.y) / 2; }
 
     m_fan_control_popup->SetPosition(pos);
     m_fan_control_popup->ShowModal();
-
-
-
-    /*if (!obj) return;
-
-    bool value = m_switch_nozzle_fan->GetValue();
-
-    if (value) {
-        obj->command_control_fan(MachineObject::FanType::COOLING_FAN, true);
-        m_switch_nozzle_fan->SetValue(true);
-        set_hold_count(this->m_switch_nozzle_fan_timeout);
-    } else {
-        obj->command_control_fan(MachineObject::FanType::COOLING_FAN, false);
-        m_switch_nozzle_fan->SetValue(false);
-        set_hold_count(this->m_switch_nozzle_fan_timeout);
-    }*/
 }
 void StatusPanel::on_lamp_switch(wxCommandEvent &event)
 {
@@ -4923,41 +4836,37 @@ void StatusPanel::on_lamp_switch(wxCommandEvent &event)
         m_switch_lamp->SetValue(true);
         // do not update when timeout > 0
         set_hold_count(this->m_switch_lamp_timeout);
-        obj->command_set_chamber_light(MachineObject::LIGHT_EFFECT::LIGHT_EFFECT_ON);
-        obj->command_set_chamber_light2(MachineObject::LIGHT_EFFECT::LIGHT_EFFECT_ON);
+        obj->GetLamp()->CtrlSetChamberLight(DevLamp::LIGHT_EFFECT_ON);
     } else {
-        if (obj->m_lamp_close_recheck) {
-            MessageDialog msg_dlg(nullptr, _L("Turning off the lights during the task will cause the failure of AI monitoring, like spaghetti dectection. Please choose carefully."), wxEmptyString, wxICON_WARNING | wxOK | wxCANCEL);
-            msg_dlg.SetButtonLabel(wxID_OK, _L("Turn it Off"));
-            msg_dlg.SetButtonLabel(wxID_CANCEL, _L("Keep it On"));
-            if (msg_dlg.ShowModal() != wxID_OK) {
-                return;
-            }
+        if (obj->GetLamp()->HasLampCloseRecheck()) {
+            MessageDialog msg_dlg(nullptr,
+                                  _L("Turning off the lights during the task will cause the failure of AI monitoring, like spaghetti detection. Please choose carefully."),
+                                  wxEmptyString, wxICON_WARNING | wxOK | wxNO);
+            msg_dlg.SetButtonLabel(wxID_OK, _L("Keep it On"));
+            msg_dlg.SetButtonLabel(wxID_NO, _L("Still turn it Off"));
+            if (msg_dlg.ShowModal() != wxID_NO) { return; }
         }
 
         m_switch_lamp->SetValue(false);
         set_hold_count(this->m_switch_lamp_timeout);
-        obj->command_set_chamber_light(MachineObject::LIGHT_EFFECT::LIGHT_EFFECT_OFF);
-        obj->command_set_chamber_light2(MachineObject::LIGHT_EFFECT::LIGHT_EFFECT_OFF);
+        obj->GetLamp()->CtrlSetChamberLight(DevLamp::LIGHT_EFFECT_OFF);
     }
 }
 
 void StatusPanel::on_switch_vcamera(wxMouseEvent &event)
 {
-    //if (!obj) return;
-    //bool value = m_recording_button->get_switch_status();
-    //obj->command_ipcam_record(!value);
+    // if (!obj) return;
+    // bool value = m_recording_button->get_switch_status();
+    // obj->command_ipcam_record(!value);
     m_media_play_ctrl->ToggleStream();
     show_vcamera = m_media_play_ctrl->IsStreaming();
-    if (m_camera_popup)
-        m_camera_popup->sync_vcamera_state(show_vcamera);
+    if (m_camera_popup) m_camera_popup->sync_vcamera_state(show_vcamera);
 }
 
-void StatusPanel::on_camera_enter(wxMouseEvent& event)
+void StatusPanel::on_camera_enter(wxMouseEvent &event)
 {
     if (obj) {
-        if (m_camera_popup == nullptr)
-            m_camera_popup = std::make_shared<CameraPopup>(this);
+        if (m_camera_popup == nullptr) m_camera_popup = std::make_shared<CameraPopup>(this);
         m_camera_popup->check_func_supported(obj);
         m_camera_popup->sync_vcamera_state(show_vcamera);
         m_camera_popup->Bind(EVT_VCAMERA_SWITCH, &StatusPanel::on_switch_vcamera, this);
@@ -4967,10 +4876,10 @@ void StatusPanel::on_camera_enter(wxMouseEvent& event)
                 sdcard_hint_dlg->update_text(_L("Can't start this without storage."));
             }
             sdcard_hint_dlg->on_show();
-            });
-        wxWindow* ctrl = (wxWindow*)event.GetEventObject();
-        wxPoint   pos = ctrl->ClientToScreen(wxPoint(0, 0));
-        wxSize        sz   = ctrl->GetSize();
+        });
+        wxWindow *ctrl = (wxWindow *) event.GetEventObject();
+        wxPoint   pos  = ctrl->ClientToScreen(wxPoint(0, 0));
+        wxSize    sz   = ctrl->GetSize();
         pos.x += sz.x;
         pos.y += sz.y;
         m_camera_popup->SetPosition(pos);
@@ -4979,28 +4888,14 @@ void StatusPanel::on_camera_enter(wxMouseEvent& event)
     }
 }
 
-void StatusPanel::on_camera_leave(wxMouseEvent& event)
+void StatusPanel::on_camera_leave(wxMouseEvent &event)
 {
-    if (obj && m_camera_popup) {
-        m_camera_popup->Dismiss();
-    }
+    if (obj && m_camera_popup) { m_camera_popup->Dismiss(); }
 }
-
-void StatusPanel::on_auto_leveling(wxCommandEvent &event)
-{
-    if (obj) obj->command_auto_leveling();
-}
-
-void StatusPanel::on_xyz_abs(wxCommandEvent &event)
-{
-    if (obj) obj->command_xyz_abs();
-}
-
 
 void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
 {
     if (obj) {
-
         /*Enable switch head while printing is paused STUDIO-9789*/
         if ((obj->is_in_printing() && !obj->is_in_printing_pause()) || obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
             MessageDialog dlg(nullptr, _L("The printer is busy on other print job"), _L("Error"), wxICON_WARNING | wxOK);
@@ -5008,26 +4903,29 @@ void StatusPanel::on_nozzle_selected(wxCommandEvent &event)
             return;
         }
 
-        auto nozzle_id = event.GetInt();
-        if (obj->command_select_extruder(nozzle_id) == 0)
-        {
+        if (!obj->GetInfo()->IsFdmMode()) {
+            MessageDialog dlg(nullptr, _L("Cannot switch extruder when the printer is not at FDM mode"), _L("Warning"), wxICON_WARNING | wxOK);
+            dlg.ShowModal();
             return;
         }
+
+        auto nozzle_id = event.GetInt();
+        if (obj->GetCtrl()->command_select_extruder(nozzle_id) == 0) { return; }
     }
 
     m_nozzle_btn_panel->Enable();
 }
 
-void StatusPanel::on_show_print_options(wxCommandEvent& event)
+void StatusPanel::on_show_print_options(wxCommandEvent &event)
 {
     if (obj) {
+        // Always show print options dialog for all machines
         if (print_options_dlg == nullptr) {
             print_options_dlg = new PrintOptionsDialog(this);
             print_options_dlg->update_machine_obj(obj);
             print_options_dlg->update_options(obj);
             print_options_dlg->ShowModal();
-        }
-        else {
+        } else {
             print_options_dlg->update_machine_obj(obj);
             print_options_dlg->update_options(obj);
             print_options_dlg->ShowModal();
@@ -5035,6 +4933,25 @@ void StatusPanel::on_show_print_options(wxCommandEvent& event)
     }
 }
 
+void StatusPanel::on_show_safety_options(wxCommandEvent &event)
+{
+    if (obj) {
+        std::string current_printer_type = obj->printer_type;
+        bool        supports_safety      = DevPrinterConfigUtil::support_safety_options(current_printer_type);
+        if (supports_safety) {
+            if (safety_options_dlg == nullptr) {
+                safety_options_dlg = new SafetyOptionsDialog(this);
+                safety_options_dlg->update_machine_obj(obj);
+                safety_options_dlg->update_options(obj);
+                safety_options_dlg->ShowModal();
+            } else {
+                safety_options_dlg->update_machine_obj(obj);
+                safety_options_dlg->update_options(obj);
+                safety_options_dlg->ShowModal();
+            }
+        }
+    }
+}
 
 void StatusPanel::on_show_parts_options(wxCommandEvent &event)
 {
@@ -5043,10 +4960,19 @@ void StatusPanel::on_show_parts_options(wxCommandEvent &event)
             print_parts_dlg = new PrinterPartsDialog(this);
             print_parts_dlg->update_machine_obj(obj);
             print_parts_dlg->ShowModal();
-        }
-        else {
+        } else {
             print_parts_dlg->update_machine_obj(obj);
             print_parts_dlg->ShowModal();
+        }
+    }
+}
+
+void StatusPanel::update_printer_parts_options(MachineObject *obj_)
+{
+    if (obj_) {
+        if (print_parts_dlg && print_parts_dlg->IsShown()) {
+            print_parts_dlg->update_machine_obj(obj_);
+            print_parts_dlg->UpdateNozzleInfo();
         }
     }
 }
@@ -5083,21 +5009,19 @@ bool StatusPanel::is_stage_list_info_changed(MachineObject *obj)
 void StatusPanel::set_default()
 {
     BOOST_LOG_TRIVIAL(trace) << "status_panel: set_default";
-    obj                  = nullptr;
-    last_subtask         = nullptr;
-    last_tray_exist_bits = -1;
-    speed_lvl         = 1;
-    speed_lvl_timeout = 0;
-    m_switch_lamp_timeout = 0;
-    m_temp_nozzle_timeout = 0;
-    m_temp_nozzle_deputy_timeout = 0;
-    m_temp_bed_timeout = 0;
-    m_temp_chamber_timeout = 0;
-    m_switch_nozzle_fan_timeout = 0;
+    obj                           = nullptr;
+    last_subtask                  = nullptr;
+    last_tray_exist_bits          = -1;
+    speed_lvl                     = 1;
+    speed_lvl_timeout             = 0;
+    m_switch_lamp_timeout         = 0;
+    m_temp_nozzle_timeout         = 0;
+    m_temp_nozzle_deputy_timeout  = 0;
+    m_temp_bed_timeout            = 0;
+    m_temp_chamber_timeout        = 0;
+    m_switch_nozzle_fan_timeout   = 0;
     m_switch_printing_fan_timeout = 0;
-    m_switch_cham_fan_timeout = 0;
-    m_show_ams_group = false;
-    m_show_filament_group = false;
+    m_switch_cham_fan_timeout     = 0;
     reset_printing_values();
 
     m_bitmap_timelapse_img->Hide();
@@ -5106,13 +5030,22 @@ void StatusPanel::set_default()
     m_setting_button->Show();
     m_tempCtrl_chamber->Show();
     m_options_btn->Show();
+    m_safety_btn->Show();
     m_parts_btn->Show();
+
+    if (m_panel_control_title) {
+        m_panel_control_title->Layout();
+        m_panel_control_title->Refresh();
+    }
 
     reset_temp_misc_control();
     m_extruder_switching_status->Hide();
     m_ams_control->Hide();
     m_ams_control_box->Hide();
     m_ams_control->Reset();
+    m_ams_rack_switch->updateState("left");
+    m_ams_rack_switch->Hide();
+    m_panel_nozzle_rack->Hide();
     m_scale_panel->Hide();
     m_filament_load_box->Hide();
     m_filament_step->Hide();
@@ -5127,59 +5060,56 @@ void StatusPanel::show_status(int status)
     if (last_status == status) return;
     last_status = status;
 
-    if (((status & (int) MonitorStatus::MONITOR_DISCONNECTED) != 0)
-     || ((status & (int) MonitorStatus::MONITOR_DISCONNECTED_SERVER) != 0)
-     || ((status & (int)MonitorStatus::MONITOR_CONNECTING) != 0)
-     || ((status & (int)MonitorStatus::MONITOR_NO_PRINTER) != 0)
-        ) {
+    if (((status & (int) MonitorStatus::MONITOR_DISCONNECTED) != 0) || ((status & (int) MonitorStatus::MONITOR_DISCONNECTED_SERVER) != 0) ||
+        ((status & (int) MonitorStatus::MONITOR_CONNECTING) != 0) || ((status & (int) MonitorStatus::MONITOR_NO_PRINTER) != 0)) {
         show_printing_status(false, false);
         m_calibration_btn->Disable();
         m_options_btn->Disable();
+        m_safety_btn->Disable();
         m_parts_btn->Disable();
         m_panel_monitoring_title->Disable();
     } else if ((status & (int) MonitorStatus::MONITOR_NORMAL) != 0) {
         show_printing_status(true, true);
         m_calibration_btn->Disable();
         m_options_btn->Enable();
+        m_safety_btn->Enable();
         m_parts_btn->Enable();
         m_panel_monitoring_title->Enable();
     }
 }
 
-void StatusPanel::set_hold_count(int& count)
-{
-    count = COMMAND_TIMEOUT;
-}
+void StatusPanel::set_hold_count(int &count) { count = COMMAND_TIMEOUT; }
 
 void StatusPanel::rescale_camera_icons()
 {
+    if (!GetParent() || IsBeingDeleted()) return;
+    if (!m_setting_button || !m_media_play_ctrl || !m_bitmap_vcamera_img || !m_bitmap_sdcard_img || !m_bitmap_recording_img || !m_bitmap_timelapse_img) return;
+
     m_setting_button->msw_rescale();
 
-
-    m_bitmap_sdcard_state_abnormal = ScalableBitmap(this, wxGetApp().dark_mode()?"sdcard_state_abnormal_dark":"sdcard_state_abnormal", 20);
-    m_bitmap_sdcard_state_normal = ScalableBitmap(this, wxGetApp().dark_mode()?"sdcard_state_normal_dark":"sdcard_state_normal", 20);
-    m_bitmap_sdcard_state_no = ScalableBitmap(this, wxGetApp().dark_mode()?"sdcard_state_no_dark":"sdcard_state_no", 20);
-    m_bitmap_recording_on = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_recording_on_dark":"monitor_recording_on", 20);
-    m_bitmap_recording_off = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_recording_off_dark":"monitor_recording_off", 20);
-    m_bitmap_timelapse_on = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_timelapse_on_dark":"monitor_timelapse_on", 20);
-    m_bitmap_timelapse_off = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_timelapse_off_dark":"monitor_timelapse_off", 20);
-    m_bitmap_vcamera_on = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_vcamera_on_dark":"monitor_vcamera_on", 20);
-    m_bitmap_vcamera_off = ScalableBitmap(this, wxGetApp().dark_mode()?"monitor_vcamera_off_dark":"monitor_vcamera_off", 20);
+    m_bitmap_sdcard_state_abnormal = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_abnormal_dark" : "sdcard_state_abnormal", 20);
+    m_bitmap_sdcard_state_normal   = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_normal_dark" : "sdcard_state_normal", 20);
+    m_bitmap_sdcard_state_no       = ScalableBitmap(this, wxGetApp().dark_mode() ? "sdcard_state_no_dark" : "sdcard_state_no", 20);
+    m_bitmap_recording_on          = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_on_dark" : "monitor_recording_on", 20);
+    m_bitmap_recording_off         = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_recording_off_dark" : "monitor_recording_off", 20);
+    m_bitmap_timelapse_on          = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_on_dark" : "monitor_timelapse_on", 20);
+    m_bitmap_timelapse_off         = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_timelapse_off_dark" : "monitor_timelapse_off", 20);
+    m_bitmap_vcamera_on            = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_on_dark" : "monitor_vcamera_on", 20);
+    m_bitmap_vcamera_off           = ScalableBitmap(this, wxGetApp().dark_mode() ? "monitor_vcamera_off_dark" : "monitor_vcamera_off", 20);
 
     if (m_media_play_ctrl->IsStreaming()) {
         m_bitmap_vcamera_img->SetBitmap(m_bitmap_vcamera_on.bmp());
-    }
-    else {
+    } else {
         m_bitmap_vcamera_img->SetBitmap(m_bitmap_vcamera_off.bmp());
     }
 
     if (!obj) return;
 
-    if (obj->get_sdcard_state() == MachineObject::SdcardState::NO_SDCARD) {
+    if (obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD) {
         m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_no.bmp());
-    } else if (obj->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_NORMAL) {
+    } else if (obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_NORMAL) {
         m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_normal.bmp());
-    } else if (obj->get_sdcard_state() == MachineObject::SdcardState::HAS_SDCARD_ABNORMAL) {
+    } else if (obj->GetStorage()->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_ABNORMAL) {
         m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_abnormal.bmp());
     } else {
         m_bitmap_sdcard_img->SetBitmap(m_bitmap_sdcard_state_normal.bmp());
@@ -5205,8 +5135,6 @@ void StatusPanel::on_sys_color_changed()
     m_bitmap_speed_active.msw_rescale();
     m_switch_speed->SetImages(m_bitmap_speed, m_bitmap_speed);
     m_ams_control->msw_rescale();
-    if (m_print_error_dlg) { m_print_error_dlg->msw_rescale(); }
-    if (m_filament_setting_dlg) {m_filament_setting_dlg->msw_rescale();}
     rescale_camera_icons();
 }
 
@@ -5216,25 +5144,24 @@ void StatusPanel::msw_rescale()
     m_project_task_panel->init_bitmaps();
     m_project_task_panel->msw_rescale();
     m_panel_monitoring_title->SetSize(wxSize(-1, FromDIP(PAGE_TITLE_HEIGHT)));
-    //m_staticText_monitoring->SetMinSize(wxSize(PAGE_TITLE_TEXT_WIDTH, PAGE_TITLE_HEIGHT));
+    // m_staticText_monitoring->SetMinSize(wxSize(PAGE_TITLE_TEXT_WIDTH, PAGE_TITLE_HEIGHT));
     m_bmToggleBtn_timelapse->Rescale();
     m_panel_control_title->SetSize(wxSize(-1, FromDIP(PAGE_TITLE_HEIGHT)));
-    //m_staticText_control->SetMinSize(wxSize(-1, PAGE_TITLE_HEIGHT));
+    // m_staticText_control->SetMinSize(wxSize(-1, PAGE_TITLE_HEIGHT));
     m_media_play_ctrl->msw_rescale();
     m_bpButton_xy->SetBitmap(m_bitmap_axis_home);
     m_bpButton_xy->SetMinSize(AXIS_MIN_SIZE);
     m_bpButton_xy->SetSize(AXIS_MIN_SIZE);
     m_temp_extruder_line->SetSize(wxSize(FromDIP(1), -1));
     update_extruder_status(obj);
-    //m_bitmap_extruder_img->SetMinSize(EXTRUDER_IMAGE_SIZE);
+    // m_bitmap_extruder_img->SetMinSize(EXTRUDER_IMAGE_SIZE);
 
     for (Button *btn : m_buttons) { btn->Rescale(); }
     init_scaled_buttons();
 
-
     m_bpButton_xy->Rescale();
     auto size = TEMP_CTRL_MIN_SIZE_ALIGN_ONE_ICON;
-    if (obj && obj->m_extder_data.total_extder_count >= 2) size = TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON;
+    if (obj && obj->GetExtderSystem()->GetTotalExtderCount() >= 2) size = TEMP_CTRL_MIN_SIZE_ALIGN_TWO_ICON;
     m_tempCtrl_nozzle->SetMinSize(size);
     m_tempCtrl_nozzle->Rescale();
     m_tempCtrl_nozzle_deputy->SetMinSize(size);
@@ -5245,13 +5172,9 @@ void StatusPanel::msw_rescale()
     m_tempCtrl_chamber->SetMinSize(size);
     m_tempCtrl_chamber->Rescale();
 
-    for(int i = 0; i < m_extruder_book->GetPageCount(); i++)
-    {
-        ExtruderImage* ext_img = dynamic_cast<ExtruderImage*> (m_extruder_book->GetPage(i));
-        if (ext_img)
-        {
-            ext_img->msw_rescale();
-        }
+    for (int i = 0; i < m_extruder_book->GetPageCount(); i++) {
+        ExtruderImage *ext_img = dynamic_cast<ExtruderImage *>(m_extruder_book->GetPage(i));
+        if (ext_img) { ext_img->msw_rescale(); }
     }
 
     m_bitmap_speed.msw_rescale();
@@ -5272,13 +5195,10 @@ void StatusPanel::msw_rescale()
 
     m_switch_fan->SetImages(m_bitmap_fan_on, m_bitmap_fan_off);
     m_switch_fan->Rescale();
-    if (m_fan_control_popup)
-    {
-        m_fan_control_popup->msw_rescale();
-    }
+    if (m_fan_control_popup) { m_fan_control_popup->msw_rescale(); }
 
-    //m_switch_fan->SetImages(m_bitmap_fan_on, m_bitmap_fan_off);
-    //m_switch_fan->Rescale();
+    // m_switch_fan->SetImages(m_bitmap_fan_on, m_bitmap_fan_off);
+    // m_switch_fan->Rescale();
 
     m_bpButton_z_10->Rescale();
     m_bpButton_z_1->Rescale();
@@ -5287,14 +5207,17 @@ void StatusPanel::msw_rescale()
     m_extruder_switching_status->msw_rescale();
 
     m_ams_control->msw_rescale();
+    m_panel_nozzle_rack->Rescale();
     // m_filament_step->Rescale();
-
 
     m_calibration_btn->SetMinSize(wxSize(-1, FromDIP(26)));
     m_calibration_btn->Rescale();
 
     m_options_btn->SetMinSize(wxSize(-1, FromDIP(26)));
     m_options_btn->Rescale();
+
+    m_safety_btn->SetMinSize(wxSize(-1, FromDIP(26)));
+    m_safety_btn->Rescale();
 
     m_parts_btn->SetMinSize(wxSize(-1, FromDIP(26)));
     m_parts_btn->Rescale();
@@ -5303,6 +5226,134 @@ void StatusPanel::msw_rescale()
 
     Layout();
     Refresh();
+}
+
+void StatusPanel::update_rack(MachineObject *obj)
+{
+    if (obj && obj->GetNozzleSystem()->GetNozzleRack()->IsSupported()) {
+        m_ams_rack_switch->Show();
+        m_panel_nozzle_rack->UpdateRackInfo(obj->GetNozzleSystem()->GetNozzleRack());
+    } else {
+        m_ams_rack_switch->Show(false);
+        m_panel_nozzle_rack->Show(false);
+    }
+}
+
+void StatusPanel::update_filament_loading_panel(MachineObject *obj)
+{
+    if (!obj) {
+        show_filament_load_group(false);
+        return;
+    }
+
+    bool ams_loading_state = false;
+    auto ams_status_sub    = obj->ams_status_sub;
+
+    if (obj->is_enable_np && obj->ams_status_main != AMS_STATUS_MAIN_COLD_PULL) {
+        ams_loading_state = obj->GetExtderSystem()->IsBusyLoading();
+    } else if (obj->ams_status_main == AMS_STATUS_MAIN_FILAMENT_CHANGE) {
+        ams_loading_state = true;
+    }
+
+    if (ams_loading_state) {
+        update_load_with_temp();
+
+        const std::string &cur_ams_id  = obj->GetExtderSystem()->GetCurrentAmsId();
+        const std::string &cur_tray_id = obj->GetExtderSystem()->GetCurrentSlotId();
+        if (!cur_ams_id.empty() && !cur_tray_id.empty()) { m_filament_step->updateID(std::atoi(cur_ams_id.c_str()), std::atoi(cur_tray_id.c_str())); }
+
+        auto loading_ext         = obj->GetExtderSystem()->GetLoadingExtder();
+        auto tar                 = loading_ext ? loading_ext->GetSlotTarget() : DevAmsSlotInfo();
+        bool busy_for_vt_loading = (tar.ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID) || tar.ams_id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) && !obj->is_target_slot_unload();
+        if (busy_for_vt_loading) {
+            // wait to heat hotend
+            if (ams_status_sub == 0x02) {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_VT_LOAD);
+            } else if (ams_status_sub == 0x05) {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
+            } else if (ams_status_sub == 0x06) {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CONFIRM_EXTRUDED, FilamentStepType::STEP_TYPE_VT_LOAD);
+            } else if (ams_status_sub == 0x07) {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_VT_LOAD);
+            } else {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_VT_LOAD);
+                ams_loading_state = false;
+            }
+        } else {
+            // wait to heat hotend
+            if (ams_status_sub == 0x02) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_HEAT_NOZZLE, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x03) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x04) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x05) {
+                if (!obj->is_target_slot_unload()) {
+                    if (m_is_load_with_temp) {
+                        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CUT_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                    } else {
+                        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                    }
+
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x06) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PUSH_NEW_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x07) {
+                if (!obj->is_target_slot_unload()) {
+                    if (m_is_load_with_temp) {
+                        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PULL_CURR_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                    } else {
+                        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_LOAD);
+                    }
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_PURGE_OLD_FILAMENT, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x08) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else if (ams_status_sub == 0x09) {
+                // just wait
+            } else if (ams_status_sub == 0x0B) {
+                if (!obj->is_target_slot_unload()) {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_LOAD);
+                } else {
+                    m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_CHECK_POSITION, FilamentStepType::STEP_TYPE_UNLOAD);
+                }
+            } else {
+                m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_UNLOAD);
+                ams_loading_state = false;
+            }
+        }
+    } else if (obj->ams_status_main == AMS_STATUS_MAIN_ASSIST) {
+        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_LOAD);
+        ams_loading_state = false;
+    } else {
+        m_filament_step->SetFilamentStep(obj, DevFilamentStep::STEP_IDLE, FilamentStepType::STEP_TYPE_LOAD);
+        ams_loading_state = false;
+    }
+
+    show_filament_load_group(ams_loading_state);
 }
 
 ScoreDialog::ScoreDialog(wxWindow *parent, int design_id, std::string model_id, int profile_id, int rating_id, bool success_printed, int star_count)
@@ -5339,14 +5390,12 @@ ScoreDialog::ScoreDialog(wxWindow *parent, ScoreData *score_data)
 
     wxBoxSizer *m_main_sizer = get_main_sizer(score_data->local_to_url_image, score_data->comment_text);
 
-    m_image_url_paths        = score_data->image_url_paths;
-
+    m_image_url_paths = score_data->image_url_paths;
 
     this->SetSizer(m_main_sizer);
     Fit();
     Layout();
     wxGetApp().UpdateDlgDarkUI(this);
-
 }
 
 ScoreDialog::~ScoreDialog() {}
@@ -5358,15 +5407,11 @@ void ScoreDialog::OnBitmapClicked(wxMouseEvent &event)
     wxStaticBitmap *clickedBitmap = dynamic_cast<wxStaticBitmap *>(event.GetEventObject());
     if (m_image.find(clickedBitmap) != m_image.end()) {
         if (!m_image[clickedBitmap].is_selected) {
-            for (auto panel : m_image[clickedBitmap].image_broad) {
-                panel->Show();
-            }
+            for (auto panel : m_image[clickedBitmap].image_broad) { panel->Show(); }
             m_image[clickedBitmap].is_selected = true;
             m_selected_image_list.insert(clickedBitmap);
         } else {
-            for (auto panel : m_image[clickedBitmap].image_broad) {
-                panel->Hide();
-            }
+            for (auto panel : m_image[clickedBitmap].image_broad) { panel->Hide(); }
             m_image[clickedBitmap].is_selected = false;
             m_selected_image_list.erase(clickedBitmap);
             m_selected_image_list.erase(clickedBitmap);
@@ -5378,10 +5423,9 @@ void ScoreDialog::OnBitmapClicked(wxMouseEvent &event)
         m_delete_photo->Show();
     Fit();
     Layout();
-
 }
 
- std::set <std::pair<wxStaticBitmap * ,wxString>> ScoreDialog::add_need_upload_imgs()
+std::set<std::pair<wxStaticBitmap *, wxString>> ScoreDialog::add_need_upload_imgs()
 {
     std::set<std::pair<wxStaticBitmap *, wxString>> need_upload_images;
     for (auto bitmap : m_image) {
@@ -5392,8 +5436,6 @@ void ScoreDialog::OnBitmapClicked(wxMouseEvent &event)
     }
     return need_upload_images;
 }
-
-
 
 std::pair<wxStaticBitmap *, ScoreDialog::ImageMsg> ScoreDialog::create_local_thumbnail(wxString &local_path)
 {
@@ -5411,7 +5453,7 @@ std::pair<wxStaticBitmap *, ScoreDialog::ImageMsg> ScoreDialog::create_local_thu
 
     m_image_sizer->Add(create_broad_sizer(imageCtrl, cur_image_msg), 0, wxALL, 5);
 
-    bitmap_to_image_msg.first = imageCtrl;
+    bitmap_to_image_msg.first  = imageCtrl;
     bitmap_to_image_msg.second = cur_image_msg;
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": local picture is download";
     return bitmap_to_image_msg;
@@ -5426,7 +5468,6 @@ std::pair<wxStaticBitmap *, ScoreDialog::ImageMsg> ScoreDialog::create_oss_thumb
     cur_image_msg.local_image_url = "";
     cur_image_msg.img_url_paths   = oss_path;
     cur_image_msg.is_uploaded     = true;
-
 
     wxImage         image(Slic3r::resources_dir() + "/images/oss_picture_loading.png", wxBITMAP_TYPE_ANY);
     wxStaticBitmap *imageCtrl = new wxStaticBitmap(this, wxID_ANY, wxBitmap(image.Rescale(FromDIP(80), FromDIP(60))), wxDefaultPosition, wxDefaultSize, 0);
@@ -5450,7 +5491,8 @@ std::pair<wxStaticBitmap *, ScoreDialog::ImageMsg> ScoreDialog::create_oss_thumb
         .on_error([this, imageCtrl, &oss_path](std::string body, std::string error, unsigned status) {
             BOOST_LOG_TRIVIAL(info) << "load oss picture failed, oss path: " << oss_path << " status:" << status << " error:" << error;
             CallAfter([this, imageCtrl]() { update_static_bitmap(imageCtrl, fail_image); });
-        }).perform();
+        })
+        .perform();
 
     m_image_sizer->Add(create_broad_sizer(imageCtrl, cur_image_msg), 0, wxALL, 5);
 
@@ -5460,15 +5502,15 @@ std::pair<wxStaticBitmap *, ScoreDialog::ImageMsg> ScoreDialog::create_oss_thumb
     return bitmap_to_image_msg;
 }
 
-void ScoreDialog::update_static_bitmap(wxStaticBitmap* static_bitmap, wxImage image)
+void ScoreDialog::update_static_bitmap(wxStaticBitmap *static_bitmap, wxImage image)
 {
     static_bitmap->SetBitmap(wxBitmap(image.Rescale(FromDIP(80), FromDIP(60))));
     Layout();
     Fit();
-    //Refresh();
+    // Refresh();
 }
 
-wxBoxSizer *ScoreDialog::create_broad_sizer(wxStaticBitmap *bitmap, ImageMsg& cur_image_msg)
+wxBoxSizer *ScoreDialog::create_broad_sizer(wxStaticBitmap *bitmap, ImageMsg &cur_image_msg)
 {
     // tb: top and bottom  lr: left and right
     auto m_image_tb_broad = new wxBoxSizer(wxVERTICAL);
@@ -5506,7 +5548,8 @@ wxBoxSizer *ScoreDialog::create_broad_sizer(wxStaticBitmap *bitmap, ImageMsg& cu
     return m_image_tb_broad;
 }
 
-void ScoreDialog::init() {
+void ScoreDialog::init()
+{
     SetBackgroundColour(*wxWHITE);
     SetMinSize(wxSize(FromDIP(540), FromDIP(380)));
 
@@ -5516,8 +5559,9 @@ void ScoreDialog::init() {
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 }
 
-wxBoxSizer *ScoreDialog::get_score_sizer() {
-    wxBoxSizer    *score_sizer      = new wxBoxSizer(wxHORIZONTAL);
+wxBoxSizer *ScoreDialog::get_score_sizer()
+{
+    wxBoxSizer   *score_sizer       = new wxBoxSizer(wxHORIZONTAL);
     wxStaticText *static_score_text = new wxStaticText(this, wxID_ANY, _L("Rate"), wxDefaultPosition, wxDefaultSize, 0);
     static_score_text->Wrap(-1);
     score_sizer->Add(static_score_text, 1, wxEXPAND | wxLEFT, FromDIP(24));
@@ -5576,8 +5620,9 @@ wxBoxSizer *ScoreDialog::get_star_sizer()
     return static_score_star_sizer;
 }
 
-wxBoxSizer* ScoreDialog::get_comment_text_sizer() {
-    wxBoxSizer*    m_comment_sizer    = new wxBoxSizer(wxHORIZONTAL);
+wxBoxSizer *ScoreDialog::get_comment_text_sizer()
+{
+    wxBoxSizer   *m_comment_sizer     = new wxBoxSizer(wxHORIZONTAL);
     wxStaticText *static_comment_text = new wxStaticText(this, wxID_ANY, _L("Comment"), wxDefaultPosition, wxDefaultSize, 0);
     static_comment_text->Wrap(-1);
     m_comment_sizer->Add(static_comment_text, 1, wxEXPAND | wxLEFT, FromDIP(24));
@@ -5585,16 +5630,15 @@ wxBoxSizer* ScoreDialog::get_comment_text_sizer() {
     return m_comment_sizer;
 }
 
-void ScoreDialog::create_comment_text(const wxString& comment) {
+void ScoreDialog::create_comment_text(const wxString &comment)
+{
     m_comment_text = new wxTextCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(FromDIP(492), FromDIP(104)), wxTE_MULTILINE);
     m_comment_text->SetBackgroundColour(wxColor(*wxWHITE));
 
-    if (!comment.empty()) {
-        m_comment_text->SetValue(comment);
-    }
+    if (!comment.empty()) { m_comment_text->SetValue(comment); }
     m_comment_text->SetHint(_L("Rate this print"));
     m_comment_text->SetBackgroundColour(*wxWHITE);
-    //m_comment_text->SetForegroundColour(wxColor("#BBBBBB"));
+    // m_comment_text->SetForegroundColour(wxColor("#BBBBBB"));
     m_comment_text->SetMinSize(wxSize(FromDIP(492), FromDIP(104)));
 
     m_comment_text->Bind(wxEVT_SET_FOCUS, [this](auto &event) {
@@ -5607,20 +5651,21 @@ void ScoreDialog::create_comment_text(const wxString& comment) {
     });
 }
 
-wxBoxSizer *ScoreDialog::get_photo_btn_sizer() {
-    wxBoxSizer *    m_photo_sizer    = new wxBoxSizer(wxHORIZONTAL);
-    ScalableBitmap little_photo  = wxGetApp().dark_mode() ? ScalableBitmap(this, "single_little_photo_dark", 20) : ScalableBitmap(this, "single_little_photo", 20);
-    wxStaticBitmap *little_photo_img   = new wxStaticBitmap(this, wxID_ANY, little_photo.bmp(), wxDefaultPosition, wxSize(FromDIP(20), FromDIP(20)), 0);
+wxBoxSizer *ScoreDialog::get_photo_btn_sizer()
+{
+    wxBoxSizer     *m_photo_sizer    = new wxBoxSizer(wxHORIZONTAL);
+    ScalableBitmap  little_photo     = wxGetApp().dark_mode() ? ScalableBitmap(this, "single_little_photo_dark", 20) : ScalableBitmap(this, "single_little_photo", 20);
+    wxStaticBitmap *little_photo_img = new wxStaticBitmap(this, wxID_ANY, little_photo.bmp(), wxDefaultPosition, wxSize(FromDIP(20), FromDIP(20)), 0);
     m_photo_sizer->Add(little_photo_img, 0, wxEXPAND | wxLEFT, FromDIP(24));
     m_add_photo = new Label(this, _L("Add Photo"));
     m_add_photo->SetBackgroundColour(*wxWHITE);
-    //m_add_photo->SetForegroundColour(wxColor("#898989"));
+    // m_add_photo->SetForegroundColour(wxColor("#898989"));
     m_add_photo->SetSize(wxSize(-1, FromDIP(20)));
     m_photo_sizer->Add(m_add_photo, 0, wxEXPAND | wxLEFT, FromDIP(12));
 
     m_delete_photo = new Label(this, _L("Delete Photo"));
     m_delete_photo->SetBackgroundColour(*wxWHITE);
-    //m_delete_photo->SetForegroundColour(wxColor("#898989"));
+    // m_delete_photo->SetForegroundColour(wxColor("#898989"));
     m_delete_photo->SetSize(wxSize(-1, FromDIP(20)));
     m_photo_sizer->Add(m_delete_photo, 0, wxEXPAND | wxLEFT, FromDIP(12));
     m_delete_photo->Hide();
@@ -5634,9 +5679,9 @@ wxBoxSizer *ScoreDialog::get_photo_btn_sizer() {
 
         wxArrayString filePaths;
         openFileDialog.GetPaths(filePaths);
-        //wxArrayString filePaths_reduction;
+        // wxArrayString filePaths_reduction;
         std::vector<std::pair<wxString, std::string>> local_path;
-        for (int i = 0; i < filePaths.GetCount(); i++) { //It's ugly, but useful
+        for (int i = 0; i < filePaths.GetCount(); i++) { // It's ugly, but useful
             bool is_repeat = false;
             for (auto image : m_image) {
                 if (filePaths[i] == image.second.local_image_url) {
@@ -5646,11 +5691,8 @@ wxBoxSizer *ScoreDialog::get_photo_btn_sizer() {
             }
             if (!is_repeat) {
                 local_path.push_back(std::make_pair(filePaths[i], ""));
-                if (local_path.size() + m_image.size() > m_photo_nums) {
-                    break;
-                }
+                if (local_path.size() + m_image.size() > m_photo_nums) { break; }
             }
-
         }
 
         load_photo(local_path);
@@ -5660,27 +5702,25 @@ wxBoxSizer *ScoreDialog::get_photo_btn_sizer() {
         this->Layout();
     });
 
-        m_delete_photo->Bind(wxEVT_LEFT_DOWN, [this](auto &e) {
-            for (auto it = m_selected_image_list.begin(); it != m_selected_image_list.end();) {
-                auto bitmap = *it;
-                m_image_sizer->Detach(m_image[bitmap].image_tb_broad);
-                m_image[bitmap].image_tb_broad->DeleteWindows();
+    m_delete_photo->Bind(wxEVT_LEFT_DOWN, [this](auto &e) {
+        for (auto it = m_selected_image_list.begin(); it != m_selected_image_list.end();) {
+            auto bitmap = *it;
+            m_image_sizer->Detach(m_image[bitmap].image_tb_broad);
+            m_image[bitmap].image_tb_broad->DeleteWindows();
 
-                m_image.erase(bitmap);
-                it = m_selected_image_list.erase(it);
+            m_image.erase(bitmap);
+            it = m_selected_image_list.erase(it);
+        }
+        m_image_url_paths.clear();
+        for (const std::pair<wxStaticBitmap *, ImageMsg> &bitmap : m_image) {
+            if (bitmap.second.is_uploaded) {
+                if (!bitmap.second.img_url_paths.empty()) { m_image_url_paths.push_back(bitmap.second.img_url_paths); }
             }
-            m_image_url_paths.clear();
-            for (const std::pair<wxStaticBitmap *, ImageMsg> &bitmap : m_image) {
-                if (bitmap.second.is_uploaded) {
-                    if (!bitmap.second.img_url_paths.empty()) {
-                        m_image_url_paths.push_back(bitmap.second.img_url_paths);
-                    }
-                }
-            }
-            m_delete_photo->Hide();
-            Layout();
-            Fit();
-        });
+        }
+        m_delete_photo->Hide();
+        Layout();
+        Fit();
+    });
 
     return m_photo_sizer;
 }
@@ -5718,7 +5758,7 @@ wxBoxSizer *ScoreDialog::get_button_sizer()
         std::string  comment = into_u8(m_comment_text->GetValue());
         unsigned int http_code;
         std::string  http_error;
-        wxString  error_info;
+        wxString     error_info;
 
         if (!need_upload_images.empty()) {
             std::string config;
@@ -5732,11 +5772,14 @@ wxBoxSizer *ScoreDialog::get_button_sizer()
                 int             need_upload_nums   = need_upload_images.size();
                 int             upload_nums        = 0;
                 int             upload_failed_nums = 0;
-                ProgressDialog *progress_dialog    = new ProgressDialog(_L("Upload Pictures"), _L("Number of images successfully uploaded") + ": " + std::to_string(upload_nums) + "/" + std::to_string(need_upload_nums), need_upload_nums, this);
+                ProgressDialog *progress_dialog    = new ProgressDialog(_L("Upload Pictures"),
+                                                                        _L("Number of images successfully uploaded") + ": " + std::to_string(upload_nums) + "/" +
+                                                                            std::to_string(need_upload_nums),
+                                                                        need_upload_nums, this);
                 for (std::set<std::pair<wxStaticBitmap *, wxString>>::iterator it = need_upload_images.begin(); it != need_upload_images.end();) {
                     std::pair<wxStaticBitmap *, wxString> need_upload     = *it;
-                    std::string need_upload_uf8 = into_u8(need_upload.second);
-                    //Local path when incoming, cloud path when outgoing
+                    std::string                           need_upload_uf8 = into_u8(need_upload.second);
+                    // Local path when incoming, cloud path when outgoing
                     ret = wxGetApp().getAgent()->put_rating_picture_oss(config, need_upload_uf8, m_model_id, m_profile_id, http_code, http_error);
                     std::unordered_map<wxStaticBitmap *, ImageMsg>::iterator iter;
                     switch (ret) {
@@ -5749,13 +5792,15 @@ wxBoxSizer *ScoreDialog::get_button_sizer()
                             m_image_url_paths.push_back(need_upload_uf8);
                         }
                         it++;
-                        progress_dialog->Update(upload_nums, _L("Number of images successfully uploaded") + ": " + std::to_string(upload_nums) + "/" + std::to_string(need_upload_nums));
+                        progress_dialog->Update(upload_nums,
+                                                _L("Number of images successfully uploaded") + ": " + std::to_string(upload_nums) + "/" + std::to_string(need_upload_nums));
                         progress_dialog->Fit();
                         BOOST_LOG_TRIVIAL(info) << "put_rating_picture_oss: model_id [" << m_model_id << "] profile_id [" << m_profile_id << "] http_code [" << http_code
                                                 << "] http_error [" << http_error << "] config [" << config << "]  image_path [" << need_upload.second << "]";
                         break;
                     case -1:
-                        error_info += need_upload.second + _L(" upload failed").ToUTF8().data() + "\n\thttp code:" + std::to_string(http_code) + "\n\thttp_error:" + http_error + "\n";
+                        error_info += need_upload.second + _L(" upload failed").ToUTF8().data() + "\n\thttp code:" + std::to_string(http_code) + "\n\thttp_error:" + http_error +
+                                      "\n";
                         m_upload_status_code = StatusCode::UPLOAD_IMG_FAILED;
                         ++it;
                         break;
@@ -5785,9 +5830,7 @@ wxBoxSizer *ScoreDialog::get_button_sizer()
                 if (m_upload_status_code == StatusCode::UPLOAD_IMG_FAILED) {
                     std::string   upload_failed_images = into_u8(_L("The following issues occurred during the process of uploading images. Do you want to ignore them?\n\n"));
                     MessageDialog dlg_info(this, upload_failed_images + error_info, wxString(_L("info")), wxOK | wxNO | wxCENTER);
-                    if (dlg_info.ShowModal() == wxID_OK) {
-                        m_upload_status_code = StatusCode::UPLOAD_PROGRESS;
-                    }
+                    if (dlg_info.ShowModal() == wxID_OK) { m_upload_status_code = StatusCode::UPLOAD_PROGRESS; }
                 }
             }
         }
@@ -5860,13 +5903,11 @@ void ScoreDialog::load_photo(const std::vector<std::pair<wxString, std::string>>
 
             ImageMsg cur_image_msg;
 
-            if (filePath.empty()) {  // local img path is empty, oss url path is exist
+            if (filePath.empty()) { // local img path is empty, oss url path is exist
                 std::string oss_url_path = local_to_url_path.second;
-                //to do: load oss image, create wxStaticBitmap
+                // to do: load oss image, create wxStaticBitmap
 
-                if (!oss_url_path.empty()) {
-                    m_image.insert(create_oss_thumbnail(oss_url_path));
-                }
+                if (!oss_url_path.empty()) { m_image.insert(create_oss_thumbnail(oss_url_path)); }
                 continue;
             } else {
                 m_image.insert(create_local_thumbnail(filePath));
@@ -5877,7 +5918,6 @@ void ScoreDialog::load_photo(const std::vector<std::pair<wxString, std::string>>
             dlg_info_up_to_8->ShowModal();
             break;
         }
-
     }
 }
 
@@ -5917,9 +5957,7 @@ wxBoxSizer *ScoreDialog::get_main_sizer(const std::vector<std::pair<wxString, st
     m_main_sizer->Add(m_photo_sizer, 0, wxEXPAND | wxTOP, FromDIP(8));
 
     m_image_sizer = new wxGridSizer(5, FromDIP(5), FromDIP(5));
-    if (!images.empty()) {
-        load_photo(images);
-    }
+    if (!images.empty()) { load_photo(images); }
     m_main_sizer->Add(m_image_sizer, 0, wxEXPAND | wxLEFT, FromDIP(24));
     m_main_sizer->Add(0, 0, 1, wxEXPAND, 0);
 
@@ -5929,16 +5967,17 @@ wxBoxSizer *ScoreDialog::get_main_sizer(const std::vector<std::pair<wxString, st
     return m_main_sizer;
 }
 
-ScoreData ScoreDialog::get_score_data() {
+ScoreData ScoreDialog::get_score_data()
+{
     ScoreData score_data;
-    score_data.rating_id          = m_rating_id;
-    score_data.design_id          = m_design_id;
-    score_data.model_id           = m_model_id;
-    score_data.profile_id         = m_profile_id;
-    score_data.star_count         = m_star_count;
-    score_data.success_printed    = m_success_printed;
-    score_data.comment_text       = m_comment_text->GetValue();
-    score_data.image_url_paths    = m_image_url_paths;
+    score_data.rating_id       = m_rating_id;
+    score_data.design_id       = m_design_id;
+    score_data.model_id        = m_model_id;
+    score_data.profile_id      = m_profile_id;
+    score_data.star_count      = m_star_count;
+    score_data.success_printed = m_success_printed;
+    score_data.comment_text    = m_comment_text->GetValue();
+    score_data.image_url_paths = m_image_url_paths;
     for (auto img : m_image) { score_data.local_to_url_image.push_back(std::make_pair(img.second.local_image_url, img.second.img_url_paths)); }
 
     return score_data;
@@ -5946,10 +5985,7 @@ ScoreData ScoreDialog::get_score_data() {
 
 void ScoreDialog::set_comment(std::string comment)
 {
-    if (m_comment_text) {
-
-        m_comment_text->SetValue(wxString::FromUTF8(comment));
-    }
+    if (m_comment_text) { m_comment_text->SetValue(wxString::FromUTF8(comment)); }
 }
 
 void ScoreDialog::set_cloud_bitmap(std::vector<std::string> cloud_bitmaps)
@@ -5965,28 +6001,39 @@ void ScoreDialog::set_cloud_bitmap(std::vector<std::string> cloud_bitmaps)
 
 RectTextPanel::RectTextPanel(wxWindow *parent) : wxPanel(parent)
 {
+    SetFont(::Label::Body_12);
     Bind(wxEVT_PAINT, &RectTextPanel::OnPaint, this);
 }
 
 void RectTextPanel::setText(const wxString text)
 {
-    this->text = text;
+    if (this->text != text) {
+        this->text = text;
+        Rescale();
+    }
+}
+
+void RectTextPanel::Rescale()
+{
+    wxSize contentSize = GetTextExtent(text);
+    contentSize.y += FromDIP(4);
+    contentSize.x += FromDIP(4);
+    SetMaxSize(contentSize);
+    SetMinSize(contentSize);
+    SetSize(contentSize);
     Refresh();
 }
 
-void RectTextPanel::OnPaint(wxPaintEvent &event) {
-    wxPaintDC dc(this);
-    dc.SetFont(::Label::Body_12);
-    wxSize textSize = dc.GetTextExtent(text);
+void RectTextPanel::OnPaint(wxPaintEvent &event)
+{
+    const auto &size = GetSize();
 
+    wxPaintDC dc(this);
     dc.SetBrush(wxBrush(wxColour("#00AE42")));
     dc.SetPen(wxPen(wxColour("#00AE42")));
-    wxRect rect(0, 0, textSize.GetWidth() + 4, textSize.GetHeight() + 4);
-    SetSize(rect.GetSize());
-    dc.DrawRoundedRectangle(rect, 4);
+    dc.DrawRoundedRectangle(size, FromDIP(4));
     dc.SetTextForeground(wxColour(255, 255, 255));
-    dc.DrawText(text, wxPoint(2, 2));
+    dc.DrawText(text, wxPoint(FromDIP(2), FromDIP(2)));
 }
 
-} // namespace GUI
-} // namespace Slic3r
+}} // namespace Slic3r::GUI

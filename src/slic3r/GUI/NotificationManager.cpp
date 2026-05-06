@@ -148,6 +148,9 @@ NotificationManager::PopNotification::PopNotification(const NotificationData &n,
 	, m_evt_handler         (evt_handler)
 	, m_notification_start  (GLCanvas3D::timestamp_now())
 {
+    if (!n.second_hypertext.empty()) {
+        m_second_hypertext = n.second_hypertext;
+    }
     m_ErrorColor  = ImVec4(0.9, 0.36, 0.36, 1);
     m_WarnColor   = ImVec4(0.99, 0.69, 0.455, 1);
     m_NormalColor = ImVec4(0.03, 0.6, 0.18, 1);
@@ -559,13 +562,28 @@ void NotificationManager::PopNotification::count_lines()
 		m_lines_count++;
 	}
 	// hypertext calculation
-	if (!m_hypertext.empty()) {
-		int prev_end = m_endlines.size() > 1 ? m_endlines[m_endlines.size() - 2] : 0; // m_endlines.size() - 2 because we are fitting hypertext instead of last endline
-		if (ImGui::CalcTextSize((escape_string_cstyle(text.substr(prev_end, last_end - prev_end)) + m_hypertext).c_str()).x > m_window_width - m_window_width_offset) {
-			m_endlines.push_back(last_end);
-			m_lines_count++;
-		}
-	}
+    if (!m_hypertext.empty()) {
+        const float available_width = m_window_width - m_window_width_offset;
+        const float x_offset = m_left_indentation;
+        const float link_spacing = ImGui::CalcTextSize("   ").x;
+        int prev_end = m_endlines.size() > 1 ? m_endlines[m_endlines.size() - 2] : 0; // m_endlines.size() - 2 because we are fitting hypertext instead of last endline
+        std::string last_line = escape_string_cstyle(text.substr(prev_end, last_end - prev_end));
+        float first_hypertext_x = x_offset + ImGui::CalcTextSize((last_line + (last_line.empty() ? "" : " ")).c_str()).x;
+        float first_hypertext_w = ImGui::CalcTextSize(m_hypertext.c_str()).x;
+        if (first_hypertext_x + first_hypertext_w > available_width) {
+            m_endlines.push_back(last_end);
+            m_lines_count++;
+            first_hypertext_x = x_offset;
+        }
+
+        if (!m_second_hypertext.empty()) {
+            float second_hypertext_x = first_hypertext_x + first_hypertext_w + link_spacing;
+            float second_hypertext_w = ImGui::CalcTextSize(m_second_hypertext.c_str()).x;
+            if (second_hypertext_x + second_hypertext_w > available_width) {
+                m_lines_count++;
+            }
+        }
+    }
 
 	// m_text_2 (text after hypertext) is not used for regular notifications right now.
 	// its caluculation is in HintNotification::count_lines()
@@ -575,6 +593,9 @@ void NotificationManager::PopNotification::init()
 {
 	// Do not init closing notification
 	if (is_finished())
+		return;
+
+	if (!ImGui::GetCurrentContext() || ImGui::GetIO().DisplaySize.x <= 0.0f || ImGui::GetIO().DisplaySize.y <= 0.0f)
 		return;
 
 	count_spaces();
@@ -704,14 +725,35 @@ void NotificationManager::PopNotification::render_text(ImGuiWrapper& imgui, cons
 		render_hypertext(imgui, x_offset + ImGui::CalcTextSize((line + " ").c_str()).x, starting_y + shift_y, _u8L("More"), true);
 	}
 	else if (!m_hypertext.empty()) {
-		render_hypertext(imgui, x_offset + ImGui::CalcTextSize((line + (line.empty() ? "" : " ")).c_str()).x, starting_y + (m_endlines.size() - 1) * shift_y, m_hypertext);
-	}
+        float available_width = m_window_width - m_window_width_offset;
+        float first_hypertext_x = x_offset + ImGui::CalcTextSize((line + (line.empty() ? "" : " ")).c_str()).x;
+        float first_hypertext_w = ImGui::CalcTextSize(m_hypertext.c_str()).x;
+        float hypertext_y = starting_y + (m_endlines.size() - 1) * shift_y;
+        if (first_hypertext_x + first_hypertext_w > available_width) {
+           first_hypertext_x = x_offset;
+           hypertext_y += shift_y;
+       }
+       render_hypertext(imgui, first_hypertext_x, hypertext_y, m_hypertext);
+
+       if (!m_second_hypertext.empty()) {
+            float second_hypertext_x = first_hypertext_x + first_hypertext_w + ImGui::CalcTextSize("   ").x;
+            float second_hypertext_w = ImGui::CalcTextSize(m_second_hypertext.c_str()).x;
+            float second_hypertext_y = hypertext_y;
+            if (second_hypertext_x + second_hypertext_w > available_width) {
+                second_hypertext_x = x_offset;
+                second_hypertext_y += shift_y;
+            }
+            render_hypertext(imgui, second_hypertext_x, second_hypertext_y,
+                              m_second_hypertext, false, true);
+        }
+    }
 
 	// text2 (text after hypertext) is not rendered for regular notifications
 	// its rendering is in HintNotification::render_text
 }
 
-void NotificationManager::PopNotification::render_hypertext(ImGuiWrapper& imgui, const float text_x, const float text_y, const std::string text, bool more)
+void NotificationManager::PopNotification::render_hypertext(
+    ImGuiWrapper &imgui, const float text_x, const float text_y, const std::string text, bool more, bool use_second_callback)
 {
 	//invisible button
 	ImVec2 part_size = ImGui::CalcTextSize(text.c_str());
@@ -720,17 +762,26 @@ void NotificationManager::PopNotification::render_hypertext(ImGuiWrapper& imgui,
 	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.4f, .4f, .4f, 0.0f));
 	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(.5f, .5f, .5f, 0.0f));
 	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(.7f, .7f, .7f, 0.0f));
+    ImGui::PushID(use_second_callback ? 1 : 0);
 	if (imgui.button("      ", part_size.x + 6, part_size.y + 10))
 	{
 		if (more)
 		{
 			m_multiline = true;
 			set_next_window_size(imgui);
-		}
-		else if (on_text_click()) {
-			close();
-		}
-	}
+        } else {
+            if (use_second_callback) {
+                if (on_second_text_click()) {
+                    close();
+                }
+            } else {
+                if (on_text_click()) {
+                    close();
+                }
+            }
+        }
+    }
+    ImGui::PopID();
 	ImGui::PopStyleColor(3);
 
 	//hover color
@@ -953,18 +1004,33 @@ void NotificationManager::PopNotification::render_minimize_button(ImGuiWrapper& 
 	ImGui::PopStyleColor(5);
 	m_minimize_b_visible = true;
 }
+
 bool NotificationManager::PopNotification::on_text_click()
 {
 	if(m_data.callback != nullptr)
 		return m_data.callback(m_evt_handler);
 	return false;
 }
-void NotificationManager::PopNotification::update(const NotificationData& n)
+
+bool NotificationManager::PopNotification::on_second_text_click()
+{
+    if (m_data.second_callback != nullptr)
+        return m_data.second_callback(m_evt_handler);
+    return false;
+}
+
+void NotificationManager::PopNotification::update(const NotificationData &n, bool change_level)
 {
 	m_text1          = n.text1;
 	m_hypertext      = n.hypertext;
     m_text2          = n.text2;
+    m_second_hypertext                              = n.second_hypertext;
     const_cast<NotificationData&>(m_data).callback	 = n.callback;
+    const_cast<NotificationData &>(m_data).second_callback = n.second_callback;
+    if (change_level) {
+        const_cast<NotificationData &>(m_data).level          = n.level;
+        const_cast<NotificationData &>(m_data).use_warn_color = n.use_warn_color;
+    }
 	init();
 }
 
@@ -1301,6 +1367,7 @@ void NotificationManager::UpdatedItemsInfoNotification::add_type(InfoItemType ty
 		// BBS
 		//case InfoItemType::CustomSeam:          text += format(("%1$d Object has custom seam.",			"%1$d Objects have custom seam.",			(*it).second), (*it).second) + "\n"; break;
 		case InfoItemType::MmuSegmentation:     text += format(_L_PLURAL("%1$d Object has color painting.",			"%1$d Objects have color painting.",(*it).second), (*it).second) + "\n"; break;
+        case InfoItemType::FuzzySkin:           text += format(_L_PLURAL("%1$d Object has fuzzy skin.", "%1$d Objects have fuzzy skin.", (*it).second), (*it).second) + "\n"; break;
 		// BBS
 		//case InfoItemType::Sinking:             text += format(("%1$d Object has partial sinking.",		"%1$d Objects have partial sinking.",		(*it).second), (*it).second) + "\n"; break;
 		case InfoItemType::CutConnectors:       text += format(_L_PLURAL("%1$d object was loaded as a part of cut object.",		"%1$d objects were loaded as parts of cut object", (*it).second), (*it).second) + "\n"; break;
@@ -1690,6 +1757,106 @@ void NotificationManager::push_slicing_error_notification(const std::string &tex
 	push_notification_data({ NotificationType::SlicingError, NotificationLevel::ErrorNotificationLevel, 0,  _u8L("Error:") + "\n" + text, link, callback }, 0);
 	set_slicing_progress_hidden();
 }
+
+void NotificationManager::push_helio_error_notification(const std::string &text)
+{
+    set_all_slicing_errors_gray(false);
+
+    // Extract URLs from the error text to make them clickable,
+    // strip URLs, and deduplicate bare code lines vs description lines.
+    std::string hypertext;
+    std::function<bool(wxEvtHandler*)> callback;
+    std::vector<std::string> urls;
+
+    // Split text into lines
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, nl - start));
+        start = nl + 1;
+    }
+
+    // Extract URLs and clean up each line
+    std::vector<std::string> cleaned_lines;
+    for (auto& line : lines) {
+        // Extract first URL found
+        for (const std::string& protocol : {"https://", "http://"}) {
+            size_t url_pos = line.find(protocol);
+            if (url_pos != std::string::npos) {
+                auto url_end = line.find_first_of(" \n\t", url_pos);
+                std::string url = (url_end != std::string::npos) ? line.substr(url_pos, url_end - url_pos) : line.substr(url_pos);
+                if (std::find(urls.begin(), urls.end(), url) == urls.end())
+                    urls.push_back(url);
+
+                // Strip "See: <URL>" or just "<URL>" from line
+                size_t strip_start = url_pos;
+                if (strip_start >= 5 && line.substr(strip_start - 5, 5) == "See: ")
+                    strip_start -= 5;
+                size_t strip_end = (url_end != std::string::npos) ? url_end : line.length();
+                line.erase(strip_start, strip_end - strip_start);
+                // Trim trailing whitespace/period
+                while (!line.empty() && (line.back() == ' ' || line.back() == '.'))
+                    line.pop_back();
+                break;
+            }
+        }
+
+        // Strip "N. " prefix to inspect content
+        std::string content = line;
+        size_t dot_pos = content.find(". ");
+        if (dot_pos != std::string::npos && dot_pos <= 3) {
+            bool is_num = true;
+            for (size_t j = 0; j < dot_pos; ++j)
+                if (!std::isdigit(content[j])) { is_num = false; break; }
+            if (is_num)
+                content = content.substr(dot_pos + 2);
+        }
+
+        // Check if content is a bare enum code (all uppercase + underscores)
+        bool is_bare_code = !content.empty();
+        for (char c : content) {
+            if (!std::isupper(c) && c != '_' && !std::isdigit(c)) {
+                is_bare_code = false;
+                break;
+            }
+        }
+        if (is_bare_code)
+            continue; // Skip bare code lines like "SIZE_TOO_LARGE"
+
+        cleaned_lines.push_back(content);
+    }
+
+    // Reassemble display text with renumbering
+    std::string display_text;
+    for (size_t i = 0; i < cleaned_lines.size(); ++i) {
+        if (i > 0)
+            display_text += "\n";
+        if (i == 0)
+            display_text += cleaned_lines[i]; // Header line (e.g., "Helio: Failed to create GCode")
+        else if (cleaned_lines.size() > 2)
+            display_text += std::to_string(i) + ". " + cleaned_lines[i];
+        else
+            display_text += cleaned_lines[i];
+    }
+
+    if (!urls.empty()) {
+        hypertext = _u8L("Open link for more info");
+        callback = [urls](wxEvtHandler*) {
+            for (const auto& url : urls)
+                wxLaunchDefaultBrowser(url);
+            return false;
+        };
+    }
+
+    push_notification_data({NotificationType::HelioSlicingError, NotificationLevel::ErrorNotificationLevel, 0, _u8L("Error:") + "\n" + display_text, hypertext, callback}, 0);
+    set_slicing_progress_hidden();
+}
+
 void NotificationManager::push_slicing_warning_notification(const std::string& text, bool gray, ModelObject const * obj, ObjectID oid, int warning_step, int warning_msg_id, NotificationLevel level/* = NotificationLevel::WarningNotificationLevel*/)
 {
 	std::function<bool(wxEvtHandler*)> callback;
@@ -1832,6 +1999,19 @@ void NotificationManager::close_plater_warning_notification(const std::string& t
 	}
 }
 
+void NotificationManager::push_flushing_volume_error_notification(NotificationType type, NotificationLevel level, const std::string &text, const std::string &hypertext, std::function<bool(wxEvtHandler *)> callback)
+{
+    set_all_slicing_errors_gray(false);
+    std::string prefix_msg = level == NotificationLevel::WarningNotificationLevel ? _u8L("Warning:") : _u8L("Error:");
+    push_notification_data({type, level, 0, prefix_msg + "\n" + text, hypertext, callback}, 0);
+}
+
+void NotificationManager::close_flushing_volume_error_notification(NotificationType type, NotificationLevel level)
+{
+    for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
+        if (notification->get_type() == type && notification->get_data().level == level) { notification->close(); }
+    }
+}
 
 void NotificationManager::set_all_slicing_errors_gray(bool g)
 {
@@ -1912,6 +2092,15 @@ void NotificationManager::remove_notification_of_type(const NotificationType typ
         } else
             ++it;
     }
+}
+
+bool NotificationManager::has_notification_of_type(const NotificationType type) {
+    for (const std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
+        if (notification->get_type() == type) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void NotificationManager::clear_all()
@@ -2108,11 +2297,12 @@ void NotificationManager::update_slicing_notif_dailytips(bool need_change)
 	// Slicing progress notification was not found - init it thru plater so correct cancel callback function is appended
 	wxGetApp().plater()->init_notification_manager();
 }
-void NotificationManager::set_slicing_progress_began()
+void NotificationManager::set_slicing_progress_began(bool is_helio)
 {
 	for (std::unique_ptr<PopNotification> & notification : m_pop_notifications) {
 		if (notification->get_type() == NotificationType::SlicingProgress) {
 			SlicingProgressNotification* spn = dynamic_cast<SlicingProgressNotification*>(notification.get());
+            spn->get_dailytips_panel()->set_is_helio(is_helio);
 			spn->set_progress_state(SlicingProgressNotification::SlicingProgressState::SP_BEGAN);
 			return;
 		}
@@ -2120,13 +2310,13 @@ void NotificationManager::set_slicing_progress_began()
 	// Slicing progress notification was not found - init it thru plater so correct cancel callback function is appended
 	wxGetApp().plater()->init_notification_manager();
 }
-void NotificationManager::set_slicing_progress_percentage(const std::string& text, float percentage)
+void NotificationManager::set_slicing_progress_percentage(const std::string& text, float percentage, bool is_helio)
 {
 	for (std::unique_ptr<PopNotification>& notification : m_pop_notifications) {
 		if (notification->get_type() == NotificationType::SlicingProgress) {
 			SlicingProgressNotification* spn = dynamic_cast<SlicingProgressNotification*>(notification.get());
 			if(spn->set_progress_state(percentage)) {
-				spn->set_status_text(text);
+				spn->set_status_text(text, is_helio);
 				wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);
 			}
 			return;
@@ -2154,6 +2344,7 @@ void NotificationManager::set_slicing_progress_hidden()
 	for (std::unique_ptr<PopNotification>& notification : m_pop_notifications) {
 		if (notification->get_type() == NotificationType::SlicingProgress) {
 			SlicingProgressNotification* notif = dynamic_cast<SlicingProgressNotification*>(notification.get());
+            notif->get_dailytips_panel()->set_is_helio(false);
 			notif->set_progress_state(SlicingProgressNotification::SlicingProgressState::SP_NO_SLICING);
 			wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);
 			return;
@@ -2263,40 +2454,6 @@ int  NotificationManager::progress_indicator_get_range() const
 	return 0;
 }
 
-void NotificationManager::push_hint_notification(bool open_next)
-{
-	return;
-	for (std::unique_ptr<PopNotification>& notification : m_pop_notifications) {
-		if (notification->get_type() == NotificationType::DidYouKnowHint) {
-			(dynamic_cast<HintNotification*>(notification.get()))->open_next();
-			return;
-		}
-	}
-
-	NotificationData data{ NotificationType::DidYouKnowHint, NotificationLevel::HintNotificationLevel, 300, "" };
-	// from user - open now
-	if (!open_next) {
-		push_notification_data(std::make_unique<NotificationManager::HintNotification>(data, m_id_provider, m_evt_handler, open_next), 0);
-		stop_delayed_notifications_of_type(NotificationType::DidYouKnowHint);
-		// at startup - delay for half a second to let other notification pop up, than try every 30 seconds
-		// show only if no notifications are shown
-	}
-	else {
-		auto condition = [&self = std::as_const(*this)]() {
-			return self.get_notification_count() == 0;
-		};
-		push_delayed_notification_data(std::make_unique<NotificationManager::HintNotification>(data, m_id_provider, m_evt_handler, open_next), condition, 500, 30000);
-	}
-}
-
-bool NotificationManager::is_hint_notification_open()
-{
-	for (std::unique_ptr<PopNotification>& notification : m_pop_notifications) {
-		if (notification->get_type() == NotificationType::DidYouKnowHint)
-			return true;
-	}
-	return false;
-}
 void NotificationManager::deactivate_loaded_hints()
 {
 	;
@@ -2338,8 +2495,9 @@ bool NotificationManager::push_notification_data(std::unique_ptr<NotificationMan
         notification->set_delete_callback(delete_self);
     }
 	bool retval = false;
+    const bool ui_ready = m_initialized && wxGetApp().initialized();
 	if (this->activate_existing(notification.get())) {
-		if (m_initialized) { // ignore update action - it cant be initialized if canvas and imgui context is not ready
+		if (ui_ready) { // ignore update action until both notification manager and GUI/ImGui are ready
 			if (notification->get_type() == NotificationType::SlicingWarning) {
 				m_pop_notifications.back()->append(notification->get_data().ori_text);
 			} else {
@@ -2351,10 +2509,10 @@ bool NotificationManager::push_notification_data(std::unique_ptr<NotificationMan
 
 		retval = true;
 	}
-	if (!m_initialized)
+	if (!ui_ready)
 		return retval;
-	GLCanvas3D& canvas = *wxGetApp().plater()->get_current_canvas3D();
-	canvas.schedule_extra_frame(0);
+	if (auto* canvas = wxGetApp().plater()->get_current_canvas3D())
+		canvas->schedule_extra_frame(0);
 	return retval;
 }
 
@@ -2392,7 +2550,11 @@ void NotificationManager::render_notifications(GLCanvas3D &canvas, float overlay
 	int i = 0;
 	for (const auto& notification : m_pop_notifications) {
         if (m_canvas_type == GLCanvas3D::ECanvasType::CanvasAssembleView) {
-            if (notification->get_type() != NotificationType::AssemblyInfo && notification->get_type() != NotificationType::AssemblyWarning) {
+            if (notification->get_type() != NotificationType::AssemblyInfo
+                && notification->get_type() != NotificationType::AssemblyWarning
+                && notification->get_type() != NotificationType::BBLIsolatedVolumeInfo
+                && notification->get_type() != NotificationType::BBLAssemblyFarFromOrigin
+                && notification->get_type() != NotificationType::BBLIntersectsVolumeInfo) {
                 continue;
             }
         }
@@ -2704,14 +2866,21 @@ void NotificationManager::bbl_close_objectsinfo_notification()
         if (notification->get_type() == NotificationType::BBLObjectInfo) { notification->close(); }
 }
 
-void NotificationManager::bbl_show_seqprintinfo_notification(const std::string &text)
+void NotificationManager::bbl_show_seqprintinfo_notification(const std::string &text, const std::string &link_text, std::function<bool(wxEvtHandler*)> callback, const std::string &second_link_text, std::function<bool(wxEvtHandler*)> second_callback,bool has_error)
 {
-    NotificationData data{NotificationType::BBLSeqPrintInfo, NotificationLevel::PrintInfoNotificationLevel, BBL_NOTICE_MAX_INTERVAL, text};
-
+    NotificationData data{NotificationType::BBLSeqPrintInfo,
+                          has_error ? NotificationLevel::WarningNotificationLevel : NotificationLevel::PrintInfoNotificationLevel,
+                          BBL_NOTICE_MAX_INTERVAL,
+                          text,
+                          link_text,
+                          callback}; // WarningNotificationLevel
+    data.second_hypertext = second_link_text;
+    data.second_callback  = second_callback;
+    data.use_warn_color = has_error;
     for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
         if (notification->get_type() == NotificationType::BBLSeqPrintInfo) {
             notification->reinit();
-            notification->update(data);
+            notification->update(data,true);
             return;
         }
     }

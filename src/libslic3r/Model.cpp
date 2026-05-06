@@ -23,7 +23,6 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
-#include <boost/filesystem/string_file.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/iostream.hpp>
@@ -192,7 +191,8 @@ Model Model::read_from_step(const std::string&                                  
                             std::function<int(Slic3r::Step&, double&, double&, bool&)>     step_mesh_fn,
                             double                                                  linear_defletion,
                             double                                                  angle_defletion,
-                            bool                                                   is_split_compound)
+                            bool                                                   is_split_compound,
+                            std::function<void(const std::vector<std::string>&)>    open_shell_warn_fn)
 {
     Model model;
     bool result = false;
@@ -202,6 +202,9 @@ Model Model::read_from_step(const std::string&                                  
     status = step_file.load();
     if(status != Step::Step_Status::LOAD_SUCCESS) {
         goto _finished;
+    }
+    if (open_shell_warn_fn && !step_file.get_unclosed_shells().empty()) {
+        open_shell_warn_fn(step_file.get_unclosed_shells());
     }
     if (step_mesh_fn) {
         if (step_mesh_fn(step_file, linear_defletion, angle_defletion, is_split_compound) == -1) {
@@ -300,7 +303,11 @@ Model Model::read_from_file(const std::string&                                  
             } else if (obj_info.face_colors.size() > 0 && obj_info.has_uv_png == false) { // mtl file
                 if (objFn) { // 1.result is ok and pop up a dialog
                     in_out.input_colors      = std::move(obj_info.face_colors);
+                    in_out.mtl_colors        = std::move(obj_info.mtl_colors);
+                    in_out.mtl_color_names   = std::move(obj_info.mtl_color_names);
+                    in_out.first_time_using_makerlab = obj_info.first_time_using_makerlab;
                     in_out.is_single_color   = obj_info.is_single_mtl;
+                    in_out.usemtls           = obj_info.usemtls;
                     in_out.deal_vertex_color = false;
                     objFn(in_out);
                 }
@@ -374,7 +381,8 @@ Model Model::read_from_file(const std::string&                                  
 // BBS: backup & restore
 // Loading model from a file (3MF or AMF), not from a simple geometry file (STL or OBJ).
 Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, En3mfType& out_file_type, LoadStrategy options,
-        PlateDataPtrs* plate_data, std::vector<Preset*>* project_presets, Semver* file_version, Import3mfProgressFn proFn, BBLProject *project)
+        PlateDataPtrs* plate_data, std::vector<Preset*>* project_presets, Semver* file_version, Import3mfProgressFn proFn, BBLProject *project,
+        std::map<int, std::vector<std::string>>* color_group_map, VolumeColorInfoMap* volume_color_data)
 {
     assert(config != nullptr);
     assert(config_substitutions != nullptr);
@@ -392,7 +400,7 @@ Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig
         } else {
             // BBS: add part plate related logic
             // BBS: backup & restore
-            result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &is_bbl_3mf, file_version, proFn, options, project);
+            result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &is_bbl_3mf, file_version, proFn, options, project, 0, color_group_map, volume_color_data);
         }
     }
     else if (boost::algorithm::iends_with(input_file, ".zip.amf"))
@@ -526,7 +534,7 @@ void Model::set_assembly_pos(ModelObject *model_object)
     if (cur_assemble_scene_box.defined) {
         auto offset = cur_assemble_scene_box.center();
         auto mo_box = model_object->bounding_box_in_assembly_view();
-        offset[0] += ((cur_assemble_scene_box.size()[0] / 2.0f + mo_box.size()[0] / 2.0f) * 1.2);
+        offset[0] += ((cur_assemble_scene_box.size()[0] / 2.0f + mo_box.size()[0] / 2.0f) + 10);//fix space:10mm
         offset[2] = cur_assemble_scene_box.min[2] + mo_box.size()[2];
         model_object->instances[0]->set_assemble_offset(offset);
         offset[1] += cur_assemble_scene_box.center().y() - model_object->bounding_box_in_assembly_view().center().y();
@@ -789,6 +797,7 @@ void Model::convert_multipart_object(unsigned int max_extruders)
     ModelObject* object = new ModelObject(this);
     object->input_file = this->objects.front()->input_file;
     object->name = boost::filesystem::path(this->objects.front()->input_file).stem().string();
+    object->origin_translation = this->objects.front()->origin_translation;
     //FIXME copy the config etc?
 
     unsigned int extruder_counter = 0;
@@ -974,28 +983,30 @@ std::string Model::get_backup_path()
         buf << this->id().id;
 
         backup_path = parent_path.string() + buf.str();
-        BOOST_LOG_TRIVIAL(info) << boost::format("model %1%, id %2%, backup_path empty, set to %3%")%this%this->id().id%backup_path;
+        std::string backup_path_safe = PathSanitizer::sanitize(backup_path);
+        BOOST_LOG_TRIVIAL(info) << boost::format("model %1%, id %2%, backup_path empty, set to %3%")%this%this->id().id % backup_path_safe;
         boost::filesystem::path temp_path(backup_path);
         if (boost::filesystem::exists(temp_path))
         {
-            BOOST_LOG_TRIVIAL(info) << boost::format("model %1%, id %2%, remove previous %3%")%this%this->id().id%backup_path;
+            BOOST_LOG_TRIVIAL(info) << boost::format("model %1%, id %2%, remove previous %3%")%this%this->id().id % backup_path_safe;
             boost::filesystem::remove_all(temp_path);
         }
     }
     boost::filesystem::path temp_path(backup_path);
+    std::string temp_path_safe = PathSanitizer::sanitize(temp_path);
     try {
         if (!boost::filesystem::exists(temp_path))
         {
-            BOOST_LOG_TRIVIAL(info) << "create /3D/Objects in " << temp_path;
+            BOOST_LOG_TRIVIAL(info) << "create /3D/Objects in " << temp_path_safe;
             boost::filesystem::create_directories(backup_path + "/3D/Objects");
-            BOOST_LOG_TRIVIAL(info) << "create /Metadata in " << temp_path;
+            BOOST_LOG_TRIVIAL(info) << "create /Metadata in " << temp_path_safe;
             boost::filesystem::create_directories(backup_path + "/Metadata");
-            BOOST_LOG_TRIVIAL(info) << "create /lock.txt in " << temp_path;
-            boost::filesystem::save_string_file(backup_path + "/lock.txt",
+            BOOST_LOG_TRIVIAL(info) << "create /lock.txt in " << temp_path_safe;
+            save_string_file(backup_path + "/lock.txt",
                 boost::lexical_cast<std::string>(get_current_pid()));
         }
     } catch (std::exception &ex) {
-        BOOST_LOG_TRIVIAL(error) << "Failed to create backup path" << temp_path << ": " << ex.what();
+        BOOST_LOG_TRIVIAL(error) << "Failed to create backup path" << temp_path_safe << ": " << ex.what();
     }
 
     return backup_path;
@@ -1007,7 +1018,7 @@ void Model::remove_backup_path_if_exist()
         boost::filesystem::path temp_path(backup_path);
         if (boost::filesystem::exists(temp_path))
         {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("model %1%, id %2% remove backup_path %3%")%this%this->id().id%backup_path;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("model %1%, id %2% remove backup_path %3%") % this % this->id().id % PathSanitizer::sanitize(backup_path);
             boost::filesystem::remove_all(temp_path);
         }
 	backup_path.clear();
@@ -1019,11 +1030,11 @@ std::string Model::get_backup_path(const std::string &sub_path)
     auto path = get_backup_path() + "/" + sub_path;
     try {
         if (!boost::filesystem::exists(path)) {
-            BOOST_LOG_TRIVIAL(info) << "create missing sub_path" << path;
+            BOOST_LOG_TRIVIAL(info) << "create missing sub_path" << PathSanitizer::sanitize(path);
             boost::filesystem::create_directories(path);
         }
     } catch (std::exception &ex) {
-        BOOST_LOG_TRIVIAL(error) << "Failed to create missing sub_path" << path << ": " << ex.what();
+        BOOST_LOG_TRIVIAL(error) << "Failed to create missing sub_path" << PathSanitizer::sanitize(path) << ": " << ex.what();
     }
     return path;
 }
@@ -1037,11 +1048,11 @@ void Model::set_backup_path(std::string const& path)
         return;
     }
     if (!backup_path.empty()) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__<<boost::format(", model %1%, id %2%, remove previous backup %3%")%this%this->id().id%backup_path;
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", model %1%, id %2%, remove previous backup %3%") % this % this->id().id % PathSanitizer::sanitize(backup_path);
         Slic3r::remove_backup(*this, true);
     }
     backup_path = path;
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__<<boost::format(", model %1%, id %2%, set backup to %3%")%this%this->id().id%backup_path;
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", model %1%, id %2%, set backup to %3%") % this % this->id().id % PathSanitizer::sanitize(backup_path);
 }
 
 void Model::load_from(Model& model)
@@ -1369,6 +1380,11 @@ bool ModelObject::is_seam_painted() const
 bool ModelObject::is_mm_painted() const
 {
     return std::any_of(this->volumes.cbegin(), this->volumes.cend(), [](const ModelVolume *mv) { return mv->is_mm_painted(); });
+}
+
+bool ModelObject::is_fuzzy_skin_painted() const
+{
+    return std::any_of(this->volumes.cbegin(), this->volumes.cend(), [](const ModelVolume *mv) { return mv->is_fuzzy_skin_facets_painted(); });
 }
 
 void ModelObject::sort_volumes(bool full_sort)
@@ -1804,6 +1820,7 @@ void ModelObject::convert_units(ModelObjectPtrs& new_objects, ConversionType con
             vol->source.is_from_builtin_objects = volume->source.is_from_builtin_objects;
 
             vol->supported_facets.assign(volume->supported_facets);
+            vol->fuzzy_skin_facets.assign(volume->fuzzy_skin_facets);
             vol->seam_facets.assign(volume->seam_facets);
             vol->mmu_segmentation_facets.assign(volume->mmu_segmentation_facets);
 
@@ -1891,6 +1908,14 @@ indexed_triangle_set ModelObject::get_connector_mesh(CutConnectorAttributes conn
 
     if (connector_attributes.type == CutConnectorType::Snap)
         connector_mesh = its_make_snap(1.0, 1.0, para.snap_space_proportion, para.snap_bulge_proportion);
+
+// --- OUR THREAD PREVIEW ---
+    else if (connector_attributes.type == CutConnectorType::Thread) {
+        // Generates the standard 1x1x1 unit mesh and lets OpenGL handle the scaling
+        connector_mesh = its_make_thread(1.0, 1.0, 0.2f, (2.0f * PI / sectorCount));
+    }
+
+    // --- ORIGINAL LOGIC BELOW ---
     else if(connector_attributes.style == CutConnectorStyle::Prizm)
         connector_mesh = its_make_cylinder(1.0, 1.0, (2 * PI / sectorCount));
     else if (connector_attributes.type == CutConnectorType::Plug)
@@ -2324,6 +2349,7 @@ ModelObjectPtrs ModelObject::cut(size_t instance, std::array<Vec3d, 4> plane_poi
         const auto volume_matrix = volume->get_matrix();
 
         volume->supported_facets.reset();
+        volume->fuzzy_skin_facets.reset();
         volume->seam_facets.reset();
         volume->mmu_segmentation_facets.reset();
 
@@ -2414,6 +2440,7 @@ ModelObjectPtrs ModelObject::segment(size_t instance, unsigned int max_extruders
         const auto volume_matrix = volume->get_matrix();
 
         volume->supported_facets.reset();
+        volume->fuzzy_skin_facets.reset();
         volume->seam_facets.reset();
 
         if (!volume->is_model_part()) {
@@ -2664,7 +2691,7 @@ ModelObjectPtrs ModelObject::merge_volumes(std::vector<int>& vol_indeces)
     ModelVolume* vol = upper->add_volume(mesh);
     for (int i = 0; i < volumes.size();i++) {
         if (std::find(vol_indeces.begin(), vol_indeces.end(), i) != vol_indeces.end()) {
-            vol->name = volumes[i]->name + "_merged";
+            vol->name = "Merged Parts";
             vol->config.assign_config(volumes[i]->config);
         }
         else
@@ -2991,6 +3018,7 @@ void ModelVolume::set_material_id(t_model_material_id material_id)
 
 void ModelVolume::reset_extra_facets() {
     this->supported_facets.reset();
+    this->fuzzy_skin_facets.reset();
     this->seam_facets.reset();
     this->mmu_segmentation_facets.reset();
 }
@@ -3090,13 +3118,39 @@ std::vector<int> ModelVolume::get_extruders() const
 
             mmuseg_extruders.push_back(idx);
         }
+        if (its_per_type.size() > 0 && its_per_type[0].indices.size() == 0) {
+            m_mmuseg_extruders_has_0_extruder = false;
+        } else {
+            m_mmuseg_extruders_has_0_extruder = true;
+        }
     }
 
     std::vector<int> volume_extruders = mmuseg_extruders;
-
     int volume_extruder_id = this->extruder_id();
-    if (volume_extruder_id > 0)
+    if (m_mmuseg_extruders_has_0_extruder && volume_extruder_id > 0) {
         volume_extruders.push_back(volume_extruder_id);
+    }
+
+        // push back filaments for features
+    if (this->config.option("wall_filament") && this->config.option("wall_filament")->getInt() > 0) volume_extruders.push_back(this->config.option("wall_filament")->getInt());
+    // wall_filament of this volume not set, try use object options
+    else if (this->config.option("wall_filament") == nullptr && this->get_object()->config.option("wall_filament") &&
+             this->get_object()->config.option("wall_filament")->getInt() > 0)
+        volume_extruders.push_back(this->get_object()->config.option("wall_filament")->getInt());
+    //due to we cannot access the global config inside modelvolume,
+    // we have to limit the global preset of filament for features
+
+    if (this->config.option("solid_infill_filament") && this->config.option("solid_infill_filament")->getInt() > 0)
+        volume_extruders.push_back(this->config.option("solid_infill_filament")->getInt());
+    else if (this->config.option("solid_infill_filament") == nullptr && this->get_object()->config.option("solid_infill_filament") &&
+             this->get_object()->config.option("solid_infill_filament")->getInt() > 0)
+        volume_extruders.push_back(this->get_object()->config.option("solid_infill_filament")->getInt());
+
+    if (this->config.option("sparse_infill_filament") && this->config.option("sparse_infill_filament")->getInt() > 0)
+        volume_extruders.push_back(this->config.option("sparse_infill_filament")->getInt());
+    else if (this->config.option("sparse_infill_filament") == nullptr && this->get_object()->config.option("sparse_infill_filament") &&
+             this->get_object()->config.option("sparse_infill_filament")->getInt() > 0)
+        volume_extruders.push_back(this->get_object()->config.option("sparse_infill_filament")->getInt());
 
     return volume_extruders;
 }
@@ -3110,9 +3164,13 @@ void ModelVolume::update_extruder_count(size_t extruder_count)
             break;
         }
     }
+    if (extruder_id() > extruder_count) {
+        this->config.erase("extruder");
+    }
 }
 
-void ModelVolume::update_extruder_count_when_delete_filament(size_t extruder_count, size_t filament_id, int replace_filament_id)
+void ModelVolume::update_extruder_count_when_delete_filament(size_t extruder_count, size_t filament_id, int replace_filament_id,
+                                                             const std::vector<unsigned char> &filament_is_mixed)
 {
     std::vector<int> used_extruders = get_extruders();
     for (int extruder_id : used_extruders) {
@@ -3120,6 +3178,12 @@ void ModelVolume::update_extruder_count_when_delete_filament(size_t extruder_cou
             mmu_segmentation_facets.set_enforcer_block_type_limit(*this, (EnforcerBlockerType)(extruder_count), (EnforcerBlockerType)(filament_id), (EnforcerBlockerType)(replace_filament_id));
             break;
         }
+    }
+    size_t eid = extruder_id();
+    if (eid > extruder_count) {
+        bool is_mixed = !filament_is_mixed.empty() && eid >= 1 && (eid - 1) < filament_is_mixed.size() && filament_is_mixed[eid - 1];
+        if (!is_mixed)
+            this->config.erase("extruder");
     }
 }
 
@@ -3228,6 +3292,14 @@ const Polygon& ModelVolume::get_convex_hull_2d(const Transform3d &trafo_instance
     return m_convex_hull_2d;
 }
 
+void ModelVolume::set_transformation(const Geometry::Transformation &transformation) {
+    m_transformation = transformation;
+}
+
+void ModelVolume::set_transformation(const Transform3d &trafo) {
+    m_transformation.set_from_transform(trafo);
+}
+
 int ModelVolume::get_repaired_errors_count() const
 {
     const RepairedMeshErrors &stats = this->mesh().stats().repaired_errors;
@@ -3318,6 +3390,7 @@ size_t ModelVolume::split(unsigned int max_extruders, float scale_det)
             this->mmu_segmentation_facets.reset();
             this->exterior_facets.reset();
             this->supported_facets.reset();
+            this->fuzzy_skin_facets.reset();
             this->seam_facets.reset();
             for (size_t i = 0; i < cur_face_count; i++) {
                 if (ships[idx].find(i) != ships[idx].end()) {
@@ -3347,6 +3420,9 @@ size_t ModelVolume::split(unsigned int max_extruders, float scale_det)
         this->object->volumes[ivolume]->config.set("extruder", this->extruder_id());
         //this->object->volumes[ivolume]->config.set("extruder", auto_extruder_id(max_extruders, extruder_counter));
         this->object->volumes[ivolume]->m_is_splittable = 0;
+        if (this->is_text()) {
+            this->object->volumes[ivolume]->clear_text_info();
+        }
         ++ idx;
         last_all_mesh_face_count += cur_face_count;
     }
@@ -3394,6 +3470,7 @@ void ModelVolume::assign_new_unique_ids_recursive()
     ObjectBase::set_new_unique_id();
     config.set_new_unique_id();
     supported_facets.set_new_unique_id();
+    fuzzy_skin_facets.set_new_unique_id();
     seam_facets.set_new_unique_id();
     mmu_segmentation_facets.set_new_unique_id();
 }
@@ -3478,9 +3555,77 @@ void ModelVolume::convert_from_meters()
     this->source.is_converted_from_meters = true;
 }
 
+void ModelVolume::set_text_configuration(const TextConfiguration text_configuration) {
+    m_text_info.text_configuration = text_configuration;
+}
+
+void ModelVolume::check_boldness_skew_min_max(float min_boldness, float max_boldness, float min_skew, float max_skew)
+{
+    float temp_custom_boldness = m_text_info.text_configuration.style.prop.boldness.value_or(0.f);
+    if (temp_custom_boldness > max_boldness) {
+        m_text_info.text_configuration.style.prop.boldness = 0.f;
+    } else if (temp_custom_boldness < min_boldness) {
+        m_text_info.text_configuration.style.prop.boldness = 0.f;
+    }
+
+    float temp_custom_skew  = m_text_info.text_configuration.style.prop.skew.value_or(0.f);
+    if (temp_custom_skew > max_skew) {
+        m_text_info.text_configuration.style.prop.skew = 0.f;
+    }
+    else if(temp_custom_skew < min_skew) {
+        m_text_info.text_configuration.style.prop.skew = 0.f;
+    }
+}
+
 const Transform3d &ModelVolume::get_matrix(bool dont_translate, bool dont_rotate, bool dont_scale, bool dont_mirror) const
 {
     return m_transformation.get_matrix(dont_translate, dont_rotate, dont_scale, dont_mirror);
+}
+
+void ModelInstance::set_transformation(const Geometry::Transformation& transformation)
+{
+    m_transformation = transformation;
+    m_assemble_scalling_factor_dirty = true;
+}
+
+const Geometry::Transformation& ModelInstance::get_assemble_transformation() const
+{
+    if (m_assemble_scalling_factor_dirty)
+    {
+        m_assemble_transformation.set_scaling_factor(m_transformation.get_scaling_factor());
+        m_assemble_scalling_factor_dirty = false;
+    }
+    return m_assemble_transformation;
+}
+
+void ModelInstance::set_assemble_transformation(const Geometry::Transformation &transformation)
+{
+    m_assemble_initialized    = true;
+    m_assemble_transformation = transformation;
+}
+
+void ModelInstance::set_assemble_from_transform(const Transform3d &transform)
+{
+    m_assemble_initialized = true;
+    m_assemble_transformation.set_from_transform(transform);
+}
+
+void ModelInstance::set_assemble_offset(const Vec3d &offset)
+{
+    m_assemble_initialized = true;
+    m_assemble_transformation.set_offset(offset);
+}
+
+void ModelInstance::set_scaling_factor(const Vec3d& scaling_factor)
+{
+    m_transformation.set_scaling_factor(scaling_factor);
+    m_assemble_scalling_factor_dirty = true;
+}
+
+void ModelInstance::set_scaling_factor(Axis axis, double scaling_factor)
+{
+    m_transformation.set_scaling_factor(axis, scaling_factor);
+    m_assemble_scalling_factor_dirty = true;
 }
 
 void ModelInstance::transform_mesh(TriangleMesh* mesh, bool dont_translate) const
@@ -3646,156 +3791,180 @@ static void get_real_filament_id(const unsigned char &id, std::string &result) {
     }
 };
 
-bool Model::obj_import_vertex_color_deal(const std::vector<unsigned char> &vertex_filament_ids, const unsigned char &first_extruder_id, Model *model)
+bool Model::obj_import_color_deal(const std::vector<unsigned char>& filament_ids, std::optional<unsigned char> first_extruder_id, Model* model, std::function<bool(int)> deal_vertex_callback, std::function<int(int, int, int)> get_filament_id_callback /*= nullptr*/)
 {
-    if (vertex_filament_ids.size() == 0) {
+    if (filament_ids.empty() || nullptr == model) {
+        return false;
+    }
+
+    bool success = false;
+    for (auto& obj : model->objects) {
+        if (nullptr == obj) {
+            continue;
+        }
+        if (first_extruder_id.has_value()) {
+            obj->config.set("extruder", first_extruder_id.value());
+        }
+        for (auto& volume : obj->volumes) {
+            if (nullptr == volume || !volume->is_model_part()) {
+                continue;
+            }
+            if (first_extruder_id.has_value()) {
+                volume->config.set("extruder", first_extruder_id.value());
+            }
+            int vol_idx = volume->id().id;
+            if (nullptr == deal_vertex_callback || !deal_vertex_callback(vol_idx)) {
+                success |= obj_import_face_color_deal(filament_ids, first_extruder_id, volume, get_filament_id_callback);
+            }
+            else {
+                success |= obj_import_vertex_color_deal(filament_ids, first_extruder_id, volume, get_filament_id_callback);
+            }
+        }
+    }
+    return success;
+}
+
+bool Model::obj_import_vertex_color_deal(const std::vector<unsigned char> &vertex_filament_ids, std::optional<unsigned char> first_extruder_id, ModelVolume* volume, std::function<int(int, int, int)> filament_id_callback /*= nullptr*/)
+{
+    if (vertex_filament_ids.size() == 0 || nullptr == volume) {
         return false;
     }
     // 2.generate mmu_segmentation_facets
-    if (model->objects.size() == 1 ) {
-        auto obj = model->objects[0];
-        obj->config.set("extruder", first_extruder_id);
-        if (obj->volumes.size() == 1) {
-            enum VertexColorCase {
-                _3_SAME_COLOR,
-                _3_DIFF_COLOR,
-                _2_SAME_1_DIFF_COLOR,
-            };
-            auto calc_vertex_color_case = [](const unsigned char &c0, const unsigned char &c1, const unsigned char &c2, VertexColorCase &vertex_color_case,
-                                             unsigned char &iso_index) {
-                if (c0 == c1 && c1 == c2) {
-                    vertex_color_case = VertexColorCase::_3_SAME_COLOR;
-                } else if (c0 != c1 && c1 != c2 && c0 != c2) {
-                    vertex_color_case = VertexColorCase::_3_DIFF_COLOR;
-                } else if (c0 == c1) {
-                    vertex_color_case = _2_SAME_1_DIFF_COLOR;
-                    iso_index         = 2;
-                } else if (c1 == c2) {
-                    vertex_color_case = _2_SAME_1_DIFF_COLOR;
-                    iso_index         = 0;
-                } else if (c0 == c2) {
-                    vertex_color_case = _2_SAME_1_DIFF_COLOR;
-                    iso_index         = 1;
-                } else {
-                    std::cout << "error";
-                }
-            };
-            auto calc_tri_area = [](const Vec3f &v0, const Vec3f &v1, const Vec3f &v2) {
-                return std::abs((v0 - v1).cross(v0 - v2).norm()) / 2;
-            };
-            auto volume = obj->volumes[0];
-            volume->config.set("extruder", first_extruder_id);
-            auto face_count = volume->mesh().its.indices.size();
-            volume->mmu_segmentation_facets.reset();
-            volume->mmu_segmentation_facets.reserve(face_count);
-            if (volume->mesh().its.vertices.size() != vertex_filament_ids.size()) {
-                return false;
-            }
-            for (size_t i = 0; i < volume->mesh().its.indices.size(); i++) {
-                auto face   = volume->mesh().its.indices[i];
-                auto filament_id0 = vertex_filament_ids[face[0]];
-                auto filament_id1 = vertex_filament_ids[face[1]];
-                auto filament_id2 = vertex_filament_ids[face[2]];
-                if (filament_id0 <= 1 && filament_id1 <= 1 && filament_id2 <= 2) {
-                    continue;
-                }
-                VertexColorCase vertex_color_case;
-                unsigned char iso_index;
-                calc_vertex_color_case(filament_id0, filament_id1, filament_id2, vertex_color_case, iso_index);
-                switch (vertex_color_case) {
-                case _3_SAME_COLOR: {
-                    std::string result;
-                    get_real_filament_id(filament_id0, result);
-                    volume->mmu_segmentation_facets.set_triangle_from_string(i, result);
-                    break;
-                }
-                case _3_DIFF_COLOR: {
-                    std::string result0, result1, result2;
-                    get_real_filament_id(filament_id0, result0);
-                    get_real_filament_id(filament_id1, result1);
-                    get_real_filament_id(filament_id2, result2);
+    enum VertexColorCase {
+        _3_SAME_COLOR,
+        _3_DIFF_COLOR,
+        _2_SAME_1_DIFF_COLOR,
+    };
+    auto calc_vertex_color_case = [](const unsigned char &c0, const unsigned char &c1, const unsigned char &c2, VertexColorCase &vertex_color_case,
+                                        unsigned char &iso_index) {
+        if (c0 == c1 && c1 == c2) {
+            vertex_color_case = VertexColorCase::_3_SAME_COLOR;
+        } else if (c0 != c1 && c1 != c2 && c0 != c2) {
+            vertex_color_case = VertexColorCase::_3_DIFF_COLOR;
+        } else if (c0 == c1) {
+            vertex_color_case = _2_SAME_1_DIFF_COLOR;
+            iso_index         = 2;
+        } else if (c1 == c2) {
+            vertex_color_case = _2_SAME_1_DIFF_COLOR;
+            iso_index         = 0;
+        } else if (c0 == c2) {
+            vertex_color_case = _2_SAME_1_DIFF_COLOR;
+            iso_index         = 1;
+        } else {
+            std::cout << "error";
+        }
+    };
+    auto calc_tri_area = [](const Vec3f &v0, const Vec3f &v1, const Vec3f &v2) {
+        return std::abs((v0 - v1).cross(v0 - v2).norm()) / 2;
+    };
+    if (first_extruder_id.has_value()) {
+        volume->config.set("extruder", first_extruder_id.value());
+    }
+    auto face_count = volume->mesh().its.indices.size();
+    volume->mmu_segmentation_facets.reset();
+    volume->mmu_segmentation_facets.reserve(face_count);
+    bool use_vertex_filament_ids = (nullptr == filament_id_callback);
+    if (use_vertex_filament_ids && volume->mesh().its.vertices.size() != vertex_filament_ids.size()) {
+        return false;
+    }
+    int vol_idx = volume->id().id;
+    for (size_t i = 0; i < volume->mesh().its.indices.size(); i++) {
+        auto face   = volume->mesh().its.indices[i];
+        auto filament_id0 = use_vertex_filament_ids ? vertex_filament_ids[face[0]] : filament_id_callback(vol_idx, i, 0);
+        auto filament_id1 = use_vertex_filament_ids ? vertex_filament_ids[face[1]] : filament_id_callback(vol_idx, i, 1);
+        auto filament_id2 = use_vertex_filament_ids ? vertex_filament_ids[face[2]] : filament_id_callback(vol_idx, i, 2);
+        if (filament_id0 <= 1 && filament_id1 <= 1 && filament_id2 <= 2) {
+            continue;
+        }
+        VertexColorCase vertex_color_case;
+        unsigned char iso_index;
+        calc_vertex_color_case(filament_id0, filament_id1, filament_id2, vertex_color_case, iso_index);
+        switch (vertex_color_case) {
+        case _3_SAME_COLOR: {
+            std::string result;
+            get_real_filament_id(filament_id0, result);
+            volume->mmu_segmentation_facets.set_triangle_from_string(i, result);
+            break;
+        }
+        case _3_DIFF_COLOR: {
+            std::string result0, result1, result2;
+            get_real_filament_id(filament_id0, result0);
+            get_real_filament_id(filament_id1, result1);
+            get_real_filament_id(filament_id2, result2);
 
-                    auto v0 = volume->mesh().its.vertices[face[0]];
-                    auto v1 = volume->mesh().its.vertices[face[1]];
-                    auto v2 = volume->mesh().its.vertices[face[2]];
-                    auto                 dir_0_1  = (v1 - v0).normalized();
-                    auto                 dir_0_2  = (v2 - v0).normalized();
-                    float                sita0    = acos(dir_0_1.dot(dir_0_2));
-                    auto                 dir_1_0  = -dir_0_1;
-                    auto                 dir_1_2  = (v2 - v1).normalized();
-                    float                sita1    = acos(dir_1_0.dot(dir_1_2));
-                    float                sita2    = PI - sita0 - sita1;
-                    std::array<float, 3> sitas    = {sita0, sita1, sita2};
-                    float                max_sita = sitas[0];
-                    int                  max_sita_vertex_index = 0;
-                    for (size_t j = 1; j < sitas.size(); j++) {
-                        if (sitas[j] > max_sita) {
-                            max_sita_vertex_index = j;
-                            max_sita = sitas[j];
-                        }
-                    }
-                    if (max_sita_vertex_index == 0) {
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result1 + result2 + "5" )+ "3"); //"1C0C2C0C1C13"
-                    } else if (max_sita_vertex_index == 1) {
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result0 + result2 + "9") + "3");
-                    } else{// if (max_sita_vertex_index == 2)
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result1 + result0 + "1") + "3");
-                    }
-                    break;
-                }
-                case _2_SAME_1_DIFF_COLOR: {
-                    std::string result0, result1, result2;
-                    get_real_filament_id(filament_id0, result0);
-                    get_real_filament_id(filament_id1, result1);
-                    get_real_filament_id(filament_id2, result2);
-                    if (iso_index == 0) {
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result1 + "2");
-                    } else if (iso_index == 1) {
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result1 + result0 + result0 + "6");
-                    } else if (iso_index == 2) {
-                        volume->mmu_segmentation_facets.set_triangle_from_string(i, result2 + result0 + result0 + "A");
-                    }
-                    break;
-                }
-                default: break;
+            auto v0 = volume->mesh().its.vertices[face[0]];
+            auto v1 = volume->mesh().its.vertices[face[1]];
+            auto v2 = volume->mesh().its.vertices[face[2]];
+            auto                 dir_0_1  = (v1 - v0).normalized();
+            auto                 dir_0_2  = (v2 - v0).normalized();
+            float                sita0    = acos(dir_0_1.dot(dir_0_2));
+            auto                 dir_1_0  = -dir_0_1;
+            auto                 dir_1_2  = (v2 - v1).normalized();
+            float                sita1    = acos(dir_1_0.dot(dir_1_2));
+            float                sita2    = PI - sita0 - sita1;
+            std::array<float, 3> sitas    = {sita0, sita1, sita2};
+            float                max_sita = sitas[0];
+            int                  max_sita_vertex_index = 0;
+            for (size_t j = 1; j < sitas.size(); j++) {
+                if (sitas[j] > max_sita) {
+                    max_sita_vertex_index = j;
+                    max_sita = sitas[j];
                 }
             }
-            return true;
+            if (max_sita_vertex_index == 0) {
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result1 + result2 + "5" )+ "3"); //"1C0C2C0C1C13"
+            } else if (max_sita_vertex_index == 1) {
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result0 + result2 + "9") + "3");
+            } else{// if (max_sita_vertex_index == 2)
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result2 + (result1 + result0 + "1") + "3");
+            }
+            break;
+        }
+        case _2_SAME_1_DIFF_COLOR: {
+            std::string result0, result1, result2;
+            get_real_filament_id(filament_id0, result0);
+            get_real_filament_id(filament_id1, result1);
+            get_real_filament_id(filament_id2, result2);
+            if (iso_index == 0) {
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result0 + result1 + result1 + "2");
+            } else if (iso_index == 1) {
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result1 + result0 + result0 + "6");
+            } else if (iso_index == 2) {
+                volume->mmu_segmentation_facets.set_triangle_from_string(i, result2 + result0 + result0 + "A");
+            }
+            break;
+        }
+        default: break;
         }
     }
-    return false;
+    return true;
 }
 
-bool Model::obj_import_face_color_deal(const std::vector<unsigned char> &face_filament_ids, const unsigned char &first_extruder_id, Model *model)
+bool Model::obj_import_face_color_deal(const std::vector<unsigned char> &face_filament_ids, std::optional<unsigned char> first_extruder_id, ModelVolume* volume, std::function<int(int, int, int)> filament_id_callback /*= nullptr*/)
 {
-    if (face_filament_ids.size() == 0) { return false; }
+    if (face_filament_ids.size() == 0 || nullptr == volume) { return false; }
     // 2.generate mmu_segmentation_facets
-    if (model->objects.size() == 1) {
-        auto obj = model->objects[0];
-        obj->config.set("extruder", first_extruder_id);
-        if (obj->volumes.size() == 1) {
-            auto volume        = obj->volumes[0];
-            volume->config.set("extruder", first_extruder_id);
-            auto face_count    = volume->mesh().its.indices.size();
-            volume->mmu_segmentation_facets.reset();
-            volume->mmu_segmentation_facets.reserve(face_count);
-            if (volume->mesh().its.indices.size() != face_filament_ids.size()) {
-                return false;
-            }
-            for (size_t i = 0; i < volume->mesh().its.indices.size(); i++) {
-                auto face         = volume->mesh().its.indices[i];
-                auto filament_id = face_filament_ids[i];
-                if (filament_id < 1) {
-                    continue;
-                }
-                std::string result;
-                get_real_filament_id(filament_id, result);
-                volume->mmu_segmentation_facets.set_triangle_from_string(i, result);
-            }
-            return true;
-        }
+    if (first_extruder_id.has_value()) {
+        volume->config.set("extruder", first_extruder_id.value());
     }
-    return false;
+    auto face_count = volume->mesh().its.indices.size();
+    volume->mmu_segmentation_facets.reset();
+    volume->mmu_segmentation_facets.reserve(face_count);
+    bool use_face_filament_ids = (nullptr == filament_id_callback);
+    if (use_face_filament_ids && volume->mesh().its.indices.size() != face_filament_ids.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < volume->mesh().its.indices.size(); i++) {
+        auto face = volume->mesh().its.indices[i];
+        auto filament_id = use_face_filament_ids ? face_filament_ids[i] : filament_id_callback(volume->id().id, i, 0);
+        if (filament_id < 1) {
+            continue;
+        }
+        std::string result;
+        get_real_filament_id(filament_id, result);
+        volume->mmu_segmentation_facets.set_triangle_from_string(i, result);
+    }
+    return true;
 }
 
 // update the maxSpeed of an object if it is different from the global configuration
@@ -4046,6 +4215,15 @@ void FacetsAnnotation::get_facets(const ModelVolume& mv, std::vector<indexed_tri
     selector.get_facets(facets_per_type);
 }
 
+void FacetsAnnotation::shift_states_above(const ModelVolume &mv, EnforcerBlockerType threshold, int delta)
+{
+    if (empty()) return;
+    TriangleSelector selector(mv.mesh());
+    selector.deserialize(m_data, false);
+    selector.shift_states_above(threshold, delta);
+    this->set(selector);
+}
+
 void FacetsAnnotation::set_enforcer_block_type_limit(const ModelVolume  &mv,
                                                      EnforcerBlockerType max_type,
                                                      EnforcerBlockerType to_delete_filament,
@@ -4248,6 +4426,13 @@ bool model_custom_supports_data_changed(const ModelObject& mo, const ModelObject
     return model_property_changed(mo, mo_new,
         [](const ModelVolumeType t) { return t == ModelVolumeType::MODEL_PART; },
         [](const ModelVolume &mv_old, const ModelVolume &mv_new){ return mv_old.supported_facets.timestamp_matches(mv_new.supported_facets); });
+}
+
+bool model_custom_fuzzy_skin_data_changed(const ModelObject &mo, const ModelObject &mo_new)
+{
+    return model_property_changed(
+        mo, mo_new, [](const ModelVolumeType t) { return t == ModelVolumeType::MODEL_PART; },
+        [](const ModelVolume &mv_old, const ModelVolume &mv_new) { return mv_old.fuzzy_skin_facets.timestamp_matches(mv_new.fuzzy_skin_facets); });
 }
 
 bool model_custom_seam_data_changed(const ModelObject& mo, const ModelObject& mo_new)

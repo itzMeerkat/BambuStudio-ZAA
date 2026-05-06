@@ -10,6 +10,9 @@
     "close_fan_the_first_x_layers": [
         "1"
     ],
+    "close_additional_fan_first_x_layers": [
+        "1"
+    ],
     "cool_plate_temp": [
         "30"
     ],
@@ -42,6 +45,33 @@
     ],
     "filament_type": [
         "TPU"
+    ],
+    "filament_adhesiveness_category": [
+        "600"
+    ],
+    "filament_dev_ams_drying_time": [
+        "12",
+        "18",
+        "12",
+        "18"
+    ],
+    "filament_dev_chamber_drying_time": [
+        "16"
+    ],
+    "filament_dev_ams_drying_heat_distortion_temperature": [
+        "45"
+    ],
+    "filament_dev_drying_cooling_temperature": [
+        "40"
+    ],
+    "filament_dev_ams_drying_temperature": [
+        "65",
+        "75",
+        "45",
+        "45"
+    ],
+    "filament_dev_drying_softening_temperature": [
+        "50"
     ],
     "hot_plate_temp": [
         "35"
@@ -78,9 +108,6 @@
     ],
     "textured_plate_temp_initial_layer": [
         "35"
-    ],
-    "filament_adhesiveness_category": [
-        "600"
     ],
     "filament_start_gcode": [
         "; filament start gcode\n{if  (bed_temperature[current_extruder] >35)||(bed_temperature_initial_layer[current_extruder] >35)}M106 P3 S255\n{elsif(bed_temperature[current_extruder] >30)||(bed_temperature_initial_layer[current_extruder] >30)}M106 P3 S180\n{endif}\n\n{if activate_air_filtration[current_extruder] && support_air_filtration}\nM106 P3 S{during_print_exhaust_fan_speed_num[current_extruder]} \n{endif}"

@@ -64,6 +64,8 @@ struct MsgDialog : DPIDialog
 	void show_dsa_button(wxString const & title = {});
 	bool get_checkbox_state();
 	virtual void on_dpi_changed(const wxRect& suggested_rect);
+
+	void AddButton(wxWindowID btn_id, const wxString& label, bool set_focus = false) { add_button(btn_id, set_focus, label); };
 	void SetButtonLabel(wxWindowID btn_id, const wxString& label, bool set_focus = false);
 
 protected:
@@ -129,6 +131,22 @@ public:
 	virtual ~WarningDialog() = default;
 };
 
+// Post-processing script confirmation before slicing (3MF with post_process scripts)
+class PostProcessScriptDialog : public MsgDialog
+{
+	::wxTextCtrl* m_script_text{ nullptr };
+	Button*     m_toggle_details{ nullptr };
+	bool        m_details_expanded{ false };
+
+public:
+	PostProcessScriptDialog(wxWindow* parent, const wxString& message, const wxString& script_content);
+	PostProcessScriptDialog(PostProcessScriptDialog&&)                 = delete;
+	PostProcessScriptDialog(const PostProcessScriptDialog&)            = delete;
+	PostProcessScriptDialog& operator=(PostProcessScriptDialog&&)      = delete;
+	PostProcessScriptDialog& operator=(const PostProcessScriptDialog&) = delete;
+	~PostProcessScriptDialog() override = default;
+};
+
 #if 1
 // Generic static line, used intead of wxStaticLine
 //class StaticLine: public wxTextCtrl
@@ -159,6 +177,15 @@ public:
                   const wxString &forward_str = "",
                   const wxString &link_text   = "",
                   std::function<void(const wxString &)> link_callback = nullptr);
+    MessageDialog(wxWindow                             *parent,
+                  const wxString                       &message,
+                  const wxString                       &caption,
+                  long                                  style,
+                  const wxString                       &forward_str,
+                  const wxString                       &link_text,
+                  std::function<void(const wxString &)> link_callback,
+                  bool                                  is_marked_msg);
+
 	MessageDialog(MessageDialog&&) = delete;
 	MessageDialog(const MessageDialog&) = delete;
 	MessageDialog &operator=(MessageDialog&&) = delete;
@@ -428,6 +455,30 @@ private:
 
 public:
     bool m_show_again{false};
+};
+
+struct FilamentWarningInfo
+{
+   wxString info_msg;
+   wxString wiki_url;
+
+};
+
+class FilamentWarningDialog : public MsgDialog
+{
+public:
+    FilamentWarningDialog(wxWindow *parent, const wxString &title, std::vector<FilamentWarningInfo> infos);
+    FilamentWarningDialog(FilamentWarningDialog &&)                 = delete;
+    FilamentWarningDialog(const FilamentWarningDialog &)            = delete;
+    FilamentWarningDialog &operator=(FilamentWarningDialog &&)      = delete;
+    FilamentWarningDialog &operator=(const FilamentWarningDialog &) = delete;
+    virtual ~FilamentWarningDialog()                                = default;
+
+private:
+    void BuildContent();
+
+private:
+    std::vector<FilamentWarningInfo> m_messages;
 };
 
 }

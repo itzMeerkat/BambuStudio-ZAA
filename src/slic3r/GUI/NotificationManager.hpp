@@ -17,6 +17,7 @@
 #include <vector>
 #include <deque>
 #include <unordered_set>
+#include <functional>
 
 namespace Slic3r {
 namespace GUI {
@@ -76,6 +77,8 @@ enum class NotificationType
 	// thread thowing a SlicingError exception.
 	SlicingError,
 	//Gcode conflict generates slicing severe warning
+    HelioSlicingError,
+    // Gcode conflict generates slicing severe warning
     SlicingSeriousWarning,
 	// Slicing warnings, issued by the slicing process.
 	// Slicing warnings are registered for a particular Print milestone or a PrintObject and its milestone.
@@ -145,6 +148,7 @@ enum class NotificationType
 	BBLSeqPrintInfo,
 	//BBL: plugin install hint
 	BBLPluginInstallHint,
+    BBLFlushingVolumeZero,
 	BBLPluginUpdateAvailable,
 	BBLPreviewOnlyMode,
     BBLPrinterConfigUpdateAvailable,
@@ -154,8 +158,20 @@ enum class NotificationType
     BBLSliceMultiExtruderHeightOutside,
 	BBLBedFilamentIncompatible,
     BBLMixUsePLAAndPETG,
+    BBLMixedFilamentBroken,
+    BBLMultiFilaNoWipeTower,
+	BBLNozzleFilamentIncompatible,
+	BBLTpuNozzleHasMultiFilament,
+    BBLHighTempNeedWrappingDetection,
+    BBLHighShrinkageFilament,
+    BBLSingleExtruderMixedFilamentRisk,
     AssemblyWarning,
     AssemblyInfo,
+    BBLIsolatedVolumeInfo,
+    BBLAssemblyFarFromOrigin,
+    BBLIntersectsVolumeInfo,
+	BBLArcFittingInfo,
+    BBLCalibExtruderMismatch,
     NotificationTypeCount
 
 };
@@ -216,7 +232,8 @@ public:
     void close_slicing_serious_warning_notification(const std::string &text);
 	// Creates Slicing Error notification with a custom text and no fade out.
     void push_slicing_error_notification(const std::string &text, std::vector<ModelObject const *> objs);
-	// Creates Slicing Warning notification with a custom text and no fade out.
+    void push_helio_error_notification(const std::string &text);
+    // Creates Slicing Warning notification with a custom text and no fade out.
     void push_slicing_warning_notification(const std::string &text, bool gray, ModelObject const *obj, ObjectID oid, int warning_step, int warning_msg_id, NotificationLevel level = NotificationLevel::WarningNotificationLevel);
 	// marks slicing errors as gray
 	void set_all_slicing_errors_gray(bool g);
@@ -239,6 +256,9 @@ public:
 	// Closes error or warning of the same text
 	void close_plater_error_notification(const std::string& text);
 	void close_plater_warning_notification(const std::string& text);
+	//The flushing volume matrix has zero values in its off-diagonal elements
+    void push_flushing_volume_error_notification(NotificationType type, NotificationLevel level, const std::string &text, const std::string &hypertext = "", std::function<bool(wxEvtHandler *)> callback  = std::function<bool(wxEvtHandler *)>());
+    void close_flushing_volume_error_notification(NotificationType type, NotificationLevel level);
 	// GCode exceeds the printing range of the extruder
     void push_slicing_customize_error_notification(NotificationType type, NotificationLevel level, const std::string &text, const std::string &hypertext = "", std::function<bool(wxEvtHandler*)> callback = std::function<bool(wxEvtHandler*)>());
     void close_slicing_customize_error_notification(NotificationType type, NotificationLevel level);
@@ -271,9 +291,9 @@ public:
 	// slicing progress
 	void init_slicing_progress_notification(std::function<bool()> cancel_callback);
 	void update_slicing_notif_dailytips(bool need_change);
-	void set_slicing_progress_began();
+	void set_slicing_progress_began(bool is_helio = false);
 	// percentage negative = canceled, <0-1) = progress, 1 = completed
-	void set_slicing_progress_percentage(const std::string& text, float percentage);
+	void set_slicing_progress_percentage(const std::string& text, float percentage, bool is_helio = false);
 	void set_slicing_progress_canceled(const std::string& text);
 	// hides slicing progress notification imidietly
 	void set_slicing_progress_hidden();
@@ -289,10 +309,6 @@ public:
 	void progress_indicator_set_progress(int pr);
 	void progress_indicator_set_status_text(const char*); // utf8 char array
 	int  progress_indicator_get_range() const;
-	// Hint (did you know) notification
-	void push_hint_notification(bool open_next);
-	bool is_hint_notification_open();
-	// Forces Hints to reload its content when next hint should be showed
 	void deactivate_loaded_hints();
 	// Adds counter to existing UpdatedItemsInfo notification or opens new one
 	void push_updated_item_info_notification(InfoItemType type);
@@ -305,6 +321,7 @@ public:
 	// finds and closes all notifications of given type
 	void close_notification_of_type(const NotificationType type);
     void remove_notification_of_type(const NotificationType type);
+    bool has_notification_of_type(const NotificationType type);
     void clear_all();
 	// Hides warnings in G-code preview. Should be called from plater only when 3d view/ preview is changed
     void set_canvas_type(GLCanvas3D::ECanvasType t_canvas_type);
@@ -341,7 +358,7 @@ public:
 		const std::string hypertext = "", std::function<bool(wxEvtHandler*)> callback = std::function<bool(wxEvtHandler*)>());
     void bbl_close_objectsinfo_notification();
 
-    void bbl_show_seqprintinfo_notification(const std::string &text);
+    void bbl_show_seqprintinfo_notification(const std::string &text, const std::string &link_text = "", std::function<bool(wxEvtHandler*)> callback = nullptr, const std::string &second_link_text = "", std::function<bool(wxEvtHandler*)> second_callback = nullptr,bool has_error = false);
     void bbl_close_seqprintinfo_notification();
 
 	//BBS--EmptyLayer
@@ -389,6 +406,9 @@ private:
 		int                      sub_msg_id {-1};
 		std::string        ori_text;
         bool                use_warn_color { false };
+        //second_hypertext and second_callback
+        std::string second_hypertext;
+        std::function<bool(wxEvtHandler *)> second_callback;
 	};
 
 	// Cache of IDs to identify and reuse ImGUI windows.
@@ -430,7 +450,7 @@ private:
 		// close will dissapear notification on next render
         virtual void close();
 		// data from newer notification of same type
-		void                   update(const NotificationData& n);
+        void                   update(const NotificationData& n,bool change_level = false);
 		void                   append(const std::string& append_str);
 		bool                   is_finished() const { return m_state == EState::ClosePending || m_state == EState::Finished; }
         void                   reinit() { m_state = EState::Unknown; }
@@ -476,7 +496,7 @@ private:
 		virtual void render_hypertext(ImGuiWrapper& imgui,
 			                          const float text_x, const float text_y,
 		                              const std::string text,
-		                              bool more = false);
+		                              bool more = false,bool use_second_callback = false);
 		virtual void bbl_render_block_notif_text(ImGuiWrapper& imgui,
 			const float win_size_x, const float win_size_y,
 			const float win_pos_x, const float win_pos_y);
@@ -493,6 +513,7 @@ private:
 		// Hypertext action, returns true if notification should close.
 		// Action is stored in NotificationData::callback as std::function<bool(wxEvtHandler*)>
 		virtual bool on_text_click();
+        virtual bool on_second_text_click();
 
 		// Part of init(), counts horizontal spacing like left indentation
 		virtual void count_spaces();
@@ -558,6 +579,7 @@ private:
 		std::string      m_hypertext;
 		// Aditional text after hypertext - currently not used
 		std::string      m_text2;
+        std::string      m_second_hypertext;
 		// mark for render operation
 		size_t           pos_start = string::npos;
 		size_t	         pos_end = string::npos;

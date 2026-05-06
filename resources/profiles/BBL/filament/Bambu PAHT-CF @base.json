@@ -33,6 +33,15 @@
     "full_fan_speed_layer": [
         "2"
     ],
+    "additional_fan_full_speed_layer": [
+        "2"
+    ],
+    "filament_dev_chamber_drying_time": [
+        "16"
+    ],
+    "impact_strength_z": [
+        "13.3"
+    ],
     "overhang_fan_speed": [
         "40"
     ],
@@ -41,6 +50,5 @@
     ],
     "temperature_vitrification": [
         "180"
-    ],
-    "impact_strength_z":["13.3"]
+    ]
 }

@@ -2,10 +2,14 @@
 #include "DeviceManager.hpp"
 #include "libslic3r/Time.hpp"
 #include "libslic3r/Thread.hpp"
+#include "slic3r/Utils/BBLUtil.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "GuiColor.hpp"
 
 #include "GUI_App.hpp"
+#include "MainFrame.hpp"
 #include "MsgDialog.hpp"
+#include "DeviceErrorDialog.hpp"
 #include "Plater.hpp"
 #include "GUI_App.hpp"
 #include "ReleaseNote.hpp"
@@ -17,8 +21,46 @@
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <boost/algorithm/string.hpp>
+
+/* mac need the macro while including <boost/stacktrace.hpp>*/
+#ifdef  __APPLE__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+#include <boost/stacktrace.hpp>
+
 #include <wx/dir.h>
 #include "fast_float/fast_float.h"
+
+#include "DeviceCore/DevAxis.h"
+#include "DeviceCore/DevChamber.h"
+#include "DeviceCore/DevFilaSystem.h"
+#include "DeviceCore/DevFilaSwitch.h"
+#include "DeviceCore/DevExtensionTool.h"
+#include "DeviceCore/DevExtruderSystem.h"
+#include "DeviceCore/DevNozzleSystem.h"
+#include "DeviceCore/DevMappingNozzle.h"
+#include "DeviceCore/DevBed.h"
+#include "DeviceCore/DevLamp.h"
+#include "DeviceCore/DevFan.h"
+#include "DeviceCore/DevStatus.h"
+#include "DeviceCore/DevStorage.h"
+#include "DeviceCore/DevNozzleRack.h"
+
+#include "DeviceCore/DevConfig.h"
+#include "DeviceCore/DevCtrl.h"
+#include "DeviceCore/DevInfo.h"
+#include "DeviceCore/DevPrintOptions.h"
+#include "DeviceCore/DevPrintTaskInfo.h"
+#include "DeviceCore/DevHMS.h"
+#include "DeviceCore/DevUpgrade.h"
+
+#include "DeviceCore/DevMapping.h"
+#include "DeviceCore/DevManager.h"
+#include "DeviceCore/DevUtil.h"
+
 
 #define CALI_DEBUG
 #define MINUTE_30 1800000    //ms
@@ -32,7 +74,16 @@ float string_to_float(const std::string& str_value) {
     return value;
 }
 
-wxString get_stage_string(int stage)
+int get_tray_id_by_ams_id_and_slot_id(int ams_id, int slot_id)
+{
+    if (ams_id == VIRTUAL_TRAY_MAIN_ID || ams_id == VIRTUAL_TRAY_DEPUTY_ID) {
+        return ams_id;
+    } else {
+        return ams_id * 4 + slot_id;
+    }
+}
+
+wxString Slic3r::get_stage_string(int stage)
 {
     switch(stage) {
     case 0:
@@ -48,11 +99,11 @@ wxString get_stage_string(int stage)
     case 5:
         return _L("M400 pause");
     case 6:
-        return _L("Paused due to filament runout");
+        return _L("Paused (filament ran out)");
     case 7:
-        return _L("Heating hotend");
+        return _L("Heating nozzle");
     case 8:
-        return _L("Calibrating extrusion");
+        return _L("Calibrating dynamic flow");
     case 9:
         return _L("Scanning bed surface");
     case 10:
@@ -68,51 +119,51 @@ wxString get_stage_string(int stage)
     case 15:
         return _L("Checking extruder temperature");
     case 16:
-        return _L("Printing was paused by the user");
+        return _L("Paused by the user");
     case 17:
-        return _L("Pause of front cover falling");
+        return _L("Pause (front cover fall off)");
     case 18:
         return _L("Calibrating the micro lidar");
     case 19:
-        return _L("Calibrating extrusion flow");
+        return _L("Calibrating flow ratio");
     case 20:
-        return _L("Paused due to nozzle temperature malfunction");
+        return _L("Pause (nozzle temperature malfunction)");
     case 21:
-        return _L("Paused due to heat bed temperature malfunction");
+        return _L("Pause (heatbed temperature malfunction)");
     case 22:
         return _L("Filament unloading");
     case 23:
-        return _L("Skip step pause");
+        return _L("Pause (step loss)");
     case 24:
         return _L("Filament loading");
     case 25:
         return _L("Motor noise cancellation");
     case 26:
-        return _L("Paused due to AMS lost");
+        return _L("Pause (AMS offline)");
     case 27:
-        return _L("Paused due to low speed of the heat break fan");
+        return _L("Pause (low speed of the heatbreak fan)");
     case 28:
-        return _L("Paused due to chamber temperature control error");
+        return _L("Pause (chamber temperature control problem)");
     case 29:
         return _L("Cooling chamber");
     case 30:
-        return _L("Paused by the Gcode inserted by user");
+        return _L("Pause (Gcode inserted by user)");
     case 31:
         return _L("Motor noise showoff");
     case 32:
-        return _L("Nozzle filament covered detected pause");
+        return _L("Pause (nozzle clumping)");
     case 33:
-        return _L("Cutter error pause");
+        return _L("Pause (cutter error)");
     case 34:
-        return _L("First layer error pause");
+        return _L("Pause (first layer error)");
     case 35:
-        return _L("Nozzle clog pause");
+        return _L("Pause (nozzle clog)");
     case 36:
-        return _L("Check printer absolute accuracy before calibration");
+        return _L("Measuring motion percision");
     case 37:
-        return _L("Absolute accuracy calibration");
+        return _L("Enhancing motion percision");
     case 38:
-        return _L("Check printer absolute accuracy after calibration");
+        return _L("Measure motion accuracy");
     case 39:
         return _L("Nozzle offset calibration");
     case 40:
@@ -126,9 +177,9 @@ wxString get_stage_string(int stage)
     case 44:
         return _L("Auto Check: Platform");
     case 45:
-        return _L("Confirming birdeye camera position");
+        return _L("Confirming BirdsEye Camera location");
     case 46:
-        return _L("Calibrating birdeye camera");
+        return _L("Calibrating BirdsEye Camera");
     case 47:
         return _L("Auto bed leveling -phase 1");
     case 48:
@@ -136,11 +187,63 @@ wxString get_stage_string(int stage)
     case 49:
         return _L("Heating chamber");
     case 50:
-        return _L("Heated bed cooling");
+        return _L("Adjusting heatbed temperature");
     case 51:
         return _L("Printing calibration lines");
+    case 52:
+        return _L("Auto Check: Material");
+    case 53:
+        return _L("Live View Camera Calibration");
+    case 54:
+        return _L("Waiting for heatbed to reach target temperature");
+    case 55:
+        return _L("Auto Check: Material Position");
+    case 56:
+        return _L("Cutting Module Offset Calibration");
+    case 57:
+        return _L("Measuring Surface");
+    case 58:
+        return _L("Thermal Preconditioning for first layer optimization");
+    case 59:
+        return _L("Homing Blade Holder");                             // O1C
+    case 60:
+        return _L("Calibrating Camera Offset");                       // O1C
+    case 61:
+        return _L("Calibrating Blade Holder Position");               // O1C
+    case 62:
+        return _L("Hotend Pick and Place Test");                      // O1C
+    case 63:
+        return _L("Waiting for the Chamber temperature to equalize"); // O1S  O1E/U1   O1D/U2.5
+    case 64:
+        return _L("Preparing Hotend");//O1C/U0
+    case 65:
+        return _L("Calibrating the detection position of nozzle clumping"); // N7
+    case 66:
+        return _L("Purifying the chamber air");
+    case 67:
+        return _L("Measuring Rotary Attachment");
+    case 68:
+        return _L("The toolhead moves above the purge chute");
+    case 69:
+        return _L("Cooling down the nozzle");
+    case 70:
+        return _L("The toolhead moves to the center of the heatbed");
+    case 71:
+        return _L("Active Arc Fitting");
+    case 72:
+        return _L("Hotend Type Detection");
+    case 73:
+        return _L("Build plate alignment detection");
+    case 74:
+        return _L("Heatbed surface foreign object detection");
+    case 75:
+        return _L("Heatbed underside foreign object detection");
+    case 76:
+        return _L("Pre-extrusion before printing");
+    case 77:
+        return _L("Preparing AMS");
     default:
-        ;
+        BOOST_LOG_TRIVIAL(info) << "stage = " << stage;
     }
     return "";
 }
@@ -232,7 +335,7 @@ void split_string(std::string s, std::vector<std::string>& v) {
     v.push_back(t);
 }
 
-wxString generate_nozzle_id(NozzleVolumeType nozzle_type, const std::string& diameter)
+static wxString _generate_nozzle_id(NozzleVolumeType nozzle_type, const std::string& diameter)
 {
     // HS00-0.4
     std::string nozzle_id = "H";
@@ -243,6 +346,10 @@ wxString generate_nozzle_id(NozzleVolumeType nozzle_type, const std::string& dia
     }
     case NozzleVolumeType::nvtHighFlow: {
         nozzle_id += "H";
+        break;
+    }
+    case NozzleVolumeType::nvtTPUHighFlow: {
+        nozzle_id += "U";
         break;
     }
     default:
@@ -269,289 +376,65 @@ NozzleVolumeType convert_to_nozzle_type(const std::string &str)
     return res;
 }
 
-PrinterArch get_printer_arch_by_str(std::string arch_str)
+wxString MachineObject::get_printer_type_display_str() const
 {
-    if (arch_str == "i3") {
-        return PrinterArch::ARCH_I3;
-    }
-    else if (arch_str == "core_xy") {
-        return PrinterArch::ARCH_CORE_XY;
-    }
-
-    return PrinterArch::ARCH_CORE_XY;
-}
-
-bool check_filaments_printable(const std::string &tag_vendor, const std::string &tag_type, const std::string& filament_id, int ams_id, bool &in_blacklist, std::string &ac, wxString &info)
-{
-   DeviceManager *dev = Slic3r::GUI::wxGetApp().getDeviceManager();
-   if (!dev) {
-       return true;
-   }
-
-   MachineObject *obj = dev->get_selected_machine();
-   if (obj == nullptr || !obj->is_multi_extruders()) {
-       return true;
-   }
-
-   Preset *printer_preset = GUI::get_printer_preset(obj);
-   if (!printer_preset)
-       return true;
-
-   ConfigOptionInts *physical_extruder_map_op = dynamic_cast<ConfigOptionInts *>(printer_preset->config.option("physical_extruder_map"));
-   if (!physical_extruder_map_op)
-       return true;
-   std::vector<int> physical_extruder_maps = physical_extruder_map_op->values;
-   int extruder_idx = obj->get_extruder_id_by_ams_id(std::to_string(ams_id));
-   for (int index = 0; index < physical_extruder_maps.size(); ++index) {
-       if (physical_extruder_maps[index] == extruder_idx) {
-           extruder_idx = index;
-           break;
-       }
-   }
-
-   PresetBundle *preset_bundle = GUI::wxGetApp().preset_bundle;
-   std::optional<FilamentBaseInfo> filament_info = preset_bundle->get_filament_by_filament_id(filament_id, printer_preset->name);
-   if (filament_info.has_value() && !(filament_info->filament_printable >> extruder_idx & 1)) {
-       wxString extruder_name = extruder_idx == 0 ? _L("left") : _L("right");
-       ac                     = "prohibition";
-       info                   = (wxString::Format(_L("%s is not supported by %s extruder."), tag_type, extruder_name)).ToUTF8().data();
-       in_blacklist           = true;
-       return false;
-   }
-
-    return true;
-}
-
-void AmsTray::update_color_from_str(std::string color)
-{
-    if (color.empty()) return;
-
-    if (this->color.compare(color) == 0)
-        return;
-
-    wx_color = "#" + wxString::FromUTF8(color);
-    this->color = color;
-}
-
-wxColour AmsTray::get_color()
-{
-    return AmsTray::decode_color(color);
-}
-
-void AmsTray::reset()
-{
-    tag_uid = "";
-    setting_id = "";
-    filament_setting_id = "";
-    type = "";
-    sub_brands = "";
-    color = "";
-    weight = "";
-    diameter = "";
-    temp = "";
-    time = "";
-    bed_temp_type = "";
-    bed_temp = "";
-    nozzle_temp_max = "";
-    nozzle_temp_min = "";
-    xcam_info = "";
-    uuid = "";
-    k = 0.0f;
-    n = 0.0f;
-    is_bbl = false;
-    hold_count = 0;
-    remain = 0;
-}
-
-
-bool AmsTray::is_tray_info_ready()
-{
-    if (color.empty())
-        return false;
-    if (type.empty())
-        return false;
-    //if (setting_id.empty())
-        //return false;
-    return true;
-}
-
-bool AmsTray::is_unset_third_filament()
-{
-    if (this->is_bbl)
-        return false;
-
-    if (color.empty() || type.empty())
-        return true;
-    return false;
-}
-
-std::string AmsTray::get_display_filament_type()
-{
-    if (type == "PLA-S")
-        return "Sup.PLA";
-    else if (type == "PA-S")
-        return "Sup.PA";
-    else if (type == "ABS-S")
-        return "Sup.ABS";
-    else
-        return type;
-    return type;
-}
-
-std::string AmsTray::get_filament_type()
-{
-    if (type == "Sup.PLA") {
-        return "PLA-S";
-    } else if (type == "Sup.PA") {
-        return "PA-S";
-    } else if (type == "Sup.ABS") {
-        return "ABS-S";
-    } else if (type == "Support W") {
-        return "PLA-S";
-    } else if (type == "Support G") {
-        return "PA-S";
-    } else if (type == "Support") {
-        if (setting_id == "GFS00") {
-            type = "PLA-S";
-        } else if (setting_id == "GFS01") {
-            type = "PA-S";
-        } else {
-            return "PLA-S";
-        }
-    } else {
-        return type;
-    }
-    return type;
-}
-
-bool HMSItem::parse_hms_info(unsigned attr, unsigned code)
-{
-    bool result = true;
-    unsigned int model_id_int = (attr >> 24) & 0xFF;
-    this->module_id = (ModuleID)model_id_int;
-    this->module_num = (attr >> 16) & 0xFF;
-    this->part_id    = (attr >> 8) & 0xFF;
-    this->reserved   = (attr >> 0) & 0xFF;
-    unsigned msg_level_int = code >> 16;
-    if (msg_level_int < (unsigned)HMS_MSG_LEVEL_MAX)
-        this->msg_level = (HMSMessageLevel)msg_level_int;
-    else
-        this->msg_level = HMS_UNKNOWN;
-    this->msg_code = code & 0xFFFF;
-    return result;
-}
-
-std::string HMSItem::get_long_error_code()
-{
-    char buf[64];
-    ::sprintf(buf, "%02X%02X%02X00000%1X%04X",
-        this->module_id,
-        this->module_num,
-        this->part_id,
-        (int)this->msg_level,
-        this->msg_code);
-    return std::string(buf);
-}
-
-wxString HMSItem::get_module_name(ModuleID module_id)
-{
-    switch (module_id)
-    {
-    case MODULE_MC:
-        return "MC";
-    case MODULE_MAINBOARD:
-        return "MainBoard";
-    case MODULE_AMS:
-        return "AMS";
-    case MODULE_TH:
-        return "TH";
-    case MODULE_XCAM:
-        return "XCam";
-    default:
-        wxString text = _L("Unknown") + wxString::Format("0x%x", (unsigned)module_id);
-        return text;
-    }
-    return "";
-}
-
-wxString HMSItem::get_hms_msg_level_str(HMSMessageLevel level)
-{
-    switch(level) {
-    case HMS_FATAL:
-        return _L("Fatal");
-    case HMS_SERIOUS:
-        return _L("Serious");
-    case HMS_COMMON:
-        return _L("Common");
-    case HMS_INFO:
-        return _L("Info");
-    default:
-        return _L("Unknown");
-    }
-    return "";
-}
-
-std::string MachineObject::parse_printer_type(std::string type_str)
-{
-    if (type_str.compare("3DPrinter-X1") == 0) {
-        return "BL-P002";
-    } else if (type_str.compare("3DPrinter-X1-Carbon") == 0) {
-        return "BL-P001";
-    } else if (type_str.compare("BL-P001") == 0) {
-        return type_str;
-    } else if (type_str.compare("BL-P002") == 0) {
-        return type_str;
-    } else {
-        return DeviceManager::parse_printer_type(type_str);
-    }
-    return "";
-}
-std::string MachineObject::get_preset_printer_model_name(std::string printer_type)
-{
-    return DeviceManager::get_printer_display_name(printer_type);
-}
-
-std::string MachineObject::get_preset_printer_thumbnail_img(std::string printer_type)
-{
-    return DeviceManager::get_printer_thumbnail_img(printer_type);
-}
-
-wxString MachineObject::get_printer_type_display_str()
-{
-    std::string display_name =  get_preset_printer_model_name(printer_type);
+    std::string display_name = DevPrinterConfigUtil::get_printer_display_name(printer_type);
     if (!display_name.empty())
         return display_name;
     else
         return _L("Unknown");
 }
 
-std::string MachineObject::get_printer_thumbnail_img_str()
+std::string MachineObject::get_printer_thumbnail_img_str() const
 {
-    std::string img_str = get_preset_printer_thumbnail_img(printer_type);
+    std::string img_str = DevPrinterConfigUtil::get_printer_thumbnail_img(printer_type);
     std::string img_url;
 
-    if (!img_str.empty()) {
-        img_url =  Slic3r::resources_dir() + "\\printers\\image\\" + img_str;
-        if (fs::exists(img_url + ".svg")) {
+     if (!img_str.empty())
+     {
+        img_url = Slic3r::resources_dir() + "\\images\\" + img_str ;
+        if (fs::exists(img_url + ".svg"))
+        {
             return img_url;
         }
-        else {
+        else
+        {
             img_url = img_str;
         }
-    }
-    else {
+     }
+     else
+     {
         img_url =  "printer_thumbnail";
-    }
+     }
 
     return img_url;
 }
 
-std::string MachineObject::get_ftp_folder()
+std::string MachineObject::get_auto_pa_cali_thumbnail_img_str() const
 {
-    return DeviceManager::get_ftp_folder(printer_type);
+    return DevPrinterConfigUtil::get_printer_auto_pa_cali_image(printer_type);
 }
 
-std::string MachineObject::get_access_code()
+std::string MachineObject::get_ftp_folder()
+{
+    return DevPrinterConfigUtil::get_ftp_folder(printer_type);
+}
+
+bool MachineObject::HasRecentCloudMessage()
+{
+    auto curr_time = std::chrono::system_clock::now();
+    auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - last_cloud_msg_time_);
+    return diff.count() < 5000;
+}
+
+bool MachineObject::HasRecentLanMessage()
+{
+    auto curr_time = std::chrono::system_clock::now();
+    auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - last_lan_msg_time_);
+    return diff.count() < 5000;
+}
+
+std::string MachineObject::get_access_code() const
 {
     if (get_user_access_code().empty())
         return access_code;
@@ -565,9 +448,9 @@ void MachineObject::set_access_code(std::string code, bool only_refresh)
         AppConfig* config = GUI::wxGetApp().app_config;
         if (config) {
             if (!code.empty()) {
-                GUI::wxGetApp().app_config->set_str("access_code", dev_id, code);
+                GUI::wxGetApp().app_config->set_str("access_code", get_dev_id(), code);
             } else {
-                GUI::wxGetApp().app_config->erase("access_code", dev_id);
+                GUI::wxGetApp().app_config->erase("access_code", get_dev_id());
             }
         }
     }
@@ -578,7 +461,7 @@ void MachineObject::erase_user_access_code()
     this->user_access_code = "";
     AppConfig* config = GUI::wxGetApp().app_config;
     if (config) {
-        GUI::wxGetApp().app_config->erase("user_access_code", dev_id);
+        GUI::wxGetApp().app_config->erase("user_access_code", get_dev_id());
         //GUI::wxGetApp().app_config->save();
     }
 }
@@ -589,38 +472,55 @@ void MachineObject::set_user_access_code(std::string code, bool only_refresh)
     if (only_refresh && !code.empty()) {
         AppConfig* config = GUI::wxGetApp().app_config;
         if (config && !code.empty()) {
-            GUI::wxGetApp().app_config->set_str("user_access_code", dev_id, code);
+            GUI::wxGetApp().app_config->set_str("user_access_code", get_dev_id(), code);
         }
     }
 }
 
-std::string MachineObject::get_user_access_code()
+std::string MachineObject::get_user_access_code() const
 {
     AppConfig* config = GUI::wxGetApp().app_config;
     if (config) {
-        return GUI::wxGetApp().app_config->get("user_access_code", dev_id);
+        return GUI::wxGetApp().app_config->get("user_access_code", get_dev_id());
     }
     return "";
 }
 
-bool MachineObject::is_lan_mode_printer()
+void MachineObject::record_user_access_dev_ip()
 {
-    bool result = false;
-    if (!dev_connection_type.empty() && dev_connection_type == "lan")
-        return true;
-    return result;
+    if (!is_lan_mode_printer()) {
+        assert(false);
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": should not record un-lan dev";
+        return;
+    }
+
+    if (GUI::wxGetApp().app_config) {
+        if (!dev_ip.empty()) {
+            const auto& dev_ip_str = BBLCrossTalk::Encode_DevIp(dev_ip, GUI::wxGetApp().app_config->get("slicer_uuid"));
+            GUI::wxGetApp().app_config->set_str("user_access_dev_ip", get_dev_id(), dev_ip_str);
+        } else {
+            GUI::wxGetApp().app_config->erase("user_access_dev_ip", get_dev_id());
+        }
+    }
 }
 
-std::string MachineObject::convertToIp(long long ip)
+void MachineObject::erase_user_access_dev_ip()
 {
-    std::stringstream ss;
-    ss << ((ip >> 0) & 0xFF) << "." << ((ip >> 8) & 0xFF) << "." << ((ip >> 16) & 0xFF) << "." << ((ip >> 24) & 0xFF);
-    return ss.str();
+    if (GUI::wxGetApp().app_config) {
+        GUI::wxGetApp().app_config->erase("user_access_dev_ip", get_dev_id());
+    }
 }
 
+std::string MachineObject::get_show_printer_type() const
+{
+    std::string printer_type = this->printer_type;
+    if (this->is_support_upgrade_kit && this->installed_upgrade_kit)
+        printer_type = "C12";
+    return printer_type;
+}
 PrinterSeries MachineObject::get_printer_series() const
 {
-    std::string series =  DeviceManager::get_printer_series(printer_type);
+    std::string series =  DevPrinterConfigUtil::get_printer_series_str(printer_type);
     if (series == "series_x1" || series == "series_o")
         return PrinterSeries::SERIES_X1;
     else if (series == "series_p1p")
@@ -631,17 +531,12 @@ PrinterSeries MachineObject::get_printer_series() const
 
 PrinterArch MachineObject::get_printer_arch() const
 {
-    return DeviceManager::get_printer_arch(printer_type);
+    return DevPrinterConfigUtil::get_printer_arch(printer_type);
 }
 
 std::string MachineObject::get_printer_ams_type() const
 {
-    return DeviceManager::get_printer_ams_type(printer_type);
-}
-
-bool MachineObject::get_printer_is_enclosed() const
-{
-    return DeviceManager::get_printer_is_enclosed(printer_type);
+    return DevPrinterConfigUtil::get_printer_use_ams_type(printer_type);
 }
 
 bool MachineObject::is_series_n(const std::string& series_str) { return series_str == "series_n";  }
@@ -649,12 +544,12 @@ bool MachineObject::is_series_p(const std::string& series_str) { return series_s
 bool MachineObject::is_series_x(const std::string& series_str) { return series_str == "series_x1"; }
 bool MachineObject::is_series_o(const std::string& series_str) { return series_str == "series_o";  }
 
-bool MachineObject::is_series_n() const { return is_series_n(DeviceManager::get_printer_series(printer_type)); }
-bool MachineObject::is_series_p() const { return is_series_p(DeviceManager::get_printer_series(printer_type)); }
-bool MachineObject::is_series_x() const { return is_series_x(DeviceManager::get_printer_series(printer_type)); }
-bool MachineObject::is_series_o() const { return is_series_o(DeviceManager::get_printer_series(printer_type)); }
+bool MachineObject::is_series_n() const { return is_series_n(DevPrinterConfigUtil::get_printer_series_str(printer_type)); }
+bool MachineObject::is_series_p() const { return is_series_p(DevPrinterConfigUtil::get_printer_series_str(printer_type)); }
+bool MachineObject::is_series_x() const { return is_series_x(DevPrinterConfigUtil::get_printer_series_str(printer_type)); }
+bool MachineObject::is_series_o() const { return is_series_o(DevPrinterConfigUtil::get_printer_series_str(printer_type)); }
 
-std::string MachineObject::get_printer_series_str() const{ return DeviceManager::get_printer_series(printer_type);};
+std::string MachineObject::get_printer_series_str() const{ return DevPrinterConfigUtil::get_printer_series_str(printer_type);};
 
 void MachineObject::reload_printer_settings()
 {
@@ -662,50 +557,38 @@ void MachineObject::reload_printer_settings()
     parse_json("cloud", "{}");
 }
 
-MachineObject::MachineObject(NetworkAgent* agent, std::string name, std::string id, std::string ip)
+MachineObject::MachineObject(DeviceManager* manager, NetworkAgent* agent, std::string name, std::string id, std::string ip)
     :dev_name(name),
-    dev_id(id),
     dev_ip(ip),
     subtask_(nullptr),
     model_task(nullptr),
     slice_info(nullptr),
     m_is_online(false)
 {
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " called for dev_id=" << BBLCrossTalk::Crosstalk_DevId(id) << ", main_thread=" << wxThread::IsMain();
+    if (!wxThread::IsMain()) {
+        assert(false && "critical warning");
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "called from other thread, callstack: " << boost::stacktrace::stacktrace();
+    }
+
+    m_manager = manager;
     m_agent = agent;
+
+    m_dev_info = DevInfo::Create(this);
+    m_dev_info->SetDevId(id);
 
     reset();
 
     /* temprature fields */
-    bed_temp            = 0.0f;
-    bed_temp_target     = 0.0f;
-    chamber_temp        = 0.0f;
-    chamber_temp_target = 0.0f;
     frame_temp          = 0.0f;
 
     /* ams fileds */
     ams_exist_bits = 0;
     tray_exist_bits = 0;
     tray_is_bbl_bits = 0;
-    ams_rfid_status = 0;
-    is_ams_need_update = false;
-    ams_insert_flag = false;
-    ams_power_on_flag = false;
-    ams_calibrate_remain_flag = false;
 
     /* signals */
     wifi_signal = "";
-
-    /* upgrade */
-    upgrade_force_upgrade = false;
-    upgrade_new_version = false;
-    upgrade_consistency_request = false;
-
-    /* cooling */
-    heatbreak_fan_speed = 0;
-    cooling_fan_speed = 0;
-    big_fan1_speed = 0;
-    big_fan2_speed = 0;
-    fan_gear = 0;
 
     /* printing */
     mc_print_stage = 0;
@@ -715,28 +598,49 @@ MachineObject::MachineObject(NetworkAgent* agent, std::string name, std::string 
     mc_print_percent = 0;
     mc_print_sub_stage = 0;
     mc_left_time = 0;
-    home_flag = -1;
     hw_switch_state = 0;
-    printing_speed_lvl   = PrintingSpeedLevel::SPEED_LEVEL_INVALID;
+    m_print_error_img_id = "";
 
     has_ipcam = true; // default true
 
 
-    auto vslot = AmsTray(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    auto vslot = DevAmsTray(std::to_string(VIRTUAL_TRAY_MAIN_ID));
     vt_slot.push_back(vslot);
 
-    m_extder_data.current_extder_id     = MAIN_NOZZLE_ID;
-    m_extder_data.target_extder_id      = MAIN_NOZZLE_ID;
-    m_extder_data.total_extder_count    = 1;
-    Extder nozzle;
-    nozzle.id               = MAIN_NOZZLE_ID;
-    nozzle.nozzle_id        = MAIN_NOZZLE_ID;
-    nozzle.target_nozzle_id = MAIN_NOZZLE_ID;
-    m_extder_data.extders.push_back(nozzle);
+    {
+        m_axis    = DevAxis::Create(this);
+        m_chamber = DevChamber::Create(this);
+        m_lamp = new DevLamp(this);
+        m_fan = new DevFan(this);
+        m_bed = new DevBed(this);
+
+        m_storage       = new DevStorage(this);
+        m_extder_system = new DevExtderSystem(this);
+        m_extension_tool = DevExtensionTool::Create(this);
+        m_nozzle_system = new DevNozzleSystem(this);
+        m_fila_system = std::make_shared<DevFilaSystem>(this);
+        m_fila_switch = std::make_shared<DevFilaSwitch>(this);
+        m_upgrade       = DevUpgrade::Create(this);
+        m_hms_system    = new DevHMS(this);
+        m_config = new DevConfig(this);
+        m_status = new DevStatus(this);
+
+        m_ctrl = new DevCtrl(this);
+        m_print_options = new DevPrintOptions(this);
+        m_calib = new DevCalib(this);
+
+        m_nozzle_mapping_ptr = std::make_shared<DevNozzleMappingCtrl>(this);
+    }
 }
 
 MachineObject::~MachineObject()
 {
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " called for dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id()) << ", main_thread=" << wxThread::IsMain();
+    if (!wxThread::IsMain()) {
+        assert(false && "critical warning");
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " called from other thread, callstack: " << boost::stacktrace::stacktrace();
+    }
+
     if (subtask_) {
         delete subtask_;
         subtask_ = nullptr;
@@ -749,31 +653,43 @@ MachineObject::~MachineObject()
 
     free_slice_info();
 
-    for (auto it = amsList.begin(); it != amsList.end(); it++) {
-        for (auto tray_it = it->second->trayList.begin(); tray_it != it->second->trayList.end(); tray_it++) {
-            if (tray_it->second) {
-                delete tray_it->second;
-                tray_it->second = nullptr;
-            }
-        }
-        it->second->trayList.clear();
-    }
-    amsList.clear();
-}
-
-bool MachineObject::check_valid_ip()
-{
-    if (dev_ip.empty()) {
-        return false;
+    while (!m_command_error_code_dlgs.empty()) {
+        delete *m_command_error_code_dlgs.begin();/*element will auto remove from m_command_error_code_dlgs on deleted*/
     }
 
-    return true;
-}
+    {
+        delete m_lamp;
+        m_lamp = nullptr;
 
-void MachineObject::_parse_print_option_ack(int option)
-{
-    if (time(nullptr) - xcam_auto_recovery_hold_start > HOLD_TIME_3SEC) {
-        xcam_auto_recovery_step_loss = ((option >> (int)PRINT_OP_AUTO_RECOVERY) & 0x01) != 0;
+        delete m_fan;
+        m_fan  = nullptr;
+
+        delete m_bed;
+        m_bed = nullptr;
+
+        delete m_extder_system;
+        m_extder_system = nullptr;
+
+        delete m_nozzle_system;
+        m_nozzle_system = nullptr;
+
+        delete m_ctrl;
+        m_ctrl = nullptr;
+
+        delete m_hms_system;
+        m_hms_system = nullptr;
+
+        delete m_config;
+        m_config = nullptr;
+
+        delete m_print_options;
+        m_print_options = nullptr;
+
+        delete m_calib;
+        m_calib = nullptr;
+
+        delete m_status;
+        m_status = nullptr;
     }
 }
 
@@ -811,96 +727,39 @@ bool MachineObject::is_extrusion_cali_finished()
         return false;
 }
 
-void MachineObject::_parse_tray_now(std::string tray_now)
+
+DevAmsTray *MachineObject::get_curr_tray()
 {
-    if (tray_now.empty()) {
-        return;
-    } else {
-        try {
-            int tray_now_int = atoi(tray_now.c_str());
-
-            if (tray_now_int == VIRTUAL_TRAY_MAIN_ID) {
-                m_ams_id = "0";
-                m_tray_id = "0";
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id  = "";
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id = "";
-
-                if (m_tray_now == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
-                    m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id  = std::to_string(VIRTUAL_TRAY_MAIN_ID);
-                    m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id = "0";
-                }
-            }
-            else if (tray_now_int == VIRTUAL_TRAY_DEPUTY_ID) {
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id  = std::to_string(VIRTUAL_TRAY_MAIN_ID);
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id = "0";
-            }
-            else {
-                if (tray_now_int >= 0x80 &&  tray_now_int <= 0x87) {
-                    m_ams_id = std::to_string(tray_now_int);
-                } else {
-                    m_ams_id = std::to_string(tray_now_int >> 2);
-                }
-
-                m_tray_id                                          = std::to_string(tray_now_int & 0x3);
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.ams_id  = m_ams_id;
-                m_extder_data.extders[MAIN_NOZZLE_ID].snow.slot_id = m_tray_id;
-            }
-        }
-        catch(...) {
-        }
-    }
-
-    m_tray_now = tray_now;
-}
-
-Ams *MachineObject::get_curr_Ams()
-{
-    auto it = amsList.find(m_ams_id);
-    if (it != amsList.end())
-        return it->second;
-    return nullptr;
-}
-
-AmsTray *MachineObject::get_curr_tray()
-{
-    if (m_tray_now.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
+    const std::string& cur_ams_id = m_extder_system->GetCurrentAmsId();
+    if (cur_ams_id.compare(std::to_string(VIRTUAL_TRAY_MAIN_ID)) == 0) {
         return &vt_slot[0];
     }
 
-    Ams* curr_ams = get_curr_Ams();
+    DevAms* curr_ams = get_curr_Ams();
     if (!curr_ams) return nullptr;
 
-    try {
-        int tray_index = atoi(m_tray_now.c_str());
-        int ams_index = atoi(curr_ams->id.c_str());
-
-        std::string tray_now_index = std::to_string(tray_index - ams_index * 4);
-        auto it = curr_ams->trayList.find(tray_now_index);
-        if (it != curr_ams->trayList.end())
-            return it->second;
-    }
-    catch (...) {
-        ;
+    auto it = curr_ams->GetTrays().find(m_extder_system->GetCurrentSlotId());
+    if (it != curr_ams->GetTrays().end())
+    {
+        return it->second;
     }
 
     return nullptr;
 }
 
-AmsTray *MachineObject::get_ams_tray(std::string ams_id, std::string tray_id)
-{
-    auto it = amsList.find(ams_id);
-    if (it == amsList.end()) return nullptr;
-    if (!it->second) return nullptr;
-
-    auto iter = it->second->trayList.find(tray_id);
-    if (iter != it->second->trayList.end())
-        return iter->second;
-    else
-        return nullptr;
+std::string MachineObject::get_filament_id(std::string ams_id, std::string tray_id) const {
+    const auto& tray = this->get_tray(ams_id, tray_id);
+    return tray.has_value() ? tray->get_filament_id() : "";
 }
 
-std::string MachineObject::get_filament_id(std::string ams_id, std::string tray_id) const {
-    return this->get_tray(ams_id, tray_id).setting_id;
+std::string MachineObject::get_filament_type(const std::string& ams_id, const std::string& tray_id) const {
+    auto tray = this->get_tray(ams_id, tray_id);
+    return tray.has_value() ? tray->get_filament_type() : "";
+}
+
+std::string MachineObject::get_filament_display_type(const std::string& ams_id, const std::string& tray_id) const {
+    const auto& tray = this->get_tray(ams_id, tray_id);
+    return tray.has_value() ? tray->get_display_filament_type() : "";
 }
 
 void MachineObject::_parse_ams_status(int ams_status)
@@ -921,6 +780,8 @@ void MachineObject::_parse_ams_status(int ams_status)
         ams_status_main = AmsStatusMain::AMS_STATUS_MAIN_SELF_CHECK;
     } else if (ams_status_main_int == (int) AmsStatusMain::AMS_STATUS_MAIN_DEBUG) {
         ams_status_main = AmsStatusMain::AMS_STATUS_MAIN_DEBUG;
+    } else if (ams_status_main_int == (int) AmsStatusMain::AMS_STATUS_MAIN_COLD_PULL) {
+        ams_status_main = AmsStatusMain::AMS_STATUS_MAIN_COLD_PULL;
     } else {
         ams_status_main = AmsStatusMain::AMS_STATUS_MAIN_UNKNOWN;
     }
@@ -931,28 +792,13 @@ void MachineObject::_parse_ams_status(int ams_status)
 bool MachineObject::can_unload_filament()
 {
     bool result = false;
-    if (!has_ams())
+    if (!HasAms())
         return true;
 
-    if (ams_status_main == AMS_STATUS_MAIN_IDLE && hw_switch_state == 1 && m_tray_now == "255") {
+    if (ams_status_main == AMS_STATUS_MAIN_IDLE && hw_switch_state == 1 && m_extder_system->GetCurrentAmsId() == "255") {
         return true;
     }
     return result;
-}
-
-bool MachineObject::is_support_amx_ext_mix_mapping() {
-    return true;
-}
-
-bool MachineObject::is_ams_on_settingup() const
-{
-    int setting_up_stat = this->get_flag_bits(ams_cali_stat, 0, 8);
-    if (setting_up_stat == 0x01 || setting_up_stat == 0x02 || setting_up_stat == 0x03 || setting_up_stat == 0x04)
-    {
-        return true;
-    }
-
-    return false;
 }
 
 static float calc_color_distance(wxColour c1, wxColour c2)
@@ -965,404 +811,11 @@ static float calc_color_distance(wxColour c1, wxColour c2)
 }
 
 void MachineObject::get_ams_colors(std::vector<wxColour> &ams_colors) {
-    ams_colors.clear();
-    ams_colors.reserve(amsList.size());
-    for (auto ams = amsList.begin(); ams != amsList.end(); ams++) {
-        for (auto tray = ams->second->trayList.begin(); tray != ams->second->trayList.end(); tray++) {
-            if (tray->second->is_tray_info_ready()) {
-                auto ams_color = AmsTray::decode_color(tray->second->color);
-                ams_colors.emplace_back(ams_color);
-            }
-        }
-    }
+    m_fila_system->CollectAmsColors(ams_colors);
 }
-
-void MachineObject::parse_tray_info(int ams_id, int slot_id, AmsTray tray, FilamentInfo& result) {
-    result.color = tray.color;
-    result.type = tray.get_filament_type();
-    result.filament_id = tray.setting_id;
-    result.ctype = tray.ctype;
-    result.colors = tray.cols;
-
-    /*for new ams mapping*/
-    result.ams_id = std::to_string(ams_id);
-    result.slot_id = std::to_string(slot_id);
-
-    if (ams_id == VIRTUAL_TRAY_MAIN_ID || ams_id == VIRTUAL_TRAY_DEPUTY_ID){
-        result.tray_id = atoi(tray.id.c_str());
-        result.id = atoi(tray.id.c_str());
-    }
-    else{
-        result.id = ams_id * 4 + slot_id;
-    }
-
-}
-
-int MachineObject::ams_filament_mapping(
-    std::vector<FilamentInfo> filaments, std::vector<FilamentInfo> &result, std::vector<bool> map_opt, std::vector<int> exclude_id, bool nozzle_has_ams_then_ignore_ext)
-{
-    if (filaments.empty())
-        return -1;
-
-    /////////////////////////
-    // Step 1: collect filaments in machine
-    std::map<int, FilamentInfo> tray_filaments; // tray_index : tray_color
-    bool  left_nozzle_has_ams = false, right_nozzle_has_ams = false;
-    for (auto ams = amsList.begin(); ams != amsList.end(); ams++) {
-        std::string ams_id = ams->second->id;
-        for (auto tray = ams->second->trayList.begin(); tray != ams->second->trayList.end(); tray++) {
-            int ams_id = atoi(ams->first.c_str());
-            int tray_id = atoi(tray->first.c_str());
-            int tray_index = ams_id * 4 + tray_id;
-            // skip exclude id
-            for (int i = 0; i < exclude_id.size(); i++) {
-                if (tray_index == exclude_id[i])
-                    continue;
-            }
-            // push
-            FilamentInfo info;
-            if (tray->second->is_tray_info_ready())
-                parse_tray_info(ams_id, tray_id, *(tray->second), info);
-
-            //first: left,nozzle=1,map=1   second: right,nozzle=0,map=2
-            bool right_ams_valid = ams->second->nozzle == 0 && map_opt[MappingOption::USE_RIGHT_AMS];
-            bool left_ams_valid  = ams->second->nozzle == 1 && map_opt[MappingOption::USE_LEFT_AMS];
-            if (right_ams_valid || left_ams_valid) {
-                tray_filaments.emplace(std::make_pair(tray_index, info));
-                if (right_ams_valid) {
-                    right_nozzle_has_ams = true;
-                }
-                if (left_ams_valid) {
-                    left_nozzle_has_ams = true;
-                }
-            }
-        }
-    }
-
-    if (map_opt[MappingOption::USE_RIGHT_EXT] || map_opt[MappingOption::USE_LEFT_EXT]){
-        for (auto tray : vt_slot){
-            bool right_ext_valid = (tray.id == std::to_string(VIRTUAL_TRAY_MAIN_ID) && map_opt[MappingOption::USE_RIGHT_EXT]);
-            bool left_ext_valid = (tray.id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID) && map_opt[MappingOption::USE_LEFT_EXT]);
-            if (right_ext_valid || left_ext_valid) {
-                if (nozzle_has_ams_then_ignore_ext) {
-                    if (right_ext_valid && right_nozzle_has_ams) {
-                        continue;
-                    }
-                    if (left_ext_valid && left_nozzle_has_ams) {
-                        continue;
-                    }
-                }
-                FilamentInfo info;
-                parse_tray_info(atoi(tray.id.c_str()), 0, tray, info);
-                tray_filaments.emplace(std::make_pair(info.tray_id, info));
-            }
-        }
-    }
-
-    /////////////////////////
-    // Step 2: collect the distances of filaments_in_slicing to filaments_in_machine
-    char buffer[256];
-    std::vector<std::vector<DisValue>> distance_map;
-
-    // print title
-    ::sprintf(buffer, "F(id)");
-    std::string line = std::string(buffer);
-    for (auto tray = tray_filaments.begin(); tray != tray_filaments.end(); tray++) {
-        ::sprintf(buffer, "   AMS%02d", tray->second.id+1);
-        line += std::string(buffer);
-    }
-    BOOST_LOG_TRIVIAL(info) << "ams_mapping_distance:" << line;// Print the collected filaments
-
-    for (int i = 0; i < filaments.size(); i++) {
-        std::vector<DisValue> rol;
-        ::sprintf(buffer, "F(%02d)", filaments[i].id+1);
-        line = std::string(buffer);
-        for (auto tray = tray_filaments.begin(); tray != tray_filaments.end(); tray++) {
-            DisValue val;
-            val.tray_id = tray->second.id;
-            wxColour c = wxColour(filaments[i].color);
-            wxColour tray_c = AmsTray::decode_color(tray->second.color);
-            val.distance = GUI::calc_color_distance(c, tray_c);
-            if (filaments[i].type != tray->second.type) {
-                val.distance = 999999;
-                val.is_type_match = false;
-            } else {
-                if (c.Alpha() != tray_c.Alpha())
-                    val.distance = 999999;
-                val.is_type_match = true;
-            }
-            ::sprintf(buffer, "  %6.0f", val.distance);
-            line += std::string(buffer);
-            rol.push_back(val);
-        }
-        BOOST_LOG_TRIVIAL(info) << "ams_mapping_distance:" << line;
-        distance_map.push_back(rol);
-    }
-
-    /////////////////////////
-    // Step 3: do mapping algorithm
-
-    // setup the mapping result
-    for (int i = 0; i < filaments.size(); i++) {
-        FilamentInfo info;
-        info.id          = filaments[i].id;
-        info.tray_id     = -1;
-        info.type        = filaments[i].type;
-        info.filament_id = filaments[i].filament_id;
-        result.push_back(info);
-    }
-
-    // traverse the mapping
-    std::set<int> picked_src;
-    std::set<int> picked_tar;
-    for (int k = 0; k < distance_map.size(); k++) {
-        float min_val = INT_MAX;
-        int picked_src_idx = -1;
-        int picked_tar_idx = -1;
-        for (int i = 0; i < distance_map.size(); i++) {
-            if (picked_src.find(i) != picked_src.end())
-                continue;
-
-            // try to mapping to different tray
-            for (int j = 0; j < distance_map[i].size(); j++) {
-                if (picked_tar.find(j) != picked_tar.end()){
-                    if (distance_map[i][j].is_same_color
-                        && distance_map[i][j].is_type_match
-                        && distance_map[i][j].distance < (float)0.0001) {
-                        min_val = distance_map[i][j].distance;
-                        picked_src_idx = i;
-                        picked_tar_idx = j;
-                        tray_filaments[picked_tar_idx].distance = min_val;
-                    }
-                    continue;
-                }
-
-                if (distance_map[i][j].is_same_color
-                    && distance_map[i][j].is_type_match) {
-                    if (min_val > distance_map[i][j].distance) {
-
-                        min_val = distance_map[i][j].distance;
-                        picked_src_idx = i;
-                        picked_tar_idx = j;
-                        tray_filaments[picked_tar_idx].distance = min_val;
-                    }
-                    else if (min_val == distance_map[i][j].distance&& filaments[picked_src_idx].filament_id!= tray_filaments[picked_tar_idx].filament_id && filaments[i].filament_id == tray_filaments[j].filament_id) {
-
-                        picked_src_idx = i;
-                        picked_tar_idx = j;
-                    }
-                }
-            }
-
-            // take a retry to mapping to used tray
-            if (picked_src_idx < 0 || picked_tar_idx < 0) {
-                for (int j = 0; j < distance_map[i].size(); j++) {
-                    if (distance_map[i][j].is_same_color && distance_map[i][j].is_type_match) {
-                        if (min_val > distance_map[i][j].distance) {
-                            min_val = distance_map[i][j].distance;
-                            picked_src_idx = i;
-                            picked_tar_idx = j;
-                            tray_filaments[picked_tar_idx].distance = min_val;
-                        } else if (min_val == distance_map[i][j].distance && filaments[picked_src_idx].filament_id != tray_filaments[picked_tar_idx].filament_id && filaments[i].filament_id == tray_filaments[j].filament_id) {
-                            picked_src_idx = i;
-                            picked_tar_idx = j;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (picked_src_idx >= 0 && picked_tar_idx >= 0) {
-            auto tray = tray_filaments.find(distance_map[k][picked_tar_idx].tray_id);
-
-            if (tray != tray_filaments.end()) {
-                result[picked_src_idx].tray_id  = tray->first;
-
-                result[picked_src_idx].color       = tray->second.color;
-                result[picked_src_idx].type        = tray->second.type;
-                result[picked_src_idx].distance    = tray->second.distance;
-                result[picked_src_idx].filament_id = tray->second.filament_id;
-                result[picked_src_idx].ctype       = tray->second.ctype;
-                result[picked_src_idx].colors      = tray->second.colors;
-
-                /*for new ams mapping*/
-                result[picked_src_idx].ams_id = tray->second.ams_id;
-                result[picked_src_idx].slot_id = tray->second.slot_id;
-            }
-
-            ::sprintf(buffer, "ams_mapping, picked F(%02d) AMS(%02d), distance=%6.0f", picked_src_idx+1, picked_tar_idx+1,
-                distance_map[picked_src_idx][picked_tar_idx].distance);
-            BOOST_LOG_TRIVIAL(info) << std::string(buffer);
-            picked_src.insert(picked_src_idx);
-            picked_tar.insert(picked_tar_idx);
-        }
-    }
-
-    //check ams mapping result
-    if (is_valid_mapping_result(result, true)) {
-        return 0;
-    }
-
-   /* for (auto it = result.begin(); it != result.end(); it++) {//This code has never been effective before 2025.03.18
-        if (it->distance >= 6000) {
-            it->tray_id = -1;
-        }
-    }*/
-    return 0;
-}
-
-bool MachineObject::is_valid_mapping_result(std::vector<FilamentInfo>& result, bool check_empty_slot)
-{
-    bool valid_ams_mapping_result = true;
-    if (result.empty()) return false;
-
-    for (int i = 0; i < result.size(); i++) {
-        // invalid mapping result
-        if (result[i].tray_id < 0) {
-            if (result[i].ams_id.empty() && result[i].slot_id.empty()) {
-                valid_ams_mapping_result = false;
-            }
-        }
-        else {
-            auto ams_item = amsList.find(result[i].ams_id);
-            if (ams_item == amsList.end()) {
-                if ( (result[i].ams_id != std::to_string(VIRTUAL_TRAY_MAIN_ID))  &&
-                    (result[i].ams_id != std::to_string(VIRTUAL_TRAY_DEPUTY_ID))) {
-                    result[i].tray_id = -1;
-                    valid_ams_mapping_result = false;
-                }
-            } else {
-                if (check_empty_slot) {
-                    auto tray_item = ams_item->second->trayList.find(result[i].slot_id);
-                    if (tray_item == ams_item->second->trayList.end()) {
-                        result[i].tray_id        = -1;
-                        valid_ams_mapping_result = false;
-                    } else {
-                        if (!tray_item->second->is_exists) {
-                            result[i].tray_id        = -1;
-                            valid_ams_mapping_result = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return valid_ams_mapping_result;
-}
-
-bool MachineObject::is_mapping_exceed_filament(std::vector<FilamentInfo> & result, int &exceed_index)
-{
-    bool is_exceed = false;
-    for (int i = 0; i < result.size(); i++) {
-        int ams_id = result[i].tray_id / 4;
-        if (amsList.find(std::to_string(ams_id)) == amsList.end()) {
-            exceed_index = result[i].tray_id;
-            result[i].tray_id = -1;
-            is_exceed = true;
-            break;
-        }
-        if (result[i].mapping_result == MappingResult::MAPPING_RESULT_EXCEED) {
-            exceed_index = result[i].id;
-            is_exceed = true;
-            break;
-        }
-    }
-    return is_exceed;
-}
-
-void MachineObject::reset_mapping_result(std::vector<FilamentInfo>& result)
-{
-    for (int i = 0; i < result.size(); i++) {
-        result[i].tray_id = -1;
-        result[i].distance = 99999;
-        result[i].mapping_result = 0;
-    }
-}
-
-bool MachineObject::is_main_extruder_on_left() const
-{
-    // only means the extruder is on the left hand when extruder id is 0
-    return false;
-}
-
-bool MachineObject::is_multi_extruders() const
-{
-    return m_extder_data.total_extder_count > 1;
-}
-
-bool MachineObject::need_SD_card() const
-{
-    // todo: check whether need SD card
-    return !is_multi_extruders();
-}
-
-int MachineObject::get_extruder_id_by_ams_id(const std::string &ams_id)
-{
-    if (ams_id.empty() || (ams_id == "-1"))
-        return 0;
-
-    auto it = amsList.find(ams_id);
-    if (it != amsList.end())
-        return it->second->nozzle;
-    else if (stoi(ams_id) == VIRTUAL_TRAY_MAIN_ID)
-        return 0;
-    else if (stoi(ams_id) == VIRTUAL_TRAY_DEPUTY_ID)
-        return 1;
-
-    assert(false);
-    return 0;
-}
-
-bool MachineObject::is_bbl_filament(std::string tag_uid)
-{
-    if (tag_uid.empty())
-        return false;
-
-    for (int i = 0; i < tag_uid.length(); i++) {
-        if (tag_uid[i] != '0')
-            return true;
-    }
-
-    return false;
-}
-
-std::string MachineObject::light_effect_str(LIGHT_EFFECT effect)
-{
-    switch (effect)
-    {
-    case LIGHT_EFFECT::LIGHT_EFFECT_ON:
-        return "on";
-    case LIGHT_EFFECT::LIGHT_EFFECT_OFF:
-        return "off";
-    case LIGHT_EFFECT::LIGHT_EFFECT_FLASHING:
-        return "flashing";
-    default:
-        return "unknown";
-    }
-    return "unknown";
-}
-
-MachineObject::LIGHT_EFFECT MachineObject::light_effect_parse(std::string effect_str)
-{
-    if (effect_str.compare("on") == 0)
-        return LIGHT_EFFECT::LIGHT_EFFECT_ON;
-    else if (effect_str.compare("off") == 0)
-        return LIGHT_EFFECT::LIGHT_EFFECT_OFF;
-    else if (effect_str.compare("flashing") == 0)
-        return LIGHT_EFFECT::LIGHT_EFFECT_FLASHING;
-    else
-        return LIGHT_EFFECT::LIGHT_EFFECT_UNKOWN;
-    return LIGHT_EFFECT::LIGHT_EFFECT_UNKOWN;
-}
-
 
 std::string MachineObject::get_firmware_type_str()
 {
-    /*if (firmware_type == PrinterFirmwareType::FIRMWARE_TYPE_ENGINEER)
-        return "engineer";
-    else if (firmware_type == PrinterFirmwareType::FIRMWARE_TYPE_PRODUCTION)
-        return "product";*/
-
     // return product by default;
     // always return product, printer do not push this field
     return "product";
@@ -1370,37 +823,14 @@ std::string MachineObject::get_firmware_type_str()
 
 std::string MachineObject::get_lifecycle_type_str()
 {
-    /*if (lifecycle == PrinterFirmwareType::FIRMWARE_TYPE_ENGINEER)
-        return "engineer";
-    else if (lifecycle == PrinterFirmwareType::FIRMWARE_TYPE_PRODUCTION)
-        return "product";*/
-
     // return product by default;
     // always return product, printer do not push this field
     return "product";
 }
 
-bool MachineObject::is_in_upgrading()
+bool MachineObject::is_in_upgrading() const
 {
-    return upgrade_display_state == (int)UpgradingInProgress;
-}
-
-bool MachineObject::is_upgrading_avalable()
-{
-    return upgrade_display_state == (int)UpgradingAvaliable;
-}
-
-int MachineObject::get_upgrade_percent()
-{
-    if (upgrade_progress.empty())
-        return 0;
-    try {
-        int result = atoi(upgrade_progress.c_str());
-        return result;
-    } catch(...) {
-        ;
-    }
-    return 0;
+    return m_upgrade->IsUpgrading();
 }
 
 std::string MachineObject::get_ota_version()
@@ -1430,29 +860,10 @@ bool MachineObject::check_version_valid()
     return valid;
 }
 
-wxString MachineObject::get_upgrade_result_str(int err_code)
-{
-    switch(err_code) {
-    case UpgradeNoError:
-        return _L("Update successful.");
-    case UpgradeDownloadFailed:
-        return _L("Downloading failed.");
-    case UpgradeVerfifyFailed:
-        return _L("Verification failed.");
-    case UpgradeFlashFailed:
-        return _L("Update failed.");
-    case UpgradePrinting:
-        return _L("Update failed.");
-    default:
-        return _L("Update failed.");
-    }
-    return "";
-}
-
-std::map<int, MachineObject::ModuleVersionInfo> MachineObject::get_ams_version()
+std::map<int, DevFirmwareVersionInfo> MachineObject::get_ams_version()
 {
     std::vector<std::string> multi_tray_ams_type = {"ams", "n3f"};
-    std::map<int, ModuleVersionInfo> result;
+    std::map<int, DevFirmwareVersionInfo> result;
     for (int i = 0; i < 8; i++) {
         std::string ams_id;
         for (auto type : multi_tray_ams_type)
@@ -1480,25 +891,38 @@ std::map<int, MachineObject::ModuleVersionInfo> MachineObject::get_ams_version()
 
 void MachineObject::clear_version_info()
 {
-    air_pump_version_info = ModuleVersionInfo();
-    laser_version_info = ModuleVersionInfo();
-    cutting_module_version_info = ModuleVersionInfo();
+    air_pump_version_info = DevFirmwareVersionInfo();
+    laser_version_info = DevFirmwareVersionInfo();
+    cutting_module_version_info = DevFirmwareVersionInfo();
+    extinguish_version_info = DevFirmwareVersionInfo();
+    rotary_version_info = DevFirmwareVersionInfo();
+    amshub_version_info = DevFirmwareVersionInfo();
+    filatrack_version_info = DevFirmwareVersionInfo();
     module_vers.clear();
+    m_nozzle_system->ClearFirmwareInfoWTM();
+    extinguish_version_info = DevFirmwareVersionInfo();
 }
 
-void MachineObject::store_version_info(const ModuleVersionInfo& info)
+void MachineObject::store_version_info(const DevFirmwareVersionInfo& info)
 {
-    if (info.isAirPump())
-    {
+    if (info.isAirPump()) {
         air_pump_version_info = info;
-    }
-    else if (info.isLaszer())
-    {
+    } else if (info.isLaszer()) {
         laser_version_info = info;
-    }
-    else if (info.isCuttingModule())
-    {
+    } else if (info.isCuttingModule()) {
         cutting_module_version_info = info;
+    } else if (info.isExtinguishSystem()) {
+        extinguish_version_info = info;
+    } else if (info.isRotary()) {
+        rotary_version_info = info;
+    }else if (info.isWTM()) {
+        m_nozzle_system->AddFirmwareInfoWTM(info);
+    }else if (info.isExhaustFan()){
+        exhaustfan_version_info = info;
+    }else if (info.isHmshub()){
+        amshub_version_info = info;
+    }else if (info.isFilaTrackSwitch()){
+        filatrack_version_info = info;
     }
 
     module_vers.emplace(info.name, info);
@@ -1512,30 +936,6 @@ bool MachineObject::is_system_printing()
     //if (print_type == "system" && is_in_printing_status(print_status))
         //return true;
     return false;
-}
-
-bool MachineObject::check_pa_result_validation(PACalibResult& result)
-{
-    if (result.k_value < 0 || result.k_value > 10)
-        return false;
-
-    return true;
-}
-
-bool MachineObject::is_axis_at_home(std::string axis)
-{
-    if (home_flag < 0)
-        return true;
-
-    if (axis == "X") {
-        return home_flag & 1 == 1;
-    } else if (axis == "Y") {
-        return home_flag >> 1 & 1 == 1;
-    } else if (axis == "Z") {
-        return home_flag >> 2 & 1 == 1;
-    } else {
-        return true;
-    }
 }
 
 bool MachineObject::is_filament_at_extruder()
@@ -1552,7 +952,7 @@ bool MachineObject::is_filament_at_extruder()
 
 wxString MachineObject::get_curr_stage()
 {
-    if (stage_list_info.empty()) {
+    if (stage_curr < 0 || stage_list_info.empty()) {
         return "";
     }
     return get_stage_string(stage_curr);
@@ -1609,25 +1009,27 @@ void MachineObject::parse_state_changed_event()
     last_mc_print_stage = mc_print_stage;
 }
 
-void MachineObject::parse_status(int flag)
+void MachineObject::parse_home_flag(int flag)
 {
+    m_home_flag = flag;
+
     is_220V_voltage = ((flag >> 3) & 0x1) != 0;
-    if (time(nullptr) - xcam_auto_recovery_hold_start > HOLD_TIME_3SEC) {
-        xcam_auto_recovery_step_loss = ((flag >> 4) & 0x1) != 0;
-    }
+
 
     camera_recording            = ((flag >> 5) & 0x1) != 0;
 
     if (time(nullptr) - ams_user_setting_start > HOLD_COUNT_MAX)
     {
-        ams_calibrate_remain_flag = ((flag >> 7) & 0x1) != 0;
+        m_fila_system->GetAmsSystemSetting().SetDetectRemainEnabled(((flag >> 7) & 0x1) != 0);
     }
 
-    sdcard_state = MachineObject::SdcardState(get_flag_bits(flag, 8, 2));
+   // sdcard_state = MachineObject::SdcardState(get_flag_bits(flag, 8, 2));
+   m_storage->set_sdcard_state(get_flag_bits(flag, 8, 2));
+
 
     if (time(nullptr) - ams_switch_filament_start > HOLD_TIME_3SEC)
     {
-        ams_auto_switch_filament_flag = ((flag >> 10) & 0x1) != 0;
+        m_fila_system->GetAmsSystemSetting().SetAutoRefillEnabled(((flag >> 10) & 0x1) != 0);
     }
 
     is_support_flow_calibration = ((flag >> 15) & 0x1) != 0;
@@ -1636,16 +1038,8 @@ void MachineObject::parse_status(int flag)
     is_support_pa_calibration = ((flag >> 16) & 0x1) != 0;
     if (this->is_series_p()) { is_support_pa_calibration = false; } // todo: Temp modification due to incorrect machine push message for P
 
-    if (time(nullptr) - xcam_prompt_sound_hold_start > HOLD_TIME_3SEC) {
-        xcam_allow_prompt_sound = ((flag >> 17) & 0x1) != 0;
-    }
 
-    is_support_prompt_sound = ((flag >> 18) & 0x1) != 0;
-    is_support_filament_tangle_detect = ((flag >> 19) & 0x1) != 0;
 
-    if (time(nullptr) - xcam_filament_tangle_detect_hold_start > HOLD_TIME_3SEC) {
-        xcam_filament_tangle_detect = ((flag >> 20) & 0x1) != 0;
-    }
 
     /*if(!is_support_motor_noise_cali){
         is_support_motor_noise_cali = ((flag >> 21) & 0x1) != 0;
@@ -1654,13 +1048,11 @@ void MachineObject::parse_status(int flag)
 
     is_support_user_preset = ((flag >> 22) & 0x1) != 0;
 
-    is_support_nozzle_blob_detection = ((flag >> 25) & 0x1) != 0;
-
-    if (time(nullptr) - nozzle_blob_detection_hold_start > HOLD_TIME_3SEC) {
-        nozzle_blob_detection_enabled = ((flag >> 24) & 0x1) != 0;
-    }
-
     is_support_air_print_detection = ((flag >> 29) & 0x1) != 0;
+    if (auto ptr = m_fila_system->GetAmsFirmwareSwitch().lock();
+        ptr->GetCurrentFirmwareIdxRun() == DevAmsSystemFirmwareSwitch::IDX_AMS_AMS2_AMSHT) {
+        is_support_air_print_detection = false;// special case, for the firmware, air print is not supported
+    }
     ams_air_print_status = ((flag >> 28) & 0x1) != 0;
 
     /*if (!is_support_p1s_plus) {
@@ -1683,14 +1075,6 @@ void MachineObject::parse_status(int flag)
         is_support_tunnel_mqtt = false;
 }
 
-PrintingSpeedLevel MachineObject::_parse_printing_speed_lvl(int lvl)
-{
-    if (lvl < (int)SPEED_LEVEL_COUNT)
-        return PrintingSpeedLevel(lvl);
-
-    return PrintingSpeedLevel::SPEED_LEVEL_INVALID;
-}
-
 int MachineObject::get_bed_temperature_limit()
 {
     if (get_printer_series() == PrinterSeries::SERIES_X1) {
@@ -1708,17 +1092,17 @@ int MachineObject::get_bed_temperature_limit()
 
 bool MachineObject::is_filament_installed()
 {
-    if (m_extder_data.extders.size() > 0) {
+    if (m_extder_system->GetTotalExtderCount() > 0) {
         // right//or single
-        auto ext = m_extder_data.extders[MAIN_NOZZLE_ID];
-        if (ext.ext_has_filament) {
+        auto ext = m_extder_system->m_extders[MAIN_EXTRUDER_ID];
+        if (ext.m_ext_has_filament) {
             return true;
         }
     }
     /*left*/
-    if (m_extder_data.extders.size() > 1) {
-        auto ext = m_extder_data.extders[DEPUTY_NOZZLE_ID];
-        if (ext.ext_has_filament) {
+    if (m_extder_system->GetTotalExtderCount() > 1) {
+        auto ext = m_extder_system->m_extders[DEPUTY_EXTRUDER_ID];
+        if (ext.m_ext_has_filament) {
             return true;
         }
     }
@@ -1745,10 +1129,7 @@ bool MachineObject::is_sdcard_printing()
         return false;
 }
 
-MachineObject::SdcardState MachineObject::get_sdcard_state()
-{
-    return sdcard_state;
-}
+
 
 bool MachineObject::is_timelapse()
 {
@@ -1799,14 +1180,6 @@ void MachineObject::parse_version_func()
 {
 }
 
-bool MachineObject::is_studio_cmd(int sequence_id)
-{
-    if (sequence_id >= START_SEQ_ID && sequence_id < END_SEQ_ID) {
-        return true;
-    }
-    return false;
-}
-
 bool MachineObject::canEnableTimelapse(wxString &error_message) const
 {
     if (!is_support_timelapse) {
@@ -1819,56 +1192,36 @@ bool MachineObject::canEnableTimelapse(wxString &error_message) const
         return true;
     }
 
-    if (sdcard_state != MachineObject::SdcardState::HAS_SDCARD_NORMAL) {
-        if (sdcard_state == MachineObject::SdcardState::NO_SDCARD) {
+    if (m_storage->get_sdcard_state() != DevStorage::SdcardState::HAS_SDCARD_NORMAL && !m_has_timelapse_kit) {
+        if (m_storage->get_sdcard_state() == DevStorage::SdcardState::NO_SDCARD) {
             error_message = _L("Timelapse is not supported while the storage does not exist.");
-        } else if (sdcard_state == MachineObject::SdcardState::HAS_SDCARD_ABNORMAL) {
+        } else if (m_storage->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_ABNORMAL) {
             error_message = _L("Timelapse is not supported while the storage is unavailable.");
-        } else if (sdcard_state == MachineObject::SdcardState::HAS_SDCARD_READONLY) {
+        } else if (m_storage->get_sdcard_state() == DevStorage::SdcardState::HAS_SDCARD_READONLY) {
             error_message = _L("Timelapse is not supported while the storage is readonly.");
         }
-
         return false;
     }
 
     return true;
 }
 
-int MachineObject::command_select_extruder(int id)
-{
-    BOOST_LOG_TRIVIAL(info) << "select_extruder";
-
-    json j;
-    j["print"]["sequence_id"]    = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["command"]        = "select_extruder";
-    j["print"]["extruder_index"] = id;
-    int rtn = this->publish_json(j.dump(), 1);
-    if (rtn == 0)
-    {
-        targ_nozzle_id_from_pc = id;
-    }
-
-    return rtn;
-}
-
 int MachineObject::command_get_version(bool with_retry)
 {
-    BOOST_LOG_TRIVIAL(info) << "command_get_version";
     json j;
     j["info"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["info"]["command"] = "get_version";
     if (with_retry)
         get_version_retry = GET_VERSION_RETRYS;
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_get_access_code() {
-    BOOST_LOG_TRIVIAL(info) << "command_get_access_code";
     json j;
     j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["system"]["command"] = "get_access_code";
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 
@@ -1879,15 +1232,15 @@ int MachineObject::command_request_push_all(bool request_now)
 
     if (diff.count() < REQUEST_PUSH_MIN_TIME) {
         if (request_now) {
-            BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all, dev_id=" << dev_id;
+            BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
             last_request_push = std::chrono::system_clock::now();
         }
         else {
-            BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all: send request too fast, dev_id=" << dev_id;
+            BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all: send request too fast, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
             return -1;
         }
     } else {
-        BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all, dev_id=" << dev_id;
+        BOOST_LOG_TRIVIAL(trace) << "static: command_request_push_all, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
         last_request_push = std::chrono::system_clock::now();
     }
 
@@ -1896,7 +1249,7 @@ int MachineObject::command_request_push_all(bool request_now)
     j["pushing"]["command"]     = "pushall";
     j["pushing"]["version"]     =  1;
     j["pushing"]["push_target"] =  1;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_pushing(std::string cmd)
@@ -1904,11 +1257,11 @@ int MachineObject::command_pushing(std::string cmd)
     auto curr_time = std::chrono::system_clock::now();
     auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - last_request_start);
     if (diff.count() < REQUEST_START_MIN_TIME) {
-        BOOST_LOG_TRIVIAL(trace) << "static: command_request_start: send request too fast, dev_id=" << dev_id;
+        BOOST_LOG_TRIVIAL(trace) << "static: command_request_start: send request too fast, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
         return -1;
     }
     else {
-        BOOST_LOG_TRIVIAL(trace) << "static: command_request_start, dev_id=" << dev_id;
+        BOOST_LOG_TRIVIAL(trace) << "static: command_request_start, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
         last_request_start = std::chrono::system_clock::now();
     }
 
@@ -1916,166 +1269,69 @@ int MachineObject::command_pushing(std::string cmd)
         json j;
         j["pushing"]["command"] = cmd;
         j["pushing"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     }
     return -1;
 }
 
 int MachineObject::command_clean_print_error(std::string subtask_id, int print_error)
 {
-    BOOST_LOG_TRIVIAL(info) << "command_clean_print_error, id = " << subtask_id;
     json j;
     j["print"]["command"] = "clean_print_error";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["subtask_id"] = subtask_id;
     j["print"]["print_error"] = print_error;
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
-int MachineObject::command_upgrade_confirm()
-{
-    BOOST_LOG_TRIVIAL(info) << "command_upgrade_confirm";
-    json j;
-    j["upgrade"]["command"] = "upgrade_confirm";
-    j["upgrade"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["upgrade"]["src_id"] = 1; // 1 for slicer
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_consistency_upgrade_confirm()
-{
-    BOOST_LOG_TRIVIAL(info) << "command_consistency_upgrade_confirm";
-    json j;
-    j["upgrade"]["command"] = "consistency_confirm";
-    j["upgrade"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["upgrade"]["src_id"] = 1; // 1 for slicer
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_upgrade_firmware(FirmwareInfo info)
-{
-    std::string version     = info.version;
-    std::string dst_url     = info.url;
-    std::string module_name = info.module_type;
-
-    json j;
-    j["upgrade"]["command"]     = "start";
-    j["upgrade"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["upgrade"]["url"]         = info.url;
-    j["upgrade"]["module"]      = info.module_type;
-    j["upgrade"]["version"]     = info.version;
-    j["upgrade"]["src_id"]      = 1;
-
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_upgrade_module(std::string url, std::string module_type, std::string version)
+int MachineObject::command_clean_print_error_uiop(int print_error)
 {
     json j;
-    j["upgrade"]["command"] = "start";
-    j["upgrade"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["upgrade"]["url"] = url;
-    j["upgrade"]["module"] = module_type;
-    j["upgrade"]["version"] = version;
-    j["upgrade"]["src_id"] = 1;
+    j["system"]["command"] = "uiop";
+    j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+    j["system"]["name"] = "print_error";
+    j["system"]["action"] = "close";
+    j["system"]["source"] = 1;// 0-Mushu 1-Studio
+    j["system"]["type"] = "dialog";
 
-    return this->publish_json(j.dump());
+    // the error to be cleaned
+    char buf[32];
+    ::sprintf(buf, "%08X", print_error);
+    j["system"]["err"] = std::string(buf);
+
+    return this->publish_json(j);
 }
 
-int MachineObject::command_xyz_abs()
+int MachineObject::command_task_partskip(std::vector<int> part_ids)
 {
-    return this->publish_gcode("G90 \n");
-}
-
-int MachineObject::command_auto_leveling()
-{
-    return this->publish_gcode("G29 \n");
-}
-
-int MachineObject::command_go_home()
-{
-    if (this->is_in_printing()) {
-        return this->publish_gcode("G28 X\n");
-    }
-    else {
-        return this->publish_gcode("G28 \n");
-    }
-}
-
-int MachineObject::command_go_home2()
-{
-    BOOST_LOG_TRIVIAL(info) << "New protocol of command_go_home2";
     json j;
-    j["print"]["command"]     = "back_to_center";
+    j["print"]["command"] = "skip_objects";
+    j["print"]["obj_list"] = part_ids;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    return this->publish_json(j.dump());
-}
 
-// Old protocol
-int MachineObject::command_control_fan(int fan_type, int val)
-{
-    std::string gcode = (boost::format("M106 P%1% S%2% \n") % (int)fan_type % (val)).str();
-    try {
-        json j;
-        j["ctrl_type"] = get_string_from_fantype(fan_type);
-        j["value"] = val;
-
-        NetworkAgent* agent = GUI::wxGetApp().getAgent();
-        if (agent) agent->track_event("printer_control", j.dump());
-    }
-    catch (...) {}
-    return this->publish_gcode(gcode);
-}
-
-// New protocol
-int MachineObject::command_control_fan_new(int fan_id, int val, const CommandCallBack &cb)
-{
-    BOOST_LOG_TRIVIAL(info) << "New protocol of fan setting(set speed), fan_id = " << fan_id;
-    m_callback_list[std::to_string(m_sequence_id)] = cb;
-    json j;
-    j["print"]["command"] = "set_fan";
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["fan_index"] = fan_id;
-
-    j["print"]["speed"] = val;
-    BOOST_LOG_TRIVIAL(info) << "MachineObject::command_control_fan_val, set the speed of fan, fan_id = " << fan_id;
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_control_air_duct(int mode_id, const CommandCallBack &cb)
-{
-    BOOST_LOG_TRIVIAL(info) << "MachineObject::command_control_air_duct, set air duct, d = " << mode_id;
-    m_callback_list[std::to_string(m_sequence_id)] = cb;
-    json j;
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["command"] = "set_airduct";
-    j["print"]["modeId"] = mode_id;
-
-    return this->publish_json(j.dump());
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_task_abort()
 {
-    BOOST_LOG_TRIVIAL(trace) << "command_task_abort: ";
     json j;
     j["print"]["command"] = "stop";
     j["print"]["param"] = "";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_task_cancel(std::string job_id)
 {
-    BOOST_LOG_TRIVIAL(trace) << "command_task_cancel: " << job_id;
     json j;
     j["print"]["command"] = "stop";
     j["print"]["param"] = "";
     j["print"]["job_id"] = job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_task_pause()
@@ -2085,7 +1341,7 @@ int MachineObject::command_task_pause()
     j["print"]["param"] = "";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_task_resume()
@@ -2097,7 +1353,7 @@ int MachineObject::command_task_resume()
     j["print"]["param"] = "";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_hms_idle_ignore(const std::string &error_str, int type)
@@ -2109,7 +1365,7 @@ int MachineObject::command_hms_idle_ignore(const std::string &error_str, int typ
     j["print"]["err"]         = error_str;
     j["print"]["type"]        = type;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_hms_resume(const std::string& error_str, const std::string& job_id)
@@ -2123,7 +1379,7 @@ int MachineObject::command_hms_resume(const std::string& error_str, const std::s
     j["print"]["job_id"] = job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_hms_ignore(const std::string& error_str, const std::string& job_id)
@@ -2137,7 +1393,7 @@ int MachineObject::command_hms_ignore(const std::string& error_str, const std::s
     j["print"]["job_id"] = job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_hms_stop(const std::string &error_str, const std::string &job_id) {
@@ -2148,7 +1404,56 @@ int MachineObject::command_hms_stop(const std::string &error_str, const std::str
     j["print"]["job_id"]      = job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
+}
+
+int MachineObject::command_purification_disable()
+{
+    json j;
+    j["print"]["command"] = "close_air_filt";
+    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+
+    return this->publish_json(j, 1);
+}
+
+int MachineObject::command_dont_remind_next_time(json& mqtt_guard_json)
+{
+    if (!mqtt_guard_json.contains("command") ||
+        !mqtt_guard_json.contains("err_index") ||
+        mqtt_guard_json["err_index"].empty()) return -1;
+
+    json j;
+    j["print"]["command"] = mqtt_guard_json["command"].get<std::string>();
+    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+
+    try {
+        int err_index = mqtt_guard_json["err_index"].get<int>();
+
+        if (mqtt_guard_json.contains("err_ignored") &&
+            mqtt_guard_json["err_ignored"].is_array()) {
+            j["print"]["err_ignored"] = mqtt_guard_json["err_ignored"];
+            j["print"]["err_ignored"].push_back(err_index);
+        } else {
+            j["print"]["err_ignored"] = std::vector<int>{err_index};
+        }
+
+        for (auto& item : j["print"]["err_ignored"]) {
+            if (!item.is_number_integer()) continue;
+
+            json item_json;
+            item_json["idx"] = item.get<int>();
+            item_json["mode"] = 1; // 1-next time ignore, 2-always ignore
+            j["print"]["rm_idx"].push_back(item_json);
+        }
+    } catch (const json::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "JSON parsing error in command_dont_remind_next_time: " << e.what();
+        return -1;
+    }
+
+    // 添加调试日志输出构建的 JSON
+    BOOST_LOG_TRIVIAL(debug) << "command_dont_remind_next_time JSON: " << j.dump(2);
+
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_stop_buzzer()
@@ -2158,11 +1463,20 @@ int MachineObject::command_stop_buzzer()
     j["print"]["mode"] = 0;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::command_set_bed(int temp)
 {
+    if (m_support_mqtt_bet_ctrl)
+    {
+        json j;
+        j["print"]["command"] = "set_bed_temp";
+        j["print"]["temp"] = temp;
+        j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+        return this->publish_json(j);
+    }
+
     std::string gcode_str = (boost::format("M140 S%1%\n") % temp).str();
     try {
         json j;
@@ -2194,25 +1508,21 @@ int MachineObject::command_set_nozzle(int temp)
 
 int MachineObject::command_set_nozzle_new(int nozzle_id, int temp)
 {
-    BOOST_LOG_TRIVIAL(info) << "set_nozzle_temp";
-
     json j;
     j["print"]["sequence_id"]    = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["command"]        = "set_nozzle_temp";
     j["print"]["extruder_index"] = nozzle_id;
     j["print"]["target_temp"]    = temp;
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
-int MachineObject::command_set_chamber(int temp)
-{
+int MachineObject::command_refresh_nozzle(){
     json j;
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["command"] = "set_ctt";
-    j["print"]["ctt_val"] = temp;
+    j["print"]["sequence_id"]    = std::to_string(MachineObject::m_sequence_id++);
+    j["print"]["command"]        = "refresh_nozzle";
 
-    return this->publish_json(j.dump(), 1);
+    return this->publish_json(j, 1);
 }
 
 int MachineObject::check_resume_condition()
@@ -2224,7 +1534,7 @@ int MachineObject::check_resume_condition()
     return 0;
 }
 
-int MachineObject::command_ams_change_filament(bool load, std::string ams_id, std::string slot_id, int old_temp, int new_temp)
+int MachineObject::command_ams_change_filament(bool load, std::string ams_id, std::string slot_id, int old_temp, int new_temp, std::optional<int> extruder_id)
 {
     json j;
     try {
@@ -2232,7 +1542,6 @@ int MachineObject::command_ams_change_filament(bool load, std::string ams_id, st
         if (atoi(ams_id.c_str()) < 16) {
             tray_id = atoi(ams_id.c_str()) * 4 + atoi(slot_id.c_str());
         }
-
 
         j["print"]["command"]     = "ams_change_filament";
         j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
@@ -2253,27 +1562,34 @@ int MachineObject::command_ams_change_filament(bool load, std::string ams_id, st
 
             j["print"]["slot_id"] = atoi(slot_id.c_str());
         }
-    } catch (const std::exception &) {}
 
-    return this->publish_json(j.dump());
+        if (extruder_id.has_value())
+        {
+            j["print"]["extruder_id"] = *extruder_id;
+        }
+
+    } catch (const std::exception &) {}
+    return this->publish_json(j);
 }
 
-int MachineObject::command_ams_user_settings(int ams_id, bool start_read_opt, bool tray_read_opt, bool remain_flag)
+int MachineObject::command_ams_user_settings(bool start_read_opt, bool tray_read_opt, bool remain_flag)
 {
     json j;
     j["print"]["command"] = "ams_user_setting";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["ams_id"] = ams_id;
+    j["print"]["ams_id"] = -1; // all ams
     j["print"]["startup_read_option"]   = start_read_opt;
     j["print"]["tray_read_option"]      = tray_read_opt;
     j["print"]["calibrate_remain_flag"] = remain_flag;
 
-    ams_insert_flag = tray_read_opt;
-    ams_power_on_flag = start_read_opt;
-    ams_calibrate_remain_flag = remain_flag;
+    BOOST_LOG_TRIVIAL(info) << "Ams User Settings: startup_read_option=" << start_read_opt << ", tray_read_option=" << tray_read_opt
+                            << ", calibrate_remain_flag=" << remain_flag;
+    m_fila_system->GetAmsSystemSetting().SetDetectOnInsertEnabled(tray_read_opt);
+    m_fila_system->GetAmsSystemSetting().SetDetectOnPowerupEnabled(start_read_opt);
+    m_fila_system->GetAmsSystemSetting().SetDetectRemainEnabled(remain_flag);
     ams_user_setting_start = time(nullptr);
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ams_calibrate(int ams_id)
@@ -2295,10 +1611,6 @@ int MachineObject::command_ams_filament_settings(int ams_id, int slot_id, std::s
         tag_tray_id = tag_slot_id;
     }
 
-
-    BOOST_LOG_TRIVIAL(info) << "command_ams_filament_settings, ams_id = " << tag_ams_id << ", slot_id = " << tag_slot_id << ", tray_id = " << tag_tray_id << ", tray_color = " << tray_color
-                            << ", tray_type = " << tray_type << ", filament_id = " << filament_id
-                            << ", setting_id = " << setting_id << ", temp_min: = " << nozzle_temp_min << ", temp_max: = " << nozzle_temp_max;
     json j;
     j["print"]["command"]       = "ams_filament_setting";
     j["print"]["sequence_id"]   = std::to_string(MachineObject::m_sequence_id++);
@@ -2313,7 +1625,7 @@ int MachineObject::command_ams_filament_settings(int ams_id, int slot_id, std::s
     j["print"]["nozzle_temp_max"]   = nozzle_temp_max;
     j["print"]["tray_type"]         = tray_type;
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ams_refresh_rfid(std::string tray_id)
@@ -2330,7 +1642,7 @@ int MachineObject::command_ams_refresh_rfid2(int ams_id,  int slot_id)
     j["print"]["sequence_id"]   = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["ams_id"]        = ams_id;
     j["print"]["slot_id"]       = slot_id;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 
@@ -2351,82 +1663,17 @@ int MachineObject::command_ams_control(std::string action)
         j["print"]["command"] = "ams_control";
         j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
         j["print"]["param"] = action;
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     }
     return -1;
 }
 
-
-int MachineObject::command_set_chamber_light(LIGHT_EFFECT effect, int on_time, int off_time, int loops, int interval)
+int MachineObject::command_ams_drying_stop()
 {
     json j;
-    j["system"]["command"] = "ledctrl";
-    j["system"]["led_node"] = "chamber_light";
-    j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["system"]["led_mode"] = light_effect_str(effect);
-    j["system"]["led_on_time"] = on_time;
-    j["system"]["led_off_time"] = off_time;
-    j["system"]["loop_times"] = loops;
-    j["system"]["interval_time"] = interval;
-    return this->publish_json(j.dump());
-}
-
-
-int MachineObject::command_set_chamber_light2(LIGHT_EFFECT effect, int on_time /*= 500*/, int off_time /*= 500*/, int loops /*= 1*/, int interval /*= 1000*/)
-{
-    json j;
-    j["system"]["command"]       = "ledctrl";
-    j["system"]["led_node"]      = "chamber_light2";
-    j["system"]["sequence_id"]   = std::to_string(MachineObject::m_sequence_id++);
-    j["system"]["led_mode"]      = light_effect_str(effect);
-    j["system"]["led_on_time"]   = on_time;
-    j["system"]["led_off_time"]  = off_time;
-    j["system"]["loop_times"]    = loops;
-    j["system"]["interval_time"] = interval;
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_set_printer_nozzle(std::string nozzle_type, float diameter)
-{
-    nozzle_setting_hold_count = HOLD_COUNT_MAX * 2;
-    BOOST_LOG_TRIVIAL(info) << "command_set_printer_nozzle, nozzle_type = " << nozzle_type << " diameter = " << diameter;
-    json j;
-    j["system"]["command"] = "set_accessories";
-    j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["system"]["accessory_type"] = "nozzle";
-    j["system"]["nozzle_type"] = nozzle_type;
-    j["system"]["nozzle_diameter"] = diameter;
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_set_printer_nozzle2(int id, std::string nozzle_type, float diameter)
-{
-    nozzle_setting_hold_count = HOLD_COUNT_MAX * 2;
-    BOOST_LOG_TRIVIAL(info) << "command_set_printer_nozzle2, nozzle_type = " << nozzle_type << " diameter = " << diameter;
-    json j;
-    j["print"]["command"]         = "set_nozzle";
-    j["print"]["sequence_id"]     = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["id"]              = id;
-    j["print"]["type"]            = nozzle_type;
-    j["print"]["diameter"]        = diameter;
-    j["print"]["wear"]            = 0;
-    return this->publish_json(j.dump());
-}
-
-
-int MachineObject::command_set_work_light(LIGHT_EFFECT effect, int on_time, int off_time, int loops, int interval)
-{
-    json j;
-    j["system"]["command"] = "ledctrl";
-    j["system"]["led_node"] = "work_light";
-    j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["system"]["led_mode"] = light_effect_str(effect);
-    j["system"]["led_on_time"] = on_time;
-    j["system"]["led_off_time"] = off_time;
-    j["system"]["loop_times"] = loops;
-    j["system"]["interval_time"] = interval;
-
-    return this->publish_json(j.dump());
+    j["print"]["command"] = "auto_stop_ams_dry";
+    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+    return this->publish_json(j);
 }
 
 int MachineObject::command_start_extrusion_cali(int tray_index, int nozzle_temp, int bed_temp, float max_volumetric_speed, std::string setting_id)
@@ -2446,8 +1693,7 @@ int MachineObject::command_start_extrusion_cali(int tray_index, int nozzle_temp,
 
     // enter extusion cali
     last_extrusion_cali_start_time = std::chrono::system_clock::now();
-    BOOST_LOG_TRIVIAL(trace) << "extrusion_cali: " << j.dump();
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_stop_extrusion_cali()
@@ -2461,8 +1707,6 @@ int MachineObject::command_stop_extrusion_cali()
 
 int MachineObject::command_extrusion_cali_set(int tray_index, std::string setting_id, std::string name, float k, float n, int bed_temp, int nozzle_temp, float max_volumetric_speed)
 {
-    BOOST_LOG_TRIVIAL(trace) << "extrusion_cali: tray_id = " << tray_index << ", setting_id = " << setting_id << ", k = " << k
-                            << ", n = " << n;
     json j;
     j["print"]["command"] = "extrusion_cali_set";
     j["print"]["sequence_id"]   = std::to_string(MachineObject::m_sequence_id++);
@@ -2477,18 +1721,18 @@ int MachineObject::command_extrusion_cali_set(int tray_index, std::string settin
         j["print"]["nozzle_temp"]   = nozzle_temp;
         j["print"]["max_volumetric_speed"] = max_volumetric_speed;
     }
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 
-int MachineObject::command_set_printing_speed(PrintingSpeedLevel lvl)
+int MachineObject::command_set_printing_speed(DevPrintingSpeedLevel lvl)
 {
     json j;
     j["print"]["command"] = "print_speed";
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["param"] = std::to_string((int)lvl);
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_set_printing_option(bool auto_recovery)
@@ -2500,37 +1744,9 @@ int MachineObject::command_set_printing_option(bool auto_recovery)
     j["print"]["option"]        = print_option;
     j["print"]["auto_recovery"] = auto_recovery;
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
-int MachineObject::command_nozzle_blob_detect(bool nozzle_blob_detect)
-{
-    json j;
-    j["print"]["command"] = "print_option";
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["nozzle_blob_detect"] = nozzle_blob_detect;
-    nozzle_blob_detection_enabled = nozzle_blob_detect;
-    nozzle_blob_detection_hold_start = time(nullptr);
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_set_prompt_sound(bool prompt_sound){
-    json j;
-    j["print"]["command"] = "print_option";
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["sound_enable"] = prompt_sound;
-
-    return this->publish_json(j.dump());
-}
-
-int MachineObject::command_set_filament_tangle_detect(bool filament_tangle_detect) {
-    json j;
-    j["print"]["command"] = "print_option";
-    j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["print"]["filament_tangle_detect"] = filament_tangle_detect;
-
-    return this->publish_json(j.dump());
-}
 
 int MachineObject::command_ams_switch_filament(bool switch_filament)
 {
@@ -2539,11 +1755,11 @@ int MachineObject::command_ams_switch_filament(bool switch_filament)
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["auto_switch_filament"] = switch_filament;
 
-    ams_auto_switch_filament_flag = switch_filament;
+    m_fila_system->GetAmsSystemSetting().SetAutoRefillEnabled(switch_filament);
     BOOST_LOG_TRIVIAL(trace) << "command_ams_filament_settings:" << switch_filament;
     ams_switch_filament_start = time(nullptr);
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ams_air_print_detect(bool air_print_detect)
@@ -2554,46 +1770,8 @@ int MachineObject::command_ams_air_print_detect(bool air_print_detect)
     j["print"]["air_print_detect"] = air_print_detect;
 
     ams_air_print_status = air_print_detect;
-    BOOST_LOG_TRIVIAL(trace) << "command_ams_air_print_detect:" << air_print_detect;
 
-    return this->publish_json(j.dump());
-}
-
-
-int MachineObject::command_axis_control(std::string axis, double unit, double input_val, int speed)
-{
-    double value = input_val;
-    if (!is_core_xy()) {
-        if ( axis.compare("Y") == 0
-            || axis.compare("Z")  == 0) {
-            value = -1.0 * input_val;
-        }
-    }
-
-    char cmd[256];
-    if (axis.compare("X") == 0
-        || axis.compare("Y") == 0
-        || axis.compare("Z") == 0) {
-        sprintf(cmd, "M211 S \nM211 X1 Y1 Z1\nM1002 push_ref_mode\nG91 \nG1 %s%0.1f F%d\nM1002 pop_ref_mode\nM211 R\n", axis.c_str(), value * unit, speed);
-    }
-    else if (axis.compare("E") == 0) {
-        sprintf(cmd, "M83 \nG0 %s%0.1f F%d\n", axis.c_str(), value * unit, speed);
-        extruder_axis_status = (value >= 0.0f)? LOAD : UNLOAD;
-    }
-    else {
-        return -1;
-    }
-
-    try {
-        json j;
-        j["axis_control"] = axis;
-
-        NetworkAgent* agent = GUI::wxGetApp().getAgent();
-        if (agent) agent->track_event("printer_control", j.dump());
-    }
-    catch (...) {}
-
-    return this->publish_gcode(cmd);
+    return this->publish_json(j);
 }
 
 int MachineObject::command_extruder_control(int nozzle_id, double val)
@@ -2603,7 +1781,7 @@ int MachineObject::command_extruder_control(int nozzle_id, double val)
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["extruder_index"] = nozzle_id;
     j["print"]["length"] = (int)val;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 bool MachineObject::is_support_command_calibration()
@@ -2618,7 +1796,7 @@ bool MachineObject::is_support_command_calibration()
     return true;
 }
 
-int MachineObject::command_start_calibration(bool vibration, bool bed_leveling, bool xcam_cali, bool motor_noise, bool nozzle_cali, bool bed_cali)
+int MachineObject::command_start_calibration(bool vibration, bool bed_leveling, bool xcam_cali, bool motor_noise, bool nozzle_cali, bool bed_cali, bool clumppos_cali)
 {
     if (!is_support_command_calibration()) {
         // fixed gcode file
@@ -2626,18 +1804,19 @@ int MachineObject::command_start_calibration(bool vibration, bool bed_leveling, 
         j["print"]["command"] = "gcode_file";
         j["print"]["param"] = "/usr/etc/print/auto_cali_for_user.gcode";
         j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     } else {
         json j;
         j["print"]["command"] = "calibration";
         j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-        j["print"]["option"]=       (bed_cali     ? 1 << 5 : 0)
+        j["print"]["option"]  = +   (clumppos_cali ? 1 << 6 : 0)
+                                +   (bed_cali     ? 1 << 5 : 0)
                                 +   (nozzle_cali  ? 1 << 4 : 0)
                                 +   (motor_noise  ? 1 << 3 : 0)
                                 +   (vibration    ? 1 << 2 : 0)
                                 +   (bed_leveling ? 1 << 1 : 0)
                                 +   (xcam_cali    ? 1 << 0 : 0);
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     }
 }
 
@@ -2645,7 +1824,6 @@ int MachineObject::command_start_pa_calibration(const X1CCalibInfos &pa_data, in
 {
     CNumericLocalesSetter locales_setter;
 
-    pa_calib_results.clear();
     json j;
     j["print"]["command"]         = "extrusion_cali";
     j["print"]["sequence_id"]     = std::to_string(MachineObject::m_sequence_id++);
@@ -2662,15 +1840,13 @@ int MachineObject::command_start_pa_calibration(const X1CCalibInfos &pa_data, in
         j["print"]["filaments"][i]["nozzle_temp"]          = pa_data.calib_datas[i].nozzle_temp;
         j["print"]["filaments"][i]["ams_id"]               = pa_data.calib_datas[i].ams_id;
         j["print"]["filaments"][i]["slot_id"]              = pa_data.calib_datas[i].slot_id;
-        j["print"]["filaments"][i]["nozzle_id"]            = generate_nozzle_id(pa_data.calib_datas[i].nozzle_volume_type,to_string_nozzle_diameter(pa_data.calib_datas[i].nozzle_diameter)).ToStdString();
+        j["print"]["filaments"][i]["nozzle_id"]            = _generate_nozzle_id(pa_data.calib_datas[i].nozzle_volume_type,to_string_nozzle_diameter(pa_data.calib_datas[i].nozzle_diameter)).ToStdString();
         j["print"]["filaments"][i]["nozzle_diameter"]      = to_string_nozzle_diameter(pa_data.calib_datas[i].nozzle_diameter);
         j["print"]["filaments"][i]["max_volumetric_speed"] = std::to_string(pa_data.calib_datas[i].max_volumetric_speed);
 
         if (i > 0) filament_ids += ",";
         filament_ids += pa_data.calib_datas[i].filament_id;
     }
-
-    BOOST_LOG_TRIVIAL(info) << "extrusion_cali: " << j.dump();
 
     try {
         json js;
@@ -2682,7 +1858,7 @@ int MachineObject::command_start_pa_calibration(const X1CCalibInfos &pa_data, in
         if (agent) agent->track_event("cali", js.dump());
     } catch (...) {}
 
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_set_pa_calibration(const std::vector<PACalibResult> &pa_calib_values, bool is_auto_cali)
@@ -2702,7 +1878,7 @@ int MachineObject::command_set_pa_calibration(const std::vector<PACalibResult> &
                 j["print"]["filaments"][i]["cali_idx"] = pa_calib_values[i].cali_idx;
             j["print"]["filaments"][i]["tray_id"]     = pa_calib_values[i].tray_id;
             j["print"]["filaments"][i]["extruder_id"] = pa_calib_values[i].extruder_id;
-            j["print"]["filaments"][i]["nozzle_id"]   = generate_nozzle_id(pa_calib_values[i].nozzle_volume_type, to_string_nozzle_diameter(pa_calib_values[i].nozzle_diameter)).ToStdString();
+            j["print"]["filaments"][i]["nozzle_id"]   = _generate_nozzle_id(pa_calib_values[i].nozzle_volume_type, to_string_nozzle_diameter(pa_calib_values[i].nozzle_diameter)).ToStdString();
             j["print"]["filaments"][i]["nozzle_diameter"] = to_string_nozzle_diameter(pa_calib_values[i].nozzle_diameter);
             j["print"]["filaments"][i]["ams_id"]      = pa_calib_values[i].ams_id;
             j["print"]["filaments"][i]["slot_id"]     = pa_calib_values[i].slot_id;
@@ -2714,10 +1890,13 @@ int MachineObject::command_set_pa_calibration(const std::vector<PACalibResult> &
                 j["print"]["filaments"][i]["n_coef"] = std::to_string(pa_calib_values[i].n_coef);
             else
                 j["print"]["filaments"][i]["n_coef"]  = "0.0";
+            if (pa_calib_values[i].nozzle_pos_id >= 0) {
+                j["print"]["filaments"][i]["nozzle_pos"]  = pa_calib_values[i].nozzle_pos_id;
+                j["print"]["filaments"][i]["nozzle_sn"]   = pa_calib_values[i].nozzle_sn;
+            }
         }
 
-        BOOST_LOG_TRIVIAL(info) << "extrusion_cali_set: " << j.dump();
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     }
 
     return -1;
@@ -2729,18 +1908,20 @@ int MachineObject::command_delete_pa_calibration(const PACalibIndexInfo& pa_cali
     j["print"]["command"]         = "extrusion_cali_del";
     j["print"]["sequence_id"]     = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["extruder_id"]     = pa_calib.extruder_id;
-    j["print"]["nozzle_id"]       = generate_nozzle_id(pa_calib.nozzle_volume_type, to_string_nozzle_diameter(pa_calib.nozzle_diameter)).ToStdString();
+    j["print"]["nozzle_id"]       = _generate_nozzle_id(pa_calib.nozzle_volume_type, to_string_nozzle_diameter(pa_calib.nozzle_diameter)).ToStdString();
     j["print"]["filament_id"]     = pa_calib.filament_id;
     j["print"]["cali_idx"]        = pa_calib.cali_idx;
+    if (pa_calib.nozzle_pos_id >= 0) {
+        j["print"]["nozzle_pos"] = pa_calib.nozzle_pos_id;
+        j["print"]["nozzle_sn"]  = pa_calib.nozzle_sn;
+    }
     j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(pa_calib.nozzle_diameter);
 
-    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_del: " << j.dump();
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_get_pa_calibration_tab(const PACalibExtruderInfo &calib_info)
 {
-    reset_pa_cali_history_result();
 
     json j;
     j["print"]["command"]         = "extrusion_cali_get";
@@ -2749,12 +1930,15 @@ int MachineObject::command_get_pa_calibration_tab(const PACalibExtruderInfo &cal
     if (calib_info.use_extruder_id)
         j["print"]["extruder_id"] = calib_info.extruder_id;
     if (calib_info.use_nozzle_volume_type)
-        j["print"]["nozzle_id"] = generate_nozzle_id(calib_info.nozzle_volume_type, to_string_nozzle_diameter(calib_info.nozzle_diameter)).ToStdString();
+        j["print"]["nozzle_id"] = _generate_nozzle_id(calib_info.nozzle_volume_type, to_string_nozzle_diameter(calib_info.nozzle_diameter)).ToStdString();
     j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(calib_info.nozzle_diameter);
 
-    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_get: " << j.dump();
-    request_tab_from_bbs = true;
-    return this->publish_json(j.dump());
+    if (calib_info.nozzle_pos_id >= 0) {
+        j["print"]["nozzle_pos"] = calib_info.nozzle_pos_id;
+        j["print"]["nozzle_sn"]  = calib_info.nozzle_sn;
+    }
+
+    return this->publish_json(j);
 }
 
 int MachineObject::command_get_pa_calibration_result(float nozzle_diameter)
@@ -2764,8 +1948,7 @@ int MachineObject::command_get_pa_calibration_result(float nozzle_diameter)
     j["print"]["sequence_id"]     = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(nozzle_diameter);
 
-    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_get_result: " << j.dump();
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::commnad_select_pa_calibration(const PACalibIndexInfo& pa_calib_info)
@@ -2778,10 +1961,13 @@ int MachineObject::commnad_select_pa_calibration(const PACalibIndexInfo& pa_cali
     j["print"]["slot_id"]         = pa_calib_info.slot_id;
     j["print"]["cali_idx"]        = pa_calib_info.cali_idx;
     j["print"]["filament_id"]     = pa_calib_info.filament_id;
+    if (pa_calib_info.nozzle_pos_id >= 0) {
+        j["print"]["nozzle_pos"]  = pa_calib_info.nozzle_pos_id;
+        j["print"]["nozzle_sn"]   = pa_calib_info.nozzle_sn;
+    }
     j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(pa_calib_info.nozzle_diameter);
 
-    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_sel: " << j.dump();
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_start_flow_ratio_calibration(const X1CCalibInfos& calib_data)
@@ -2804,6 +1990,9 @@ int MachineObject::command_start_flow_ratio_calibration(const X1CCalibInfos& cal
             j["print"]["filaments"][i]["nozzle_temp"]          = calib_data.calib_datas[i].nozzle_temp;
             j["print"]["filaments"][i]["def_flow_ratio"]       = std::to_string(calib_data.calib_datas[i].flow_rate);
             j["print"]["filaments"][i]["max_volumetric_speed"] = std::to_string(calib_data.calib_datas[i].max_volumetric_speed);
+            j["print"]["filaments"][i]["extruder_id"]          = calib_data.calib_datas[i].extruder_id;
+            j["print"]["filaments"][i]["ams_id"]               = calib_data.calib_datas[i].ams_id;
+            j["print"]["filaments"][i]["slot_id"]              = calib_data.calib_datas[i].slot_id;
 
             if (i > 0)
                 filament_ids += ",";
@@ -2820,8 +2009,7 @@ int MachineObject::command_start_flow_ratio_calibration(const X1CCalibInfos& cal
             if (agent) agent->track_event("cali", js.dump());
         } catch (...) {}
 
-        BOOST_LOG_TRIVIAL(info) << "flowrate_cali: " << j.dump();
-        return this->publish_json(j.dump());
+        return this->publish_json(j);
     }
     return -1;
 }
@@ -2833,37 +2021,33 @@ int MachineObject::command_get_flow_ratio_calibration_result(float nozzle_diamet
     j["print"]["sequence_id"]     = std::to_string(MachineObject::m_sequence_id++);
     j["print"]["nozzle_diameter"] = to_string_nozzle_diameter(nozzle_diameter);
 
-    BOOST_LOG_TRIVIAL(info) << "flowrate_get_result: " << j.dump();
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ipcam_record(bool on_off)
 {
-    BOOST_LOG_TRIVIAL(info) << "command_ipcam_record = " << on_off;
     json j;
     j["camera"]["command"] = "ipcam_record_set";
     j["camera"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["camera"]["control"] = on_off ? "enable" : "disable";
     camera_recording_ctl_start          = time(nullptr);
     this->camera_recording_when_printing = on_off;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ipcam_timelapse(bool on_off)
 {
-    BOOST_LOG_TRIVIAL(info) << "command_ipcam_timelapse " << on_off;
     json j;
     j["camera"]["command"] = "ipcam_timelapse";
     j["camera"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
     j["camera"]["control"] = on_off ? "enable" : "disable";
     camera_timelapse_hold_count = HOLD_COUNT_CAMERA;
     this->camera_timelapse = on_off;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
 int MachineObject::command_ipcam_resolution_set(std::string resolution)
 {
-    BOOST_LOG_TRIVIAL(info) << "command:ipcam_resolution_set" << ", resolution:" << resolution;
     json j;
     j["camera"]["command"] = "ipcam_resolution_set";
     j["camera"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
@@ -2871,69 +2055,60 @@ int MachineObject::command_ipcam_resolution_set(std::string resolution)
     camera_resolution_hold_count = HOLD_COUNT_CAMERA;
     camera_recording_ctl_start = time(nullptr);
     this->camera_resolution = resolution;
-    return this->publish_json(j.dump());
+    return this->publish_json(j);
 }
 
-int MachineObject::command_xcam_control(std::string module_name, bool on_off, std::string lvl)
+
+bool MachineObject::is_timelapse_storage_low(const std::string& storage) const
+{
+    return m_storage && m_storage->is_timelapse_storage_low(storage);
+}
+
+int MachineObject::command_ipcam_check_timelapse_storage(const std::string& storage, int total_layer)
 {
     json j;
-    j["xcam"]["command"] = "xcam_control_set";
-    j["xcam"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
-    j["xcam"]["module_name"] = module_name;
-    j["xcam"]["control"] = on_off;
-    j["xcam"]["enable"] = on_off;       //old protocol
-    j["xcam"]["print_halt"]  = true;    //old protocol
-    if (!lvl.empty()) {
-        j["xcam"]["halt_print_sensitivity"] = lvl;
+    j["camera"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+    j["camera"]["command"] = "ipcam_get_media_info";
+    j["camera"]["sub_command"] = "is_timelapse_storage_enough";
+    j["camera"]["storage"] = storage;
+    j["camera"]["total_layer"] = total_layer;
+    return this->publish_json(j);
+}
+
+int MachineObject::command_ipcam_delete_oldest_timelapse(const std::string& storage, int total_layer)
+{
+    json j;
+    j["camera"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+    j["camera"]["command"] = "ipcam_delete_oldest_timelapse";
+    j["camera"]["storage"] = storage;
+    j["camera"]["total_layer"] = total_layer;
+    return this->publish_json(j);
+}
+
+int MachineObject::command_ack_proceed(json& proceed) {
+    if (proceed["command"].empty()) return -1;
+
+    proceed["err_code"] = 0;
+    if (proceed.contains("err_ignored")) {
+        proceed["err_ignored"].push_back(proceed["err_index"]);
+    } else {
+        proceed["err_ignored"] = std::vector<int>{proceed["err_index"]};
     }
-    BOOST_LOG_TRIVIAL(info) << "command:xcam_control_set" << ", module_name:" << module_name << ", control:" << on_off << ", halt_print_sensitivity:" << lvl;
-    return this->publish_json(j.dump());
+
+    for (auto& item : proceed["err_ignored"]) {
+        json error_item;
+        error_item["idx"] = item.get<int>();
+        error_item["mode"] = 0;
+        proceed["rm_idx"].push_back(error_item);
+    }
+
+    proceed["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+
+    json j;
+    j["print"] = proceed;
+    return this->publish_json(j);
 }
 
-int MachineObject::command_xcam_control_ai_monitoring(bool on_off, std::string lvl)
-{
-    bool print_halt = (lvl == "never_halt") ? false:true;
-
-    xcam_ai_monitoring = on_off;
-    xcam_ai_monitoring_hold_start  = time(nullptr);
-    xcam_ai_monitoring_sensitivity = lvl;
-    return command_xcam_control("printing_monitor", on_off, lvl);
-}
-
-int MachineObject::command_xcam_control_buildplate_marker_detector(bool on_off)
-{
-    xcam_buildplate_marker_detector = on_off;
-    xcam_buildplate_marker_hold_start = time(nullptr);
-    return command_xcam_control("buildplate_marker_detector", on_off);
-}
-
-int MachineObject::command_xcam_control_first_layer_inspector(bool on_off, bool print_halt)
-{
-    xcam_first_layer_inspector = on_off;
-    xcam_first_layer_hold_start = time(nullptr);
-    return command_xcam_control("first_layer_inspector", on_off);
-}
-
-int MachineObject::command_xcam_control_auto_recovery_step_loss(bool on_off)
-{
-    xcam_auto_recovery_step_loss = on_off;
-    xcam_auto_recovery_hold_start = time(nullptr);
-    return command_set_printing_option(on_off);
-}
-
-int MachineObject::command_xcam_control_allow_prompt_sound(bool on_off)
-{
-    xcam_allow_prompt_sound = on_off;
-    xcam_prompt_sound_hold_start = time(nullptr);
-    return command_set_prompt_sound(on_off);
-}
-
-int MachineObject::command_xcam_control_filament_tangle_detect(bool on_off)
-{
-    xcam_filament_tangle_detect = on_off;
-    xcam_filament_tangle_detect_hold_start = time(nullptr);
-    return command_set_filament_tangle_detect(on_off);
-}
 
 void MachineObject::set_bind_status(std::string status)
 {
@@ -3024,23 +2199,16 @@ bool MachineObject::is_printing_finished()
     return false;
 }
 
-bool MachineObject::is_core_xy()
-{
-    if (get_printer_arch() == PrinterArch::ARCH_CORE_XY)
-        return true;
-    return false;
-}
-
 void MachineObject::reset_update_time()
 {
-    BOOST_LOG_TRIVIAL(trace) << "reset reset_update_time, dev_id =" << dev_id;
+    BOOST_LOG_TRIVIAL(trace) << "reset reset_update_time, dev_id =" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
     last_update_time = std::chrono::system_clock::now();
     subscribe_counter = SUBSCRIBE_RETRY_COUNT;
 }
 
 void MachineObject::reset()
 {
-    BOOST_LOG_TRIVIAL(trace) << "reset dev_id=" << dev_id;
+    BOOST_LOG_TRIVIAL(trace) << "reset dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
     last_update_time = std::chrono::system_clock::now();
     subscribe_counter = SUBSCRIBE_RETRY_COUNT;
     m_push_count = 0;
@@ -3056,15 +2224,13 @@ void MachineObject::reset()
     iot_print_status = "";
     print_status = "";
     last_mc_print_stage = -1;
-    m_new_ver_list_exist = false;
-    extruder_axis_status = LOAD;
     network_wired = false;
     dev_connection_name = "";
     job_id_ = "";
     jobState_ = 0;
     m_plate_index = -1;
-
-    nt_reset_data();
+    device_cert_installed = false;
+    clear_auto_nozzle_mapping();// reset nozzle mapping
 
     // reset print_json
     json empty_j;
@@ -3078,14 +2244,8 @@ void MachineObject::reset()
         }
     }
     subtask_ = nullptr;
-}
-
-void MachineObject::nt_reset_data()
-{
-    nt_try_local_tunnel = false;
-    nt_use_local_tunnel = false;
-    nt_cloud_full_msg_count = 0;
-    nt_local_full_msg_count = 0;
+    has_extra_flow_type = false;
+    m_partskip_ids.clear();
 }
 
 void MachineObject::set_print_state(std::string status)
@@ -3095,13 +2255,13 @@ void MachineObject::set_print_state(std::string status)
 
 int MachineObject::connect(bool use_openssl)
 {
-    if (dev_ip.empty()) return -1;
+    if (get_dev_ip().empty()) return -1;
     std::string username = "bblp";
     std::string password = get_access_code();
 
     if (m_agent) {
         try {
-            return m_agent->connect_printer(dev_id, dev_ip, username, password, use_openssl);
+            return m_agent->connect_printer(get_dev_id(), get_dev_ip(), username, password, use_openssl);
         } catch (...) {
             ;
         }
@@ -3122,7 +2282,7 @@ bool MachineObject::is_connected()
     std::chrono::system_clock::time_point curr_time = std::chrono::system_clock::now();
     auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - last_update_time);
     if (diff.count() > DISCONNECT_TIMEOUT) {
-        BOOST_LOG_TRIVIAL(trace) << "machine_object: dev_id=" << dev_id <<", diff count = " << diff.count();
+        BOOST_LOG_TRIVIAL(trace) << "machine_object: dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id()) <<", diff count = " << diff.count();
         return false;
     }
 
@@ -3149,16 +2309,30 @@ void MachineObject::set_online_state(bool on_off)
 bool MachineObject::is_info_ready(bool check_version) const
 {
     if (check_version && module_vers.empty())
+    {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": not ready, failed to check version";
         return false;
+    }
 
     std::chrono::system_clock::time_point curr_time = std::chrono::system_clock::now();
     auto diff = std::chrono::duration_cast<std::chrono::microseconds>(last_push_time - curr_time);
     if (m_full_msg_count > 0 && m_push_count > 0 && diff.count() < PUSHINFO_TIMEOUT) {
         return true;
     }
+
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+        << ": not ready, m_full_msg_count=" << m_full_msg_count
+        << ", m_push_count=" << m_push_count
+        << ", diff.count()=" << diff.count()
+        << ", dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
     return false;
 }
 
+
+bool MachineObject::is_security_control_ready() const
+{
+    return device_cert_installed;
+}
 
 std::vector<std::string> MachineObject::get_resolution_supported()
 {
@@ -3167,7 +2341,7 @@ std::vector<std::string> MachineObject::get_resolution_supported()
 
 std::vector<std::string> MachineObject::get_compatible_machine()
 {
-    return DeviceManager::get_compatible_machine(printer_type);
+    return DevPrinterConfigUtil::get_compatible_machine(printer_type);
 }
 
 bool MachineObject::is_camera_busy_off()
@@ -3177,19 +2351,19 @@ bool MachineObject::is_camera_busy_off()
     return false;
 }
 
-int MachineObject::publish_json(std::string json_str, int qos, int flag)
+int MachineObject::publish_json(const json& json_item, int qos, int flag)
 {
     int rtn = 0;
     if (is_lan_mode_printer()) {
-        rtn = local_publish_json(json_str, qos, flag);
+        rtn = local_publish_json(json_item.dump(), qos, flag);
     } else {
-        rtn = cloud_publish_json(json_str, qos, flag);
+        rtn = cloud_publish_json(json_item.dump(), qos, flag);
     }
 
     if (rtn == 0) {
-        BOOST_LOG_TRIVIAL(info) << "publish_json: " << json_str << " code: " << rtn;
+        BOOST_LOG_TRIVIAL(info) << "publish_json: " << BBLCrossTalk::Crosstalk_JsonLog(json_item) << " code: " << rtn;
     } else {
-        BOOST_LOG_TRIVIAL(error) << "publish_json: " << json_str << " code: " << rtn;
+        BOOST_LOG_TRIVIAL(error) << "publish_json: " << BBLCrossTalk::Crosstalk_JsonLog(json_item) << " code: " << rtn;
     }
 
     return rtn;
@@ -3199,7 +2373,7 @@ int MachineObject::cloud_publish_json(std::string json_str, int qos, int flag)
 {
     int result = -1;
     if (m_agent)
-        result = m_agent->send_message(dev_id, json_str, qos, flag);
+        result = m_agent->send_message(get_dev_id(), json_str, qos, flag);
 
     return result;
 }
@@ -3208,7 +2382,7 @@ int MachineObject::local_publish_json(std::string json_str, int qos, int flag)
 {
     int result = -1;
     if (m_agent) {
-        result = m_agent->send_message_to_printer(dev_id, json_str, qos, flag);
+        result = m_agent->send_message_to_printer(get_dev_id(), json_str, qos, flag);
     }
     return result;
 }
@@ -3246,6 +2420,9 @@ static ENUM enum_index_of(char const *key, char const **enum_names, int enum_cou
 
 int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_field_only)
 {
+    if (tunnel == "lan") last_lan_msg_time_ = std::chrono::system_clock::now();
+    if (tunnel == "cloud") last_cloud_msg_time_ = std::chrono::system_clock::now();
+
     parse_msg_count++;
     std::chrono::system_clock::time_point clock_start = std::chrono::system_clock::now();
     this->set_online_state(true);
@@ -3284,13 +2461,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                 if (j_pre["print"]["command"].get<std::string>() == "push_status") {
                     if (j_pre["print"].contains("msg")) {
                         if (j_pre["print"]["msg"].get<int>() == 0) {           //all message
-                            BOOST_LOG_TRIVIAL(trace) << "static: get push_all msg, dev_id=" << dev_id;
+                            BOOST_LOG_TRIVIAL(trace) << "static: get push_all msg, dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id());
                             m_push_count++;
                             m_full_msg_count++;
-
-                            if (tunnel == "cloud") {nt_cloud_full_msg_count++;}
-                            if (tunnel == "lan") {nt_local_full_msg_count++;}
-                            nt_condition_local_tunnel();
 
                             if (!printer_type.empty())
                                 print_json.load_compatible_settings(printer_type, "");
@@ -3316,14 +2489,35 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                     else {
                         if (!printer_type.empty()) {
-                            nt_local_full_msg_count++;
                             m_full_msg_count++;/* all message package is full at LAN mode*/
-                            nt_condition_local_tunnel();
                             print_json.load_compatible_settings(printer_type, "");
                         }
 
                         print_json.diff2all_base_reset(j_pre);
                     }
+
+                    if (j_pre["print"].contains("s_obj")){
+                        if(j_pre["print"]["s_obj"].is_array()){
+                            m_partskip_ids.clear();
+                            for(auto it=j_pre["print"]["s_obj"].begin(); it!=j_pre["print"]["s_obj"].end(); it++){
+                                m_partskip_ids.push_back(it.value().get<int>());
+                            }
+                        }
+                    }
+                }
+            }
+            if (j_pre["print"].contains("plate_idx")){ // && m_plate_index == -1
+                if (j_pre["print"]["plate_idx"].is_number())
+                {
+                    m_plate_index = j_pre["print"]["plate_idx"].get<int>();
+                }
+                else if (j_pre["print"]["plate_idx"].is_string())
+                {
+                    try
+                    {
+                        m_plate_index = std::stoi(j_pre["print"]["plate_idx"].get<std::string>());
+                    }
+                    catch (...) { BOOST_LOG_TRIVIAL(error) << "parse_json: failed to convert plate_idx to int"; }
                 }
             }
         }
@@ -3419,13 +2613,21 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
             message_delay.push_back(std::make_tuple(message_type, t_utc, delay));
         }
         else
+        {
             last_utc_time = last_update_time;
-
-        if (Slic3r::get_logging_level() < level_string_to_boost("trace")) {
-            BOOST_LOG_TRIVIAL(info) << "parse_json: dev_id=" << dev_id << ", origin playload=" << j_pre.dump(0);
-        } else {
-            BOOST_LOG_TRIVIAL(trace) << "parse_json: dev_id=" << dev_id << ", tunnel is=" << tunnel << ", merged playload=" << j.dump(0);
         }
+
+#if !BBL_RELEASE_TO_PUBLIC
+        BOOST_LOG_TRIVIAL(trace) << "parse_json: dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id()) << ", tunnel=" << tunnel << ", merged playload=" << BBLCrossTalk::Crosstalk_JsonLog(j);
+#else
+        if (Slic3r::get_logging_level() >= level_string_to_boost("trace")) {
+            BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id()) << ", origin playload=" << BBLCrossTalk::Crosstalk_JsonLog(j_pre);
+        } else {
+            if (j_pre.contains("print")) {
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": dev_id=" << BBLCrossTalk::Crosstalk_DevId(get_dev_id()) << ", print playload=" << BBLCrossTalk::Crosstalk_JsonLog(j_pre["print"]);
+            };
+        }
+#endif
 
         // Parse version info first, as if version arrive or change, 'print' need parse again with new compatible settings
         try {
@@ -3434,7 +2636,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     json j_module = j["info"]["module"];
                     clear_version_info();
                     for (auto it = j_module.begin(); it != j_module.end(); it++) {
-                        ModuleVersionInfo ver_info;
+                        DevFirmwareVersionInfo ver_info;
                         ver_info.name = (*it)["name"].get<std::string>();
                         if ((*it).contains("product_name"))
                             ver_info.product_name = wxString::FromUTF8((*it)["product_name"].get<string>());
@@ -3450,13 +2652,18 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                         if ((*it).contains("hw_ver"))
                             ver_info.hw_ver = (*it)["hw_ver"].get<std::string>();
                         if((*it).contains("flag"))
-                            ver_info.firmware_status= (*it)["flag"].get<int>();
+                            ver_info.firmware_flag= (*it)["flag"].get<int>();
 
                         store_version_info(ver_info);
+
+                        BOOST_LOG_TRIVIAL(info) << "get_version :product_name=" << ver_info.product_name
+                                                << ",sw_ver=" << ver_info.sw_ver
+                                                << ",sw_new_ver="<<ver_info.sw_new_ver;
+
                         if (ver_info.name == "ota") {
                             NetworkAgent* agent = GUI::wxGetApp().getAgent();
                             if (agent) {
-                                std::string dev_ota_str = "dev_ota_ver:" + this->dev_id;
+                                std::string dev_ota_str = "dev_ota_ver:" + this->get_dev_id();
                                 agent->track_update_property(dev_ota_str, ver_info.sw_ver);
                             }
                         }
@@ -3489,6 +2696,13 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
             }
         } catch (...) {}
 
+        try {
+            if (auto ptr = m_fila_system->GetAmsFirmwareSwitch().lock()) {
+                ptr->ParseFirmwareSwitch(j);
+            }
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(error) << "parse_json: failed to parse firmware switch info";
+        }
 
         if (j.contains("print")) {
             json jj = j["print"];
@@ -3506,7 +2720,12 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
             }
 
             if (!key_field_only) {
-                if (!DeviceManager::EnableMultiMachine && !is_support_agora) {
+                m_config->ParseConfig(jj);
+                m_status->ParseStatus(jj);
+                m_fan->ParseV2_0(jj);
+                m_fila_switch->ParseFilaSwitchInfo(jj);
+
+                if (!m_manager->IsMultiMachineEnabled() && !is_support_agora) {
                     if (jj.contains("support_tunnel_mqtt")) {
                         if (jj["support_tunnel_mqtt"].is_boolean()) {
                             is_support_tunnel_mqtt = jj["support_tunnel_mqtt"].get<bool>();
@@ -3534,115 +2753,14 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                 }
 
-                //supported function
-                if (jj.contains("support_chamber_temp_edit")) {
-                    if (jj["support_chamber_temp_edit"].is_boolean()) {
-                        is_support_chamber_edit = jj["support_chamber_temp_edit"].get<bool>();
-                    }
-
-                    const auto& support_champer_range = jj["support_chamber_temp_edit_range"];
-                    if (support_champer_range.is_array() && !support_champer_range.empty())
-                    {
-                        chamber_temp_edit_min = support_champer_range[0];
-                        chamber_temp_edit_max = support_champer_range[1];
-                    }
-
-                    if (jj.contains("support_chamber_temp_switch_heating"))
-                    {
-                        const auto& support_chamber_temp_switch_heating = jj["support_chamber_temp_switch_heating"];
-                        if (support_chamber_temp_switch_heating.is_number())
-                        {
-                            chamber_temp_switch_heat = support_chamber_temp_switch_heating.get<long>();
-                        }
-                    }
-                }
-
-                if (jj.contains("support_extrusion_cali")) {
-                    if (jj["support_extrusion_cali"].is_boolean()) {
-                        is_support_extrusion_cali = jj["support_extrusion_cali"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_first_layer_inspect")) {
-                    if (jj["support_first_layer_inspect"].is_boolean()) {
-                        is_support_first_layer_inspect = jj["support_first_layer_inspect"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_save_remote_print_file_to_storage")) {
-                    if (jj["support_save_remote_print_file_to_storage"].is_boolean()) {
-                        is_support_save_remote_print_file_to_storage = jj["support_save_remote_print_file_to_storage"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_ai_monitoring")) {
-                    if (jj["support_ai_monitoring"].is_boolean()) {
-                        is_support_ai_monitoring = jj["support_ai_monitoring"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_lidar_calibration")) {
-                    if (jj["support_lidar_calibration"].is_boolean()) {
-                        is_support_lidar_calibration = jj["support_lidar_calibration"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_nozzle_offset_calibration") && jj["support_nozzle_offset_calibration"].is_boolean())
-                {
-                    is_support_nozzle_offset_cali = jj["support_nozzle_offset_calibration"].get<bool>();
-                }
-
-                if (jj.contains("support_high_tempbed_calibration") && jj["support_high_tempbed_calibration"].is_boolean())
-                {
-                    is_support_high_tempbed_cali = jj["support_high_tempbed_calibration"].get<bool>();
-                }
-
-                if (jj.contains("support_build_plate_marker_detect")) {
-                    if (jj["support_build_plate_marker_detect"].is_boolean()) {
-                        is_support_build_plate_marker_detect = jj["support_build_plate_marker_detect"].get<bool>();
-                    }
-                }
-
-                if(jj.contains("support_build_plate_marker_detect_type") && jj["support_build_plate_marker_detect_type"].is_number()) {
-                    m_plate_maker_detect_type = (PlateMakerDectect)jj["support_build_plate_marker_detect_type"].get<int>();
-                }
-
                 if (jj.contains("support_flow_calibration") && jj["support_flow_calibration"].is_boolean())
                 {
                     is_support_pa_calibration = jj["support_flow_calibration"].get<bool>();
                 }
 
-                if (jj.contains("support_auto_flow_calibration") && jj["support_auto_flow_calibration"].is_boolean())
-                {
-                    is_support_auto_flow_calibration = jj["support_auto_flow_calibration"].get<bool>();
-                }
-
-                if (jj.contains("support_print_without_sd")) {
-                    if (jj["support_print_without_sd"].is_boolean()) {
-                        is_support_print_without_sd = jj["support_print_without_sd"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_print_all")) {
-                    if (jj["support_print_all"].is_boolean()) {
-                        is_support_print_all = jj["support_print_all"].get<bool>();
-                    }
-                }
                 if (jj.contains("support_send_to_sd")) {
                     if (jj["support_send_to_sd"].is_boolean()) {
                         is_support_send_to_sdcard = jj["support_send_to_sd"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_aux_fan")) {
-                    if (jj["support_aux_fan"].is_boolean()) {
-                        is_support_aux_fan = jj["support_aux_fan"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_chamber_fan")) {
-                    if (jj["support_chamber_fan"].is_boolean()) {
-                        is_support_chamber_fan = jj["support_chamber_fan"].get<bool>();
                     }
                 }
 
@@ -3655,6 +2773,10 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                 if (jj.contains("support_update_remain")) {
                     if (jj["support_update_remain"].is_boolean()) {
                         is_support_update_remain = jj["support_update_remain"].get<bool>();
+                        if (auto ptr = m_fila_system->GetAmsFirmwareSwitch().lock();
+                            ptr->GetCurrentFirmwareIdxRun() == DevAmsSystemFirmwareSwitch::IDX_AMS_AMS2_AMSHT) {
+                            is_support_update_remain = true;// special case, for the firmware, remain is supported
+                        }
                     }
                 }
 
@@ -3664,27 +2786,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                 }
 
-                if (jj.contains("support_auto_recovery_step_loss")) {
-                    if (jj["support_auto_recovery_step_loss"].is_boolean()) {
-                        is_support_auto_recovery_step_loss = jj["support_auto_recovery_step_loss"].get<bool>();
-                    }
-                }
-
                 if (jj.contains("support_ams_humidity")) {
                     if (jj["support_ams_humidity"].is_boolean()) {
                         is_support_ams_humidity = jj["support_ams_humidity"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_prompt_sound")) {
-                    if (jj["support_prompt_sound"].is_boolean()) {
-                        is_support_prompt_sound = jj["support_prompt_sound"].get<bool>();
-                    }
-                }
-
-                if (jj.contains("support_filament_tangle_detect")) {
-                    if (jj["support_filament_tangle_detect"].is_boolean()) {
-                        is_support_filament_tangle_detect = jj["support_filament_tangle_detect"].get<bool>();
                     }
                 }
 
@@ -3735,23 +2839,48 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                         bed_temperature_limit = jj["bed_temperature_limit"].get<int>();
                     }
                 }
+
+                if (jj.contains("support_refresh_nozzle")) {
+                    if (jj["support_refresh_nozzle"].is_boolean()) {
+                        is_support_refresh_nozzle = jj["support_refresh_nozzle"].get<bool>();
+                    }
+                }
+
+                if (jj.contains("err2") && jj["err2"].is_object()) {
+                    json err2 = jj["err2"];
+                    if (err2.contains("img_id") && err2["img_id"].is_string()) {
+                        m_print_error_img_id = err2["img_id"].get<std::string>();
+                    }
+                }
             }
 
-
             if (jj.contains("command")) {
+                m_nozzle_mapping_ptr->ParseAutoNozzleMapping(jj);
+
                 if (jj["command"].get<std::string>() == "ams_change_filament") {
                     if (jj.contains("errno")) {
                         if (jj["errno"].is_number()) {
-                            if (jj["errno"].get<int>() == -2) {
-                                wxString text = _L("The current chamber temperature or the target chamber temperature exceeds 45\u2103.In order to avoid extruder clogging,low temperature filament(PLA/PETG/TPU) is not allowed to be loaded.");
-                                GUI::wxGetApp().push_notification(this, text);
+                            if (jj.contains("soft_temp")) {
+                                int soft_temp = jj["soft_temp"].get<int>();
+                                if (jj["errno"].get<int>() == -2) {
+                                    wxString text = wxString::Format(_L("The chamber temperature is too high, which may cause the filament to soften. Please wait until the chamber temperature drops below %d\u2103. You may open the front door or enable fans to cool down."), soft_temp);
+                                    GUI::wxGetApp().push_notification(this, text);
+                                } else if (jj["errno"].get<int>() == -4) {
+                                    wxString text = wxString::Format(_L("AMS temperature is too high, which may cause the filament to soften. Please wait until the AMS temperature drops below %d\u2103."), soft_temp);
+                                    GUI::wxGetApp().push_notification(this, text);
+                                }
+                            } else {
+                                if (jj["errno"].get<int>() == -2) {
+                                    wxString text = _L("The current chamber temperature or the target chamber temperature exceeds 45\u2103.In order to avoid extruder clogging,low temperature filament(PLA/PETG/TPU) is not allowed to be loaded.");
+                                    GUI::wxGetApp().push_notification(this, text);
+                                }
                             }
                         }
                     }
                 }
 
                 if (jj["command"].get<std::string>() == "set_ctt") {
-                    if (m_agent && is_studio_cmd(sequence_id)) {
+                    if (m_agent && DevUtil::is_studio_cmd(sequence_id)) {
                         if (jj["errno"].is_number()) {
                             wxString text;
                             if (jj["errno"].get<int>() == -2) {
@@ -3770,6 +2899,18 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                         }
                     }
                 }
+
+                if (!key_field_only)
+                {
+                    // add DevUtil::is_cloud_cmd for cloud print error code
+                    if ((DevUtil::is_studio_cmd(sequence_id) || DevUtil::is_cloud_cmd(sequence_id)) && jj.contains("command") && jj.contains("err_code")) {
+                        if (jj["err_code"].is_number()) {
+                            json action_json = jj.contains("err_index") ? jj : json();/* proceed action*/
+                            add_command_error_code_dlg(jj["err_code"].get<int>(), action_json);
+                        }
+                    }
+                }
+
                 if (jj["command"].get<std::string>() == "push_status") {
                     m_push_count++;
                     last_push_time = last_update_time;
@@ -3810,25 +2951,15 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             print_error = jj["print_error"].get<int>();
                     }
 
-                    if (jj.contains("sdcard")) {
-                        if (jj["sdcard"].get<bool>())
-                            sdcard_state = MachineObject::SdcardState::HAS_SDCARD_NORMAL;
-                        else
-                            sdcard_state = MachineObject::SdcardState::NO_SDCARD;
-                    } else {
-                        sdcard_state = MachineObject::SdcardState::NO_SDCARD;
-                    }
+                     DevStorage::ParseV1_0(jj, m_storage);
 
                     if (!key_field_only) {
-                        if (jj.contains("home_flag")) {
-                            home_flag = jj["home_flag"].get<int>();
-                            parse_status(home_flag);
-                        }
+                        if (jj.contains("home_flag")) { parse_home_flag(jj["home_flag"].get<int>());}
 
                         /*the param is invalid in np for Yeshu*/
                         if (jj.contains("hw_switch_state")) {
                             hw_switch_state = jj["hw_switch_state"].get<int>();
-                            m_extder_data.extders[MAIN_NOZZLE_ID].ext_has_filament = hw_switch_state;
+                            m_extder_system->m_extders[MAIN_EXTRUDER_ID].m_ext_has_filament = hw_switch_state;
                         }
                         if (jj.contains("mc_print_line_number")) {
                             if (jj["mc_print_line_number"].is_string() && !jj["mc_print_line_number"].is_null())
@@ -3840,6 +2971,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             int flag3 = jj["flag3"].get<int>();
                             is_support_filament_setting_inprinting =  get_flag_bits(flag3, 3);
                             is_enable_ams_np =  get_flag_bits(flag3, 9);
+                            is_support_fila_change_abort = get_flag_bits(flag3, 13);
+                            is_support_ext_change_assist_old = get_flag_bits(flag3, 16);
+                            is_support_filament_32_colors = get_flag_bits(flag3, 17);
                         }
                     }
                     if (!key_field_only) {
@@ -3855,7 +2989,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                         if (tmp_dev_ip == 0)
                                             continue ;
                                         else {
-                                           set_dev_ip(convertToIp(tmp_dev_ip));
+                                           set_dev_ip(DevUtil::convertToIp(tmp_dev_ip));
                                         }
                                     } else {
                                         break;
@@ -3909,7 +3043,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                     if (jj.contains("job_id")) {
                         is_support_wait_sending_finish = true;
-                        this->job_id_ = JsonValParser::get_longlong_val(jj["job_id"]);
+                        this->job_id_ = DevJsonValParser::get_longlong_val(jj["job_id"]);
                     }
                     else {
                         is_support_wait_sending_finish = false;
@@ -3921,7 +3055,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 
                     if (!key_field_only) {
                         if (jj.contains("printer_type")) {
-                            printer_type = parse_printer_type(jj["printer_type"].get<std::string>());
+                            printer_type = _parse_printer_type(jj["printer_type"].get<std::string>());
                         }
 
                         if (jj.contains("layer_num")) {
@@ -4004,45 +3138,19 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 #pragma region status
                     if (!key_field_only) {
                         /* temperature */
-                        if (jj.contains("bed_temper")) {
-                            if (jj["bed_temper"].is_number()) {
-                                bed_temp = jj["bed_temper"].get<float>();
-                            }
-                        }
-                        if (jj.contains("bed_target_temper")) {
-                            if (jj["bed_target_temper"].is_number()) {
-                                bed_temp_target = jj["bed_target_temper"].get<float>();
-                            }
-                        }
+
+                        m_axis->ParseAxis(jj);
+                        DevBed::ParseV1_0(jj, m_bed);
+                        m_chamber->ParseChamber(jj);
+
                         if (jj.contains("frame_temper")) {
                             if (jj["frame_temper"].is_number()) {
                                 frame_temp = jj["frame_temper"].get<float>();
                             }
                         }
-                        if (jj.contains("nozzle_temper")) {
-                            if (jj["nozzle_temper"].is_number()) {
-                                if (m_extder_data.extders.size() == 1) {
-                                    m_extder_data.extders[MAIN_NOZZLE_ID].temp = jj["nozzle_temper"].get<float>();
-                                }
-                            }
-                        }
-                        if (jj.contains("nozzle_target_temper")) {
-                            if (jj["nozzle_target_temper"].is_number()) {
-                                if (m_extder_data.extders.size() == 1) {
-                                    m_extder_data.extders[MAIN_NOZZLE_ID].target_temp = jj["nozzle_target_temper"].get<float>();
-                                }
-                            }
-                        }
-                        if (jj.contains("chamber_temper")) {
-                            if (jj["chamber_temper"].is_number()) {
-                                chamber_temp = jj["chamber_temper"].get<float>();
-                            }
-                        }
-                        if (jj.contains("ctt")) {
-                            if (jj["ctt"].is_number()) {
-                                chamber_temp_target = jj["ctt"].get<float>();
-                            }
-                        }
+
+                        ExtderSystemParser::ParseV1_0(jj, m_extder_system);
+
                         /* signals */
                         if (jj.contains("link_th_state"))
                             link_th = jj["link_th_state"].get<std::string>();
@@ -4052,50 +3160,11 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             wifi_signal = jj["wifi_signal"].get<std::string>();
 
                         /* cooling */
-                        if (jj.contains("fan_gear")) {
-                            fan_gear = jj["fan_gear"].get<std::uint32_t>();
-                            big_fan2_speed = (int)((fan_gear & 0x00FF0000) >> 16);
-                            big_fan1_speed = (int)((fan_gear & 0x0000FF00) >> 8);
-                            cooling_fan_speed = (int)((fan_gear & 0x000000FF) >> 0);
-                        }
-                        else {
-                            if (jj.contains("cooling_fan_speed")) {
-                                cooling_fan_speed = stoi(jj["cooling_fan_speed"].get<std::string>());
-                                cooling_fan_speed = round(floor(cooling_fan_speed / float(1.5)) * float(25.5));
-                            }
-                            else {
-                                cooling_fan_speed = 0;
-                            }
-                            if (jj.contains("big_fan1_speed")) {
-                                big_fan1_speed = stoi(jj["big_fan1_speed"].get<std::string>());
-                                big_fan1_speed = round( floor(big_fan1_speed / float(1.5)) * float(25.5) );
-                            }
-                            else {
-                                big_fan1_speed = 0;
-                            }
-                            if (jj.contains("big_fan2_speed")) {
-                                big_fan2_speed = stoi(jj["big_fan2_speed"].get<std::string>());
-                                big_fan2_speed = round( floor(big_fan2_speed / float(1.5)) * float(25.5) );
-                            }
-                            else {
-                                big_fan2_speed = 0;
-                            }
-                        }
+                        m_fan->ParseV1_0(jj);
 
-                        if (jj.contains("heatbreak_fan_speed")) {
-                            heatbreak_fan_speed = stoi(jj["heatbreak_fan_speed"].get<std::string>());
-                        }
-
-                        /* parse speed */
                         try {
-                            if (jj.contains("spd_lvl")) {
-                                printing_speed_lvl = (PrintingSpeedLevel)jj["spd_lvl"].get<int>();
-			    }
                             if (jj.contains("spd_mag")) {
                                 printing_speed_mag = jj["spd_mag"].get<int>();
-                            }
-                            if (jj.contains("heatbreak_fan_speed")) {
-                                heatbreak_fan_speed = stoi(jj["heatbreak_fan_speed"].get<std::string>());
                             }
                         }
                         catch (...) {
@@ -4115,7 +3184,11 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             }
                         }
                         if (jj.contains("stg_cur")) {
-                            stage_curr = jj["stg_cur"].get<int>();
+                           stage_curr = jj["stg_cur"].get<int>();
+                        }
+
+                        if (jj.contains("stg_cd")) {
+                            stage_remaining_seconds = jj["stg_cd"].get<int>();
                         }
                     }
                     catch (...) {
@@ -4125,32 +3198,15 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     if (!key_field_only) {
                         /*get filam_bak*/
                         try {
-                            m_extder_data.extders[MAIN_NOZZLE_ID].filam_bak.clear();
+                            m_extder_system->m_extders[MAIN_EXTRUDER_ID].m_filam_bak.clear();
 
                             if (jj.contains("filam_bak")) {
-                                is_support_show_filament_backup = true;
                                 if (jj["filam_bak"].is_array()) {
                                     for (auto it = jj["filam_bak"].begin(); it != jj["filam_bak"].end(); it++) {
                                         const auto& filam_bak_val = it.value().get<int>();
-                                        m_extder_data.extders[MAIN_NOZZLE_ID].filam_bak.push_back(filam_bak_val);
+                                        m_extder_system->m_extders[MAIN_EXTRUDER_ID].m_filam_bak.push_back(filam_bak_val);
                                     }
                                 }
-                            }
-                            else {
-                                is_support_show_filament_backup = false;
-                            }
-                        }
-                        catch (...) {
-                            ;
-                        }
-
-                        /* get fimware type */
-                        try {
-                            if (jj.contains("mess_production_state")) {
-                                if (jj["mess_production_state"].get<std::string>() == "engineer")
-                                    firmware_type = PrinterFirmwareType::FIRMWARE_TYPE_ENGINEER;
-                                else if (jj["mess_production_state"].get<std::string>() == "product")
-                                    firmware_type = PrinterFirmwareType::FIRMWARE_TYPE_PRODUCTION;
                             }
                         }
                         catch (...) {
@@ -4159,24 +3215,12 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                     if (!key_field_only) {
                         try {
-                            if (jj.contains("lifecycle")) {
-                                if (jj["lifecycle"].get<std::string>() == "engineer")
-                                    lifecycle = PrinterFirmwareType::FIRMWARE_TYPE_ENGINEER;
-                                else if (jj["lifecycle"].get<std::string>() == "product")
-                                    lifecycle = PrinterFirmwareType::FIRMWARE_TYPE_PRODUCTION;
-                            }
-                        }
-                        catch (...) {
-                            ;
-                        }
-
-                        try {
                             if (jj.contains("lights_report") && jj["lights_report"].is_array()) {
                                 for (auto it = jj["lights_report"].begin(); it != jj["lights_report"].end(); it++) {
                                     if ((*it)["node"].get<std::string>().compare("chamber_light") == 0)
-                                        chamber_light = light_effect_parse((*it)["mode"].get<std::string>());
-                                    if ((*it)["node"].get<std::string>().compare("work_light") == 0)
-                                        work_light = light_effect_parse((*it)["mode"].get<std::string>());
+                                    {
+                                        m_lamp->SetChamberLight((*it)["mode"].get<std::string>());
+                                    }
                                 }
                             }
                         }
@@ -4186,152 +3230,29 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
 #pragma endregion
                     if (!key_field_only) {
-                        try {
-                            if (jj.contains("nozzle_diameter")) {
-                                if (nozzle_setting_hold_count > 0) {
-                                    nozzle_setting_hold_count--;
-                                } else {
-                                    float nozzle_diameter = 0.0f;
-                                    if (jj["nozzle_diameter"].is_number_float()) {
-                                        nozzle_diameter = jj["nozzle_diameter"].get<float>();
-                                    }
-                                    else if (jj["nozzle_diameter"].is_string()) {
-                                        nozzle_diameter = string_to_float(jj["nozzle_diameter"].get<std::string>());
-                                    }
 
-                                    if (nozzle_diameter == 0.0f) {m_extder_data.extders[MAIN_NOZZLE_ID].current_nozzle_diameter = 0.0f;}
-                                    else { m_extder_data.extders[MAIN_NOZZLE_ID].current_nozzle_diameter = round(nozzle_diameter * 10) / 10;}
-                                }
+                        if (jj.contains("nozzle_diameter") && jj.contains("nozzle_type"))
+                        {
+                            std::optional<int> flag_e3d;
+                            if (jj.contains("flag3")) {
+                                int flag3           = jj["flag3"].get<int>();
+                                flag_e3d            = std::make_optional(get_flag_bits(flag3, 10, 3));
+                                has_extra_flow_type = true;
                             }
-                        }
-                        catch(...) {
-                            ;
-                        }
 
-                        try {
-                            if (jj.contains("nozzle_type")) {
-
-                                if (nozzle_setting_hold_count > 0) {
-                                    nozzle_setting_hold_count--;
-                                }
-                                else {
-                                    if (jj["nozzle_type"].is_string()) {
-                                        auto nozzle_type = jj["nozzle_type"].get<std::string>();
-                                        if (nozzle_type.empty()) {
-                                            m_extder_data.extders[MAIN_NOZZLE_ID].current_nozzle_type = NozzleType::ntUndefine;
-                                        }
-                                        else {
-                                            m_extder_data.extders[MAIN_NOZZLE_ID].current_nozzle_type = NozzleTypeStrToEumn[nozzle_type];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        catch (...) {
-                            ;
+                            DevNozzleSystemParser::ParseV1_0(jj["nozzle_type"], jj["nozzle_diameter"], m_nozzle_system, flag_e3d);
                         }
                     }
 
 #pragma region upgrade
+                    m_upgrade->ParseUpgrade_V1_0(jj);
+
                     try {
                         if (jj.contains("upgrade_state")) {
-                            if (jj["upgrade_state"].contains("status"))
-                                upgrade_status = jj["upgrade_state"]["status"].get<std::string>();
-                            if (jj["upgrade_state"].contains("progress")) {
-                                upgrade_progress = jj["upgrade_state"]["progress"].get<std::string>();
-                            } if (jj["upgrade_state"].contains("new_version_state"))
-                                upgrade_new_version = jj["upgrade_state"]["new_version_state"].get<int>() == 1 ? true : false;
                             if (!check_enable_np(jj) && jj["upgrade_state"].contains("ams_new_version_number"))/* is not used in new np, by AP*/
                                 ams_new_version_number = jj["upgrade_state"]["ams_new_version_number"].get<std::string>();
-                            if (jj["upgrade_state"].contains("ota_new_version_number"))
-                                ota_new_version_number = jj["upgrade_state"]["ota_new_version_number"].get<std::string>();
                             if (jj["upgrade_state"].contains("ahb_new_version_number"))
                                 ahb_new_version_number = jj["upgrade_state"]["ahb_new_version_number"].get<std::string>();
-                            if (jj["upgrade_state"].contains("module"))
-                                upgrade_module = jj["upgrade_state"]["module"].get<std::string>();
-                            if (jj["upgrade_state"].contains("message"))
-                                upgrade_message = jj["upgrade_state"]["message"].get<std::string>();
-                            if (jj["upgrade_state"].contains("consistency_request"))
-                                upgrade_consistency_request = jj["upgrade_state"]["consistency_request"].get<bool>();
-                            if (jj["upgrade_state"].contains("force_upgrade"))
-                                upgrade_force_upgrade = jj["upgrade_state"]["force_upgrade"].get<bool>();
-                            if (jj["upgrade_state"].contains("err_code"))
-                                upgrade_err_code = jj["upgrade_state"]["err_code"].get<int>();
-                            if (jj["upgrade_state"].contains("dis_state")) {
-                                if (upgrade_display_state != jj["upgrade_state"]["dis_state"].get<int>()
-                                    && jj["upgrade_state"]["dis_state"].get<int>() == 3) {
-                                    GUI::wxGetApp().CallAfter([this] {
-                                        this->command_get_version();
-                                        });
-                                }
-                                if (upgrade_display_hold_count > 0)
-                                {
-                                    upgrade_display_hold_count--;
-                                }
-                                else
-                                {
-                                    upgrade_display_state = jj["upgrade_state"]["dis_state"].get<int>();
-                                    if ((upgrade_display_state == 1) && is_lan_mode_printer())
-                                    {
-                                        upgrade_display_state = (int) UpgradingDisplayState::UpgradingUnavaliable;
-                                    }
-                                }
-                            }
-                            else {
-                                if (upgrade_display_hold_count > 0)
-                                    upgrade_display_hold_count--;
-                                else {
-                                    //BBS compatibility with old version
-                                    if (upgrade_status == "DOWNLOADING"
-                                        || upgrade_status == "FLASHING"
-                                        || upgrade_status == "UPGRADE_REQUEST"
-                                        || upgrade_status == "PRE_FLASH_START"
-                                        || upgrade_status == "PRE_FLASH_SUCCESS") {
-                                        upgrade_display_state = (int)UpgradingDisplayState::UpgradingInProgress;
-                                    }
-                                    else if (upgrade_status == "UPGRADE_SUCCESS"
-                                        || upgrade_status == "DOWNLOAD_FAIL"
-                                        || upgrade_status == "FLASH_FAIL"
-                                        || upgrade_status == "PRE_FLASH_FAIL"
-                                        || upgrade_status == "UPGRADE_FAIL") {
-                                        upgrade_display_state = (int)UpgradingDisplayState::UpgradingFinished;
-                                    }
-                                    else {
-                                        if (upgrade_new_version) {
-                                            upgrade_display_state = (int)UpgradingDisplayState::UpgradingAvaliable;
-                                        }
-                                        else {
-                                            upgrade_display_state = (int)UpgradingDisplayState::UpgradingUnavaliable;
-                                        }
-                                    }
-                                }
-                            }
-                            // new ver list
-                            if (jj["upgrade_state"].contains("new_ver_list")) {
-                                m_new_ver_list_exist = true;
-                                new_ver_list.clear();
-                                for (auto ver_item = jj["upgrade_state"]["new_ver_list"].begin(); ver_item != jj["upgrade_state"]["new_ver_list"].end(); ver_item++) {
-                                    ModuleVersionInfo ver_info;
-                                    if (ver_item->contains("name"))
-                                        ver_info.name = (*ver_item)["name"].get<std::string>();
-                                    else
-                                        continue;
-
-                                    if (ver_item->contains("cur_ver"))
-                                        ver_info.sw_ver = (*ver_item)["cur_ver"].get<std::string>();
-                                    if (ver_item->contains("new_ver"))
-                                        ver_info.sw_new_ver = (*ver_item)["new_ver"].get<std::string>();
-
-                                    if (ver_info.name == "ota") {
-                                        ota_new_version_number = ver_info.sw_new_ver;
-                                    }
-
-                                    new_ver_list.insert(std::make_pair(ver_info.name, ver_info));
-                                }
-                            }
-                            else {
-                                new_ver_list.clear();
-                            }
                         }
                     }
                     catch (...) {
@@ -4414,72 +3335,12 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                         catch (...) {
                             ;
                         }
-
-                        try {
-                            if (jj.contains("xcam")) {
-                                if (time(nullptr) - xcam_ai_monitoring_hold_start > HOLD_TIME_3SEC) {
-                                    if (jj["xcam"].contains("printing_monitor")) {
-                                        // new protocol
-                                        xcam_ai_monitoring = jj["xcam"]["printing_monitor"].get<bool>();
-                                    } else {
-                                        // old version protocol
-                                        if (jj["xcam"].contains("spaghetti_detector")) {
-                                            xcam_ai_monitoring = jj["xcam"]["spaghetti_detector"].get<bool>();
-                                            if (jj["xcam"].contains("print_halt")) {
-                                                bool print_halt = jj["xcam"]["print_halt"].get<bool>();
-                                                if (print_halt) { xcam_ai_monitoring_sensitivity = "medium"; }
-                                            }
-                                        }
-                                    }
-                                    if (jj["xcam"].contains("halt_print_sensitivity")) {
-                                        xcam_ai_monitoring_sensitivity = jj["xcam"]["halt_print_sensitivity"].get<std::string>();
-                                    }
-                                }
-
-                                if (time(nullptr) - xcam_first_layer_hold_start > HOLD_TIME_3SEC) {
-                                    if (jj["xcam"].contains("first_layer_inspector")) {
-                                        xcam_first_layer_inspector = jj["xcam"]["first_layer_inspector"].get<bool>();
-                                    }
-                                }
-
-                                if (time(nullptr) - xcam_buildplate_marker_hold_start > HOLD_TIME_3SEC) {
-                                    if (jj["xcam"].contains("buildplate_marker_detector")) {
-                                        xcam_buildplate_marker_detector = jj["xcam"]["buildplate_marker_detector"].get<bool>();
-                                        is_support_build_plate_marker_detect = true;
-                                    } else {
-                                        is_support_build_plate_marker_detect = false;
-                                    }
-                                }
-                            }
-                        }
-                        catch (...) {
-                            ;
-                        }
                     }
 #pragma endregion
 
 #pragma region hms
-                    if (!key_field_only) {
-                        // parse hms msg
-                        try {
-                            hms_list.clear();
-                            if (jj.contains("hms")) {
-                                if (jj["hms"].is_array()) {
-                                    for (auto it = jj["hms"].begin(); it != jj["hms"].end(); it++) {
-                                        HMSItem item;
-                                        if ((*it).contains("attr") && (*it).contains("code")) {
-                                            unsigned attr = (*it)["attr"].get<unsigned>();
-                                            unsigned code = (*it)["code"].get<unsigned>();
-                                            item.parse_hms_info(attr, code);
-                                        }
-                                        hms_list.push_back(item);
-                                    }
-                                }
-                            }
-                        }
-                        catch (...) {
-                            ;
-                        }
+                    if (!key_field_only && jj.contains("hms")) {
+                        m_hms_system->ParseHMSItems(jj["hms"]);
                     }
 #pragma endregion
 
@@ -4491,14 +3352,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             int ams_status = jj["ams_status"].get<int>();
                             this->_parse_ams_status(ams_status);
                         }
-                        std::string str_j = jj.dump();
-                        if (jj.contains("cali_version")) {
-                            cali_version = jj["cali_version"].get<int>();
-                        }
-                        else {
-                            cali_version = -1;
-                        }
-                        std::string str = jj.dump();
+                        DevCalib::ParseCalibVersion(jj, m_calib);
                     }
                     catch (...) {
                         ;
@@ -4506,391 +3360,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     update_printer_preset_name();
                     update_filament_list();
                     if (jj.contains("ams")) {
-                        if (jj["ams"].contains("ams")) {
-                            long int last_ams_exist_bits = ams_exist_bits;
-                            long int last_tray_exist_bits = tray_exist_bits;
-                            long int last_is_bbl_bits = tray_is_bbl_bits;
-                            long int last_read_done_bits = tray_read_done_bits;
-                            long int last_ams_version = ams_version;
-                            if (jj["ams"].contains("ams_exist_bits")) {
-                                ams_exist_bits = stol(jj["ams"]["ams_exist_bits"].get<std::string>(), nullptr, 16);
-                            }
-
-                            if (jj["ams"].contains("tray_exist_bits")) {
-                                tray_exist_bits = stol(jj["ams"]["tray_exist_bits"].get<std::string>(), nullptr, 16);
-                            }
-
-                            if (jj["ams"].contains("cali_id"))
-                            {
-                                ams_cali_id = jj["ams"]["cali_id"].get<int>();
-                            }
-
-                            if (jj["ams"].contains("cali_stat"))
-                            {
-                                ams_cali_stat = jj["ams"]["cali_stat"].get<int>();
-                            }
-
-                            if (!key_field_only) {
-                                if (jj["ams"].contains("tray_read_done_bits")) {
-                                    tray_read_done_bits = stol(jj["ams"]["tray_read_done_bits"].get<std::string>(), nullptr, 16);
-                                }
-                                if (jj["ams"].contains("tray_reading_bits")) {
-                                    tray_reading_bits = stol(jj["ams"]["tray_reading_bits"].get<std::string>(), nullptr, 16);
-                                }
-                                if (jj["ams"].contains("tray_is_bbl_bits")) {
-                                    tray_is_bbl_bits = stol(jj["ams"]["tray_is_bbl_bits"].get<std::string>(), nullptr, 16);
-                                }
-                                if (jj["ams"].contains("version")) {
-                                    if (jj["ams"]["version"].is_number())
-                                        ams_version = jj["ams"]["version"].get<int>();
-                                }
-                                if (jj["ams"].contains("tray_tar")) {
-                                    m_tray_tar = jj["ams"]["tray_tar"].get<std::string>();
-                                }
-                                if (jj["ams"].contains("tray_now")) {
-                                    _parse_tray_now(jj["ams"]["tray_now"].get<std::string>());
-                                }
-                                if (jj["ams"].contains("ams_rfid_status"))
-                                    ams_rfid_status = jj["ams"]["ams_rfid_status"].get<int>();
-
-                                if (jj["ams"].contains("insert_flag") || jj["ams"].contains("power_on_flag")
-                                    || jj["ams"].contains("calibrate_remain_flag")) {
-                                    if (time(nullptr) - ams_user_setting_start > HOLD_TIME_3SEC)
-                                    {
-                                        if (jj["ams"].contains("insert_flag")) {
-                                            ams_insert_flag = jj["ams"]["insert_flag"].get<bool>();
-                                        }
-                                        if (jj["ams"].contains("power_on_flag")) {
-                                            ams_power_on_flag = jj["ams"]["power_on_flag"].get<bool>();
-                                        }
-                                        if (jj["ams"].contains("calibrate_remain_flag")) {
-                                            ams_calibrate_remain_flag = jj["ams"]["calibrate_remain_flag"].get<bool>();
-                                        }
-                                    }
-                                }
-                                if (ams_exist_bits != last_ams_exist_bits
-                                    || last_tray_exist_bits != last_tray_exist_bits
-                                    || tray_is_bbl_bits != last_is_bbl_bits
-                                    || tray_read_done_bits != last_read_done_bits
-                                    || last_ams_version != ams_version) {
-                                    is_ams_need_update = true;
-                                }
-                                else {
-                                    is_ams_need_update = false;
-                                }
-
-                                json j_ams = jj["ams"]["ams"];
-                                std::set<std::string> ams_id_set;
-
-                                for (auto it = amsList.begin(); it != amsList.end(); it++) {
-                                    ams_id_set.insert(it->first);
-                                }
-
-                                for (auto it = j_ams.begin(); it != j_ams.end(); it++) {
-                                    if (!it->contains("id")) continue;
-                                    std::string ams_id = (*it)["id"].get<std::string>();
-
-                                    int nozzle_id = MAIN_NOZZLE_ID; // Default nozzle id
-                                    int type_id = 1;   // 0:dummy 1:ams 2:ams-lite 3:n3f 4:n3s
-
-                                    /*ams info*/
-                                    std::string info;
-                                    if (it->contains("info")) {
-                                        info = (*it)["info"].get<std::string>();
-                                        type_id = get_flag_bits(info, 0, 4);
-                                        nozzle_id = get_flag_bits(info, 8, 4);
-                                    }
-
-                                    /*AMS without initialization*/
-                                    if (nozzle_id == 0xE) {
-                                        ams_id_set.erase(ams_id);
-                                        amsList.erase(ams_id);
-                                        continue;
-                                    }
-
-                                    ams_id_set.erase(ams_id);
-                                    Ams* curr_ams = nullptr;
-                                    auto ams_it = amsList.find(ams_id);
-                                    if (ams_it == amsList.end()) {
-                                        Ams* new_ams    = new Ams(ams_id, nozzle_id, type_id);
-                                        new_ams->info   = info;
-                                        amsList.insert(std::make_pair(ams_id, new_ams));
-                                        // new ams added event
-                                        curr_ams = new_ams;
-                                    } else {
-
-                                        if (nozzle_id != ams_it->second->nozzle) {
-                                            ams_it->second->nozzle = nozzle_id;
-                                        }
-
-                                        curr_ams = ams_it->second;
-                                    }
-                                    if (!curr_ams) continue;
-
-                                    /*set ams type flag*/
-                                    curr_ams->type = type_id;
-
-
-                                    /*set ams exist flag*/
-                                    try {
-                                        if (!ams_id.empty()) {
-                                            int ams_id_int = atoi(ams_id.c_str());
-
-                                            if (type_id < 4) {
-                                                curr_ams->is_exists = (ams_exist_bits & (1 << ams_id_int)) != 0 ? true : false;
-                                            } else {
-                                                curr_ams->is_exists = get_flag_bits(ams_exist_bits, 4 + (ams_id_int - 128));
-                                            }
-                                        }
-                                    } catch (...) {
-                                        ;
-                                    }
-
-                                    if (it->contains("dry_time") && (*it)["dry_time"].is_number())
-                                    {
-                                        curr_ams->left_dry_time = (*it)["dry_time"].get<int>();
-                                    }
-
-                                    if (it->contains("humidity")) {
-                                        std::string humidity = (*it)["humidity"].get<std::string>();
-
-                                        try {
-                                            curr_ams->humidity = atoi(humidity.c_str());
-                                        }
-                                        catch (...) {
-                                            ;
-                                        }
-                                    }
-
-                                    if (it->contains("humidity_raw"))
-                                    {
-                                        std::string humidity_raw = (*it)["humidity_raw"].get<std::string>();
-
-                                        try {
-                                            curr_ams->humidity_raw = atoi(humidity_raw.c_str());
-                                        } catch (...) {
-                                            ;
-                                        }
-
-                                        if (curr_ams->humidity_raw != -1)
-                                        {
-                                            if (curr_ams->humidity_raw < 20)
-                                            {
-                                                curr_ams->humidity = 5;
-                                            }
-                                            else if (curr_ams->humidity_raw < 40)
-                                            {
-                                                curr_ams->humidity = 4;
-                                            }
-                                            else if (curr_ams->humidity_raw < 60)
-                                            {
-                                                curr_ams->humidity = 3;
-                                            }
-                                            else if (curr_ams->humidity_raw < 80)
-                                            {
-                                                curr_ams->humidity = 2;
-                                            }
-                                            else
-                                            {
-                                                curr_ams->humidity = 1;
-                                            }
-                                        }
-                                    }
-
-
-                                    if (it->contains("temp"))
-                                    {
-                                        std::string temp = (*it)["temp"].get<std::string>();
-                                        try
-                                        {
-                                            curr_ams->current_temperature = string_to_float(temp);
-                                        }
-                                        catch (...)
-                                        {
-                                            curr_ams->current_temperature = INVALID_AMS_TEMPERATURE;
-                                        }
-                                    }
-
-                                    if (it->contains("tray")) {
-                                        std::set<std::string> tray_id_set;
-                                        for (auto it = curr_ams->trayList.begin(); it != curr_ams->trayList.end(); it++) {
-                                            tray_id_set.insert(it->first);
-                                        }
-                                        for (auto tray_it = (*it)["tray"].begin(); tray_it != (*it)["tray"].end(); tray_it++) {
-                                            if (!tray_it->contains("id")) continue;
-                                            std::string tray_id = (*tray_it)["id"].get<std::string>();
-                                            tray_id_set.erase(tray_id);
-                                            // compare tray_list
-                                            AmsTray* curr_tray = nullptr;
-                                            auto tray_iter = curr_ams->trayList.find(tray_id);
-                                            if (tray_iter == curr_ams->trayList.end()) {
-                                                AmsTray* new_tray = new AmsTray(tray_id);
-                                                curr_ams->trayList.insert(std::make_pair(tray_id, new_tray));
-                                                curr_tray = new_tray;
-                                            }
-                                            else {
-                                                curr_tray = tray_iter->second;
-                                            }
-                                            if (!curr_tray) continue;
-
-                                            if (curr_tray->hold_count > 0) {
-                                                curr_tray->hold_count--;
-                                                continue;
-                                            }
-
-                                            curr_tray->id = (*tray_it)["id"].get<std::string>();
-                                            if (tray_it->contains("tag_uid"))
-                                                curr_tray->tag_uid          = (*tray_it)["tag_uid"].get<std::string>();
-                                            else
-                                                curr_tray->tag_uid = "0";
-                                            if (tray_it->contains("tray_info_idx") && tray_it->contains("tray_type")) {
-                                                curr_tray->setting_id       = (*tray_it)["tray_info_idx"].get<std::string>();
-                                                //std::string type            = (*tray_it)["tray_type"].get<std::string>();
-                                                std::string type = setting_id_to_type(curr_tray->setting_id, (*tray_it)["tray_type"].get<std::string>());
-                                                if (curr_tray->setting_id == "GFS00") {
-                                                    curr_tray->type = "PLA-S";
-                                                }
-                                                else if (curr_tray->setting_id == "GFS01") {
-                                                    curr_tray->type = "PA-S";
-                                                } else {
-                                                    curr_tray->type = type;
-                                                }
-                                            } else {
-                                                curr_tray->setting_id = "";
-                                                curr_tray->type       = "";
-                                            }
-                                            if (tray_it->contains("tray_sub_brands"))
-                                                curr_tray->sub_brands       = (*tray_it)["tray_sub_brands"].get<std::string>();
-                                            else
-                                                curr_tray->sub_brands = "";
-                                            if (tray_it->contains("tray_weight"))
-                                                curr_tray->weight           = (*tray_it)["tray_weight"].get<std::string>();
-                                            else
-                                                curr_tray->weight = "";
-                                            if (tray_it->contains("tray_diameter"))
-                                                curr_tray->diameter         = (*tray_it)["tray_diameter"].get<std::string>();
-                                            else
-                                                curr_tray->diameter = "";
-                                            if (tray_it->contains("tray_temp"))
-                                                curr_tray->temp             = (*tray_it)["tray_temp"].get<std::string>();
-                                            else
-                                                curr_tray->temp = "";
-                                            if (tray_it->contains("tray_time"))
-                                                curr_tray->time             = (*tray_it)["tray_time"].get<std::string>();
-                                            else
-                                                curr_tray->time = "";
-                                            if (tray_it->contains("bed_temp_type"))
-                                                curr_tray->bed_temp_type    = (*tray_it)["bed_temp_type"].get<std::string>();
-                                            else
-                                                curr_tray->bed_temp_type = "";
-                                            if (tray_it->contains("bed_temp"))
-                                                curr_tray->bed_temp         = (*tray_it)["bed_temp"].get<std::string>();
-                                            else
-                                                curr_tray->bed_temp = "";
-                                            if (tray_it->contains("tray_color")) {
-                                                auto color = (*tray_it)["tray_color"].get<std::string>();
-                                                curr_tray->update_color_from_str(color);
-                                            } else {
-                                                curr_tray->color = "";
-                                            }
-                                            if (tray_it->contains("nozzle_temp_max")) {
-                                                curr_tray->nozzle_temp_max = (*tray_it)["nozzle_temp_max"].get<std::string>();
-                                            }
-                                            else
-                                                curr_tray->nozzle_temp_max = "";
-                                            if (tray_it->contains("nozzle_temp_min"))
-                                                curr_tray->nozzle_temp_min = (*tray_it)["nozzle_temp_min"].get<std::string>();
-                                            else
-                                                curr_tray->nozzle_temp_min = "";
-                                            if (tray_it->contains("xcam_info"))
-                                                curr_tray->xcam_info = (*tray_it)["xcam_info"].get<std::string>();
-                                            else
-                                                curr_tray->xcam_info = "";
-                                            if (tray_it->contains("tray_uuid"))
-                                                curr_tray->uuid = (*tray_it)["tray_uuid"].get<std::string>();
-                                            else
-                                                curr_tray->uuid = "0";
-
-                                            if (tray_it->contains("ctype"))
-                                                curr_tray->ctype = (*tray_it)["ctype"].get<int>();
-                                            else
-                                                curr_tray->ctype = 0;
-                                            curr_tray->cols.clear();
-                                            if (tray_it->contains("cols")) {
-                                                if ((*tray_it)["cols"].is_array()) {
-                                                    for (auto it = (*tray_it)["cols"].begin(); it != (*tray_it)["cols"].end(); it++) {
-                                                       curr_tray->cols.push_back(it.value().get<std::string>());
-                                                    }
-                                                }
-                                            }
-
-                                            if (tray_it->contains("remain")) {
-                                                curr_tray->remain = (*tray_it)["remain"].get<int>();
-                                            } else {
-                                                curr_tray->remain = -1;
-                                            }
-                                            int ams_id_int = 0;
-                                            int tray_id_int = 0;
-                                            try {
-                                                if (!ams_id.empty() && !curr_tray->id.empty()) {
-                                                    ams_id_int = atoi(ams_id.c_str());
-                                                    tray_id_int = atoi(curr_tray->id.c_str());
-
-                                                    if (type_id < 4) {
-                                                        curr_tray->is_exists = (tray_exist_bits & (1 << (ams_id_int * 4 + tray_id_int))) != 0 ? true : false;
-                                                    }
-                                                    else {
-                                                        curr_tray->is_exists = get_flag_bits(tray_exist_bits, 16 + (ams_id_int - 128));
-                                                    }
-
-                                                }
-                                            }
-                                            catch (...) {
-                                            }
-                                            if (tray_it->contains("setting_id")) {
-                                                curr_tray->filament_setting_id = (*tray_it)["setting_id"].get<std::string>();
-                                            }
-                                            auto curr_time = std::chrono::system_clock::now();
-                                            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - extrusion_cali_set_hold_start);
-                                            if (diff.count() > HOLD_TIMEOUT || diff.count() < 0
-                                                || ams_id_int != (extrusion_cali_set_tray_id / 4)
-                                                || tray_id_int != (extrusion_cali_set_tray_id % 4)) {
-                                                if (tray_it->contains("k")) {
-                                                    curr_tray->k = (*tray_it)["k"].get<float>();
-                                                }
-                                                if (tray_it->contains("n")) {
-                                                    curr_tray->n = (*tray_it)["n"].get<float>();
-                                                }
-                                            }
-
-                                            std::string temp = tray_it->dump();
-
-                                            if (tray_it->contains("cali_idx")) {
-                                                curr_tray->cali_idx = (*tray_it)["cali_idx"].get<int>();
-                                            }
-                                        }
-                                        // remove not in trayList
-                                        for (auto tray_it = tray_id_set.begin(); tray_it != tray_id_set.end(); tray_it++) {
-                                            std::string tray_id = *tray_it;
-                                            auto tray = curr_ams->trayList.find(tray_id);
-                                            if (tray != curr_ams->trayList.end()) {
-                                                curr_ams->trayList.erase(tray_id);
-                                                BOOST_LOG_TRIVIAL(trace) << "parse_json: remove ams_id=" << ams_id << ", tray_id=" << tray_id;
-                                            }
-                                        }
-                                    }
-                                }
-                                // remove not in amsList
-                                for (auto it = ams_id_set.begin(); it != ams_id_set.end(); it++) {
-                                    std::string ams_id = *it;
-                                    auto ams = amsList.find(ams_id);
-                                    if (ams != amsList.end()) {
-                                        BOOST_LOG_TRIVIAL(trace) << "parse_json: remove ams_id=" << ams_id;
-                                        amsList.erase(ams_id);
-                                    }
-                                }
-                            }
-                        }
+                        DevFilaSystemParser::ParseV1_0(jj, this, m_fila_system.get(), key_field_only);
                     }
 
                     /* vitrual tray*/
@@ -4904,22 +3374,18 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                     if (vslot.id == std::to_string(VIRTUAL_TRAY_MAIN_ID)) {
                                         auto it = std::next(vt_slot.begin(), 0);
                                         if (it != vt_slot.end()) {
-                                            is_ams_need_update |= vt_slot[0] != vslot;
                                             vt_slot[0] = vslot;
                                         }
                                         else {
-                                            is_ams_need_update = true;
                                             vt_slot.push_back(vslot);
                                         }
                                     }
                                     else if (vslot.id == std::to_string(VIRTUAL_TRAY_DEPUTY_ID)) {
                                         auto it = std::next(vt_slot.begin(), 1);
                                         if (it != vt_slot.end()) {
-                                            is_ams_need_update |= vt_slot[1] != vslot;
                                             vt_slot[1] = vslot;
                                         }
                                         else {
-                                            is_ams_need_update = true;
                                             vt_slot.push_back(vslot);
                                         }
                                     }
@@ -4933,17 +3399,14 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 
                                 auto it = std::next(vt_slot.begin(), 0);
                                 if (it != vt_slot.end()) {
-                                    is_ams_need_update |= vt_slot[0] != main_slot;
                                     vt_slot[0] = main_slot;
                                 }
                                 else {
-                                    is_ams_need_update = true;
                                     vt_slot.push_back(main_slot);
                                 }
                             }
                             else {
                                 ams_support_virtual_tray = false;
-                                is_support_extrusion_cali = false;
                             }
                         }
                         catch (...) {
@@ -4957,52 +3420,43 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     } catch (...) {}
 #pragma endregion
                 } else if (jj["command"].get<std::string>() == "gcode_line") {
-                    //ack of gcode_line
-                    BOOST_LOG_TRIVIAL(debug) << "parse_json, ack of gcode_line = " << j.dump(4);
-                    if (m_agent && is_studio_cmd(sequence_id)) {
+                    if (m_agent && DevUtil::is_studio_cmd(sequence_id)) {
                         json t;
-                        t["dev_id"] = this->dev_id;
+                        //t["dev_id"] = this->get_dev_id();
+                        t["dev_id"] = "";
                         t["signal"] = this->wifi_signal;
                         t["gcode"] = j.dump();
                         m_agent->track_event("ack_cmd_gcode_line", t.dump());
                     }
                 } else if (jj["command"].get<std::string>() == "project_prepare") {
-                    //ack of project file
-                    BOOST_LOG_TRIVIAL(info) << "parse_json, ack of project_prepare = " << j.dump(4);
                     if (m_agent) {
                         if (jj.contains("job_id")) {
-                            this->job_id_ = JsonValParser::get_longlong_val(jj["job_id"]);
+                            this->job_id_ = DevJsonValParser::get_longlong_val(jj["job_id"]);
                         }
                     }
 
                 } else if (jj["command"].get<std::string>() == "project_file") {
-                    //ack of project file
-                    BOOST_LOG_TRIVIAL(debug) << "parse_json, ack of project_file = " << j.dump(4);
                     if (m_agent) {
                         json t;
-                        t["dev_id"] = this->dev_id;
+                        //t["dev_id"] = this->get_dev_id();
+                        t["dev_id"] = "";
                         t["signal"] = this->wifi_signal;
                         m_agent->track_event("ack_cmd_project_file", t.dump());
                     }
                     std::string result;
                     if (jj.contains("result")) {
                         result = jj["result"].get<std::string>();
-                        if (result == "FAIL") {
+                        boost::to_lower(result);
+                        if (result == "fail" ) {
                             wxString text = _L("Failed to start printing job");
                             GUI::wxGetApp().push_notification(this, text);
-                        }
-                    }
-                } else if (jj["command"].get<std::string>() == "ams_filament_setting" && !key_field_only) {
-                    if (jj.contains("result") && jj.contains("reason")) {
-                        if (jj["result"].get<std::string>() == "fail") {
-                            if (jj.contains("err_code")) {
-                                auto err_code = jj["err_code"].get<int>();
-                                print_error   = err_code;
+
+                            if(this->calib_send_status == CalibSendStatus::SENDING) {
+                                this->calib_send_status = CalibSendStatus::FAILED;
                             }
                         }
                     }
-
-
+                } else if (jj["command"].get<std::string>() == "ams_filament_setting" && !key_field_only) {
                     // BBS trigger ams UI update
                     ams_version = -1;
 
@@ -5019,15 +3473,15 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             vt_slot[0].color = jj["tray_color"].get<std::string>();
                             vt_slot[0].setting_id = jj["tray_info_idx"].get<std::string>();
                             //vt_tray.type = jj["tray_type"].get<std::string>();
-                            vt_slot[0].type = setting_id_to_type(vt_slot[0].setting_id, jj["tray_type"].get<std::string>());
+                            vt_slot[0].m_fila_type = setting_id_to_type(vt_slot[0].setting_id, jj["tray_type"].get<std::string>());
                             // delay update
                             vt_slot[0].set_hold_count();
                         } else {
-                            auto ams_it = amsList.find(std::to_string(ams_id));
-                            if (ams_it != amsList.end()) {
+                            auto ams = m_fila_system->GetAmsById(std::to_string(ams_id));
+                            if (ams) {
                                 tray_id = jj["tray_id"].get<int>();
-                                auto tray_it = ams_it->second->trayList.find(std::to_string(tray_id));
-                                if (tray_it != ams_it->second->trayList.end()) {
+                                auto tray_it = ams->GetTrays().find(std::to_string(tray_id));
+                                if (tray_it != ams->GetTrays().end()) {
                                     BOOST_LOG_TRIVIAL(trace) << "ams_filament_setting, parse tray info";
                                     tray_it->second->nozzle_temp_max = std::to_string(jj["nozzle_temp_max"].get<int>());
                                     tray_it->second->nozzle_temp_min = std::to_string(jj["nozzle_temp_min"].get<int>());
@@ -5044,7 +3498,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                     }*/
 
                                     tray_it->second->setting_id = jj["tray_info_idx"].get<std::string>();
-                                    tray_it->second->type = setting_id_to_type(tray_it->second->setting_id, jj["tray_type"].get<std::string>());
+                                    tray_it->second->m_fila_type = setting_id_to_type(tray_it->second->setting_id, jj["tray_type"].get<std::string>());
                                     // delay update
                                     tray_it->second->set_hold_count();
                                 } else {
@@ -5055,410 +3509,11 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             }
                         }
                     }
-                } else if (jj["command"].get<std::string>() == "xcam_control_set" && !key_field_only) {
-                    if (jj.contains("module_name")) {
-                        if (jj.contains("enable") || jj.contains("control")) {
-                            bool enable = false;
-                            if (jj.contains("enable"))
-                                enable = jj["enable"].get<bool>();
-                            else if (jj.contains("control"))
-                                enable = jj["control"].get<bool>();
-                            else {
-                                ;
-                            }
-
-                            if (jj["module_name"].get<std::string>() == "first_layer_inspector") {
-                                if (time(nullptr) - xcam_first_layer_hold_start > HOLD_TIME_3SEC) {
-                                    xcam_first_layer_inspector = enable;
-                                }
-                            }
-                            else if (jj["module_name"].get<std::string>() == "buildplate_marker_detector") {
-                                if (time(nullptr) - xcam_buildplate_marker_hold_start > HOLD_TIME_3SEC) {
-                                    xcam_buildplate_marker_detector = enable;
-                                }
-                            }
-                            else if (jj["module_name"].get<std::string>() == "printing_monitor") {
-                                if (time(nullptr) - xcam_ai_monitoring_hold_start > HOLD_TIME_3SEC) {
-                                    xcam_ai_monitoring = enable;
-                                    if (jj.contains("halt_print_sensitivity")) {
-                                        xcam_ai_monitoring_sensitivity = jj["halt_print_sensitivity"].get<std::string>();
-                                    }
-                                }
-                            }
-                            else if (jj["module_name"].get<std::string>() == "spaghetti_detector") {
-                                if (time(nullptr) - xcam_ai_monitoring_hold_start > HOLD_TIME_3SEC) {
-                                    // old protocol
-                                    xcam_ai_monitoring = enable;
-                                    if (jj.contains("print_halt")) {
-                                        if (jj["print_halt"].get<bool>()) {
-                                            xcam_ai_monitoring_sensitivity = "medium";
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if(jj["command"].get<std::string>() == "print_option") {
-                     try {
-                          if (jj.contains("option")) {
-                              if (jj["option"].is_number()) {
-                                  int option = jj["option"].get<int>();
-                                  _parse_print_option_ack(option);
-                              }
-                          }
-
-                          if (time(nullptr) - xcam_auto_recovery_hold_start > HOLD_TIME_3SEC) {
-                              if (jj.contains("auto_recovery")) {
-                                  xcam_auto_recovery_step_loss = jj["auto_recovery"].get<bool>();
-                              }
-                          }
-                     }
-                     catch(...) {
-                     }
-                } else if (jj["command"].get<std::string>() == "extrusion_cali" || jj["command"].get<std::string>() == "flowrate_cali") {
-                    if (jj.contains("result")) {
-                        if (jj["result"].get<std::string>() == "success") {
-                            ;
-                        }
-                        else if (jj["result"].get<std::string>() == "fail") {
-                            std::string cali_mode = jj["command"].get<std::string>();
-                            std::string reason = jj["reason"].get<std::string>();
-                            wxString info = "";
-                            if (reason == "invalid nozzle_diameter" || reason == "nozzle_diameter is not supported") {
-                                info = _L("This calibration does not support the currently selected nozzle diameter");
-                            }
-                            else if (reason == "invalid handle_flowrate_cali param") {
-                                info = _L("Current flowrate cali param is invalid");
-                            }
-                            else if (reason == "nozzle_diameter is not matched") {
-                                info = _L("Selected diameter and machine diameter do not match");
-                            }
-                            else if (reason == "generate auto filament cali gcode failure") {
-                                info = _L("Failed to generate cali gcode");
-                            }
-                            else {
-                                info = reason;
-                            }
-                            GUI::wxGetApp().push_notification(this, info, _L("Calibration error"), UserNotificationStyle::UNS_WARNING_CONFIRM);
-                            BOOST_LOG_TRIVIAL(info) << cali_mode << " result fail, reason = " << reason;
-                        }
-                    }
-                } else if (jj["command"].get<std::string>() == "extrusion_cali_set") {
-                    if (jj.contains("result") && jj.contains("reason")) {
-                        if (jj["result"].get<std::string>() == "fail") {
-                            if (jj.contains("err_code")) {
-                                auto err_code = jj["err_code"].get<int>();
-                                print_error   = err_code;
-                            }
-                        }
-                    }
-#ifdef CALI_DEBUG
-                    std::string str = jj.dump();
-                    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_set: " << str;
-#endif
-                    int ams_id = -1;
-                    int tray_id = -1;
-                    int curr_tray_id = -1;
-                    if (jj.contains("tray_id")) {
-                        try {
-                            curr_tray_id = jj["tray_id"].get<int>();
-                            if (curr_tray_id == VIRTUAL_TRAY_MAIN_ID)
-                                tray_id = curr_tray_id;
-                            else if (curr_tray_id >= 0 && curr_tray_id < 16){
-                                ams_id = curr_tray_id / 4;
-                                tray_id = curr_tray_id % 4;
-                            } else {
-                                BOOST_LOG_TRIVIAL(trace) << "extrusion_cali_set: unsupported tray_id = " << curr_tray_id;
-                            }
-                        }
-                        catch(...) {
-                            ;
-                        }
-                    }
-                    if (tray_id == VIRTUAL_TRAY_MAIN_ID) {
-                        if (jj.contains("k_value"))
-                            vt_slot[0].k = jj["k_value"].get<float>();
-                        if (jj.contains("n_coef"))
-                            vt_slot[0].n = jj["n_coef"].get<float>();
-                    } else {
-                        auto ams_item = this->amsList.find(std::to_string(ams_id));
-                        if (ams_item != this->amsList.end()) {
-                            auto tray_item = ams_item->second->trayList.find(std::to_string(tray_id));
-                            if (tray_item != ams_item->second->trayList.end()) {
-                                if (jj.contains("k_value"))
-                                    tray_item->second->k = jj["k_value"].get<float>();
-                                if (jj.contains("n_coef"))
-                                    tray_item->second->n = jj["n_coef"].get<float>();
-                            }
-                        }
-                    }
-                    extrusion_cali_set_tray_id = curr_tray_id;
-                    extrusion_cali_set_hold_start = std::chrono::system_clock::now();
                 }
-                else if (jj["command"].get<std::string>() == "extrusion_cali_sel") {
-                    if (jj.contains("result") && jj.contains("reason")) {
-                        if (jj["result"].get<std::string>() == "fail") {
-                            if (jj.contains("err_code")) {
-                                auto err_code = jj["err_code"].get<int>();
-                                print_error   = err_code;
-                            }
-                        }
-                    }
-
-#ifdef CALI_DEBUG
-                    std::string str = jj.dump();
-                    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_sel: " << str;
-#endif
-                    int ams_id       = -1;
-                    int slot_id      = -1;
-                    int tray_id      = -1;
-
-                    if (jj.contains("ams_id")) {
-                        try {
-                            ams_id  = jj["ams_id"].get<int>();
-                            slot_id = jj["slot_id"].get<int>();
-                        } catch (...) {
-                            ;
-                        }
-                    }
-                    else {
-                        tray_id = jj["tray_id"].get<int>();
-                        if(tray_id >= 0 && tray_id < 16)
-                        {
-                            ams_id  = tray_id / 4;
-                            slot_id = tray_id % 4;
-                        }
-                        else if(tray_id == VIRTUAL_TRAY_MAIN_ID || tray_id == VIRTUAL_TRAY_DEPUTY_ID){
-                            ams_id  = tray_id;
-                            slot_id = 0;
-                        }
-                    }
-
-                    BOOST_LOG_TRIVIAL(trace) << "extrusion_cali_sel: unsupported ams_id = " << ams_id << "slot_id = " << slot_id;
-
-                    if (jj.contains("cali_idx")) {
-                        if (ams_id == VIRTUAL_TRAY_MAIN_ID || ams_id == VIRTUAL_TRAY_DEPUTY_ID) {
-
-                            if (ams_id == VIRTUAL_TRAY_MAIN_ID && vt_slot.size() > 0) {
-
-                                vt_slot[MAIN_NOZZLE_ID].cali_idx = jj["cali_idx"].get<int>();
-                                vt_slot[MAIN_NOZZLE_ID].set_hold_count();
-
-                            } else if (ams_id == VIRTUAL_TRAY_DEPUTY_ID && vt_slot.size() > 1) {
-
-                                vt_slot[DEPUTY_NOZZLE_ID].cali_idx = jj["cali_idx"].get<int>();
-                                vt_slot[DEPUTY_NOZZLE_ID].set_hold_count();
-
-                            }
-
-                        }
-                        else {
-                            auto ams_item = this->amsList.find(std::to_string(ams_id));
-                            if (ams_item != this->amsList.end()) {
-                                auto tray_item = ams_item->second->trayList.find(std::to_string(slot_id));
-                                if (tray_item != ams_item->second->trayList.end()) {
-                                    tray_item->second->cali_idx = jj["cali_idx"].get<int>();
-                                    tray_item->second->set_hold_count();
-                                }
-                            }
-                        }
-                    }
-
-                }
-                else if (jj["command"].get<std::string>() == "extrusion_cali_get") {
-                    std::string str = jj.dump();
-                    if (request_tab_from_bbs) {
-                        BOOST_LOG_TRIVIAL(info) << "bbs extrusion_cali_get: " << str;
-                        request_tab_from_bbs = false;
-                        reset_pa_cali_history_result();
-                        bool is_succeed = true;
-                        if (jj.contains("result") && jj.contains("reason")) {
-                            if (jj["result"].get<std::string>() == "fail") {
-                                if (jj.contains("err_code")) {
-                                    auto err_code = jj["err_code"].get<int>();
-                                    print_error   = err_code;
-                                }
-                                is_succeed = false;
-                            }
-                        }
-
-                        if (is_succeed) {
-                            last_cali_version = cali_version;
-                            has_get_pa_calib_tab = true;
-                        }
-
-                        if (jj.contains("filaments") && jj["filaments"].is_array()) {
-                            try {
-                                for (auto it = jj["filaments"].begin(); it != jj["filaments"].end(); it++) {
-                                    PACalibResult pa_calib_result;
-                                    pa_calib_result.filament_id = (*it)["filament_id"].get<std::string>();
-                                    pa_calib_result.name        = (*it)["name"].get<std::string>();
-                                    pa_calib_result.cali_idx    = (*it)["cali_idx"].get<int>();
-
-                                    if ((*it).contains("setting_id")) {
-                                        pa_calib_result.setting_id  = (*it)["setting_id"].get<std::string>();
-                                    }
-
-                                    if ((*it).contains("extruder_id")) {
-                                        pa_calib_result.extruder_id = (*it)["extruder_id"].get<int>();
-                                    }
-
-                                    if ((*it).contains("nozzle_id")) {
-                                        pa_calib_result.nozzle_volume_type = convert_to_nozzle_type((*it)["nozzle_id"].get<std::string>());
-                                    }
-
-                                    if (jj["nozzle_diameter"].is_number_float()) {
-                                        pa_calib_result.nozzle_diameter = jj["nozzle_diameter"].get<float>();
-                                    } else if (jj["nozzle_diameter"].is_string()) {
-                                        pa_calib_result.nozzle_diameter = string_to_float(jj["nozzle_diameter"].get<std::string>());
-                                    }
-
-                                    if ((*it)["k_value"].is_number_float())
-                                        pa_calib_result.k_value = (*it)["k_value"].get<float>();
-                                    else if ((*it)["k_value"].is_string())
-                                        pa_calib_result.k_value = string_to_float((*it)["k_value"].get<std::string>());
-
-                                    if ((*it)["n_coef"].is_number_float())
-                                        pa_calib_result.n_coef = (*it)["n_coef"].get<float>();
-                                    else if ((*it)["n_coef"].is_string())
-                                        pa_calib_result.n_coef = string_to_float((*it)["n_coef"].get<std::string>());
-
-                                    if (check_pa_result_validation(pa_calib_result))
-                                        pa_calib_tab.push_back(pa_calib_result);
-                                    else {
-                                        BOOST_LOG_TRIVIAL(info) << "pa result is invalid";
-                                    }
-                                }
-
-                            }
-                            catch (...) {
-
-                            }
-                        }
-                        // notify cali history to update
-                    } else {
-                        BOOST_LOG_TRIVIAL(info) << "printer extrusion_cali_get: " << str;
-                    }
-                }
-                else if (jj["command"].get<std::string>() == "extrusion_cali_get_result") {
-                    std::string str = jj.dump();
-                    BOOST_LOG_TRIVIAL(info) << "extrusion_cali_get_result: " << str;
-                    reset_pa_cali_result();
-                    bool is_succeed = true;
-                    if (jj.contains("result") && jj.contains("reason")) {
-                        if (jj["result"].get<std::string>() == "fail") {
-                            if (jj.contains("err_code")) {
-                                auto err_code = jj["err_code"].get<int>();
-                                print_error   = err_code;
-                                is_succeed    = false;
-                            }
-                        }
-                    }
-
-                    if (is_succeed)
-                        get_pa_calib_result = true;
-
-                    if (jj.contains("filaments") && jj["filaments"].is_array()) {
-                        try {
-                            for (auto it = jj["filaments"].begin(); it != jj["filaments"].end(); it++) {
-                                PACalibResult pa_calib_result;
-                                pa_calib_result.tray_id     = (*it)["tray_id"].get<int>();
-                                pa_calib_result.filament_id = (*it)["filament_id"].get<std::string>();
-
-                                if ((*it).contains("setting_id")) {
-                                    pa_calib_result.setting_id  = (*it)["setting_id"].get<std::string>();
-                                }
-
-                                if (jj["nozzle_diameter"].is_number_float()) {
-                                    pa_calib_result.nozzle_diameter = jj["nozzle_diameter"].get<float>();
-                                } else if (jj["nozzle_diameter"].is_string()) {
-                                    pa_calib_result.nozzle_diameter = string_to_float(jj["nozzle_diameter"].get<std::string>());
-                                }
-
-                                if (it->contains("ams_id")) {
-                                    pa_calib_result.ams_id = (*it)["ams_id"].get<int>();
-                                } else {
-                                    pa_calib_result.ams_id = 0;
-                                }
-
-                                if (it->contains("slot_id")) {
-                                    pa_calib_result.slot_id = (*it)["slot_id"].get<int>();
-                                } else {
-                                    pa_calib_result.slot_id = 0;
-                                }
-
-                                if (it->contains("extruder_id")) {
-                                    pa_calib_result.extruder_id = (*it)["extruder_id"].get<int>();
-                                } else {
-                                    pa_calib_result.extruder_id = -1;
-                                }
-
-                                if (it->contains("nozzle_id")) {
-                                    pa_calib_result.nozzle_volume_type = convert_to_nozzle_type((*it)["nozzle_id"].get<std::string>());
-                                } else {
-                                    pa_calib_result.nozzle_volume_type = NozzleVolumeType::nvtStandard;
-                                }
-
-                                if ((*it)["k_value"].is_number_float())
-                                    pa_calib_result.k_value = (*it)["k_value"].get<float>();
-                                else if ((*it)["k_value"].is_string())
-                                    pa_calib_result.k_value = string_to_float((*it)["k_value"].get<std::string>());
-
-                                if ((*it)["n_coef"].is_number_float())
-                                    pa_calib_result.n_coef = (*it)["n_coef"].get<float>();
-                                else if ((*it)["n_coef"].is_string())
-                                    pa_calib_result.n_coef = string_to_float((*it)["n_coef"].get<std::string>());
-
-                                if (it->contains("confidence")) {
-                                    pa_calib_result.confidence = (*it)["confidence"].get<int>();
-                                } else {
-                                    pa_calib_result.confidence = 0;
-                                }
-
-                                if (check_pa_result_validation(pa_calib_result))
-                                    pa_calib_results.push_back(pa_calib_result);
-                                else {
-                                    BOOST_LOG_TRIVIAL(info) << "pa result is invalid";
-                                }
-                            }
-                        } catch (...) {}
-                    }
-
-                    if (pa_calib_results.empty()) {
-                        BOOST_LOG_TRIVIAL(info) << "no pa calib result";
-                    }
-                }
-                else if (jj["command"].get<std::string>() == "flowrate_get_result" && !key_field_only) {
-                    this->reset_flow_rate_cali_result();
-
-                    get_flow_calib_result = true;
-                    if (jj.contains("filaments") && jj["filaments"].is_array()) {
-                        try {
-#ifdef CALI_DEBUG
-                            std::string str = jj.dump();
-                            BOOST_LOG_TRIVIAL(info) << "flowrate_get_result: " << str;
-#endif
-                            for (auto it = jj["filaments"].begin(); it != jj["filaments"].end(); it++) {
-                                FlowRatioCalibResult flow_ratio_calib_result;
-                                flow_ratio_calib_result.tray_id     = (*it)["tray_id"].get<int>();
-                                flow_ratio_calib_result.filament_id = (*it)["filament_id"].get<std::string>();
-                                flow_ratio_calib_result.setting_id  = (*it)["setting_id"].get<std::string>();
-                                flow_ratio_calib_result.nozzle_diameter = string_to_float(jj["nozzle_diameter"].get<std::string>());
-                                flow_ratio_calib_result.flow_ratio      = string_to_float((*it)["flow_ratio"].get<std::string>());
-                                if (it->contains("confidence")) {
-                                    flow_ratio_calib_result.confidence = (*it)["confidence"].get<int>();
-                                } else {
-                                    flow_ratio_calib_result.confidence = 0;
-                                }
-
-                                flow_ratio_results.push_back(flow_ratio_calib_result);
-                            }
-
-                        } catch (...) {}
-                    }
-                }
-                command_handle_response(jj);
+                DevCalib::ParseV1_0(jj, m_calib, key_field_only);
+                m_fan->command_handle_response(jj);
             }
+            DevPrintOptionsParser::ParseDetectionV1_0(m_print_options, jj);
         }
 
         if (!key_field_only) {
@@ -5490,6 +3545,17 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                 this->camera_resolution = j["camera"]["resolution"].get<std::string>();
                                 BOOST_LOG_TRIVIAL(info) << "ack of resolution = " << camera_resolution;
                             }
+                        } else if (j["camera"]["command"].get<std::string>() == "ipcam_get_media_info") {
+                            if (j["camera"].contains("sub_command") &&
+                                j["camera"]["sub_command"].get<std::string>() == "is_timelapse_storage_enough") {
+                                timelapse_storage_check_result = j["camera"]["result"].get<int>();
+                                timelapse_storage_is_enough = j["camera"].value("is_enough", true);
+                                timelapse_storage_file_count = j["camera"].value("file_count", 0);
+                                timelapse_storage_check_done = true;
+                                BOOST_LOG_TRIVIAL(info) << "timelapse storage check: result=" << timelapse_storage_check_result
+                                    << " is_enough=" << timelapse_storage_is_enough
+                                    << " file_count=" << timelapse_storage_file_count;
+                            }
                         }
                     }
                 }
@@ -5501,10 +3567,20 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
             try {
                 if (j.contains("upgrade")) {
                     if (j["upgrade"].contains("command")) {
-                        if (j["upgrade"]["command"].get<std::string>() == "upgrade_confirm") {
-                            this->upgrade_display_state = UpgradingInProgress;
-                            upgrade_display_hold_count = HOLD_COUNT_MAX;
-                            BOOST_LOG_TRIVIAL(info) << "ack of upgrade_confirm";
+                        bool check_studio_cmd = true;
+                        if (j["upgrade"].contains("sequence_id")) {
+                            try
+                            {
+                                std::string str_seq = j["upgrade"]["sequence_id"].get<std::string>();
+                                check_studio_cmd = DevUtil::is_studio_cmd(stoi(str_seq));
+                            }
+                            catch (...) { }
+                        }
+
+                        if (check_studio_cmd && j["upgrade"].contains("err_code")) {
+                            if (j["upgrade"]["err_code"].is_number()) {
+                                add_command_error_code_dlg(j["upgrade"]["err_code"].get<int>());
+                            }
                         }
                     }
                 }
@@ -5529,21 +3605,14 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 
         if (!key_field_only) {
             BOOST_LOG_TRIVIAL(trace) << "parse_json  m_active_state =" << m_active_state;
-            //if (m_active_state == Active && !is_camera_busy_off()) {
-            //    if (is_support_tunnel_mqtt && connection_type() != "lan") {
-            //        m_active_state = UpdateToDate;
-            //        m_agent->start_subscribe("tunnel");
-            //    }
-            //} else if (m_active_state == UpdateToDate && is_camera_busy_off()) {
-            //    m_active_state = Active;
-            //    m_agent->stop_subscribe("tunnel");
-            //}
-
             parse_state_changed_event();
         }
     }
-    catch (...) {
-        BOOST_LOG_TRIVIAL(trace) << "parse_json failed! dev_id=" << this->dev_id <<", payload = " << payload;
+    catch (const nlohmann::json::exception& e) {
+        // Handle JSON parsing exceptions if necessary
+        BOOST_LOG_TRIVIAL(trace) << "parse_json failed! dev_id=" << BBLCrossTalk::Crosstalk_DevId(this->get_dev_id()) <<", ewhat = " << e.what();
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(trace) << "parse_json failed! dev_id=" << BBLCrossTalk::Crosstalk_DevId(this->get_dev_id());
     }
 
     std::chrono::system_clock::time_point clock_stop = std::chrono::system_clock::now();
@@ -5558,7 +3627,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 void MachineObject::set_ctt_dlg( wxString text){
     if (!m_set_ctt_dlg) {
         m_set_ctt_dlg = true;
-        auto print_error_dlg = new GUI::SecondaryCheckDialog(nullptr, wxID_ANY, _L("Warning"), GUI::SecondaryCheckDialog::ButtonStyle::ONLY_CONFIRM);
+        auto print_error_dlg = new GUI::SecondaryCheckDialog(GUI::wxGetApp().mainframe, wxID_ANY, _L("Warning"), GUI::SecondaryCheckDialog::ButtonStyle::ONLY_CONFIRM);
         print_error_dlg->update_text(text);
         print_error_dlg->Bind(wxEVT_SHOW, [this](auto& e) {
             if (!e.IsShown()) {
@@ -5584,13 +3653,19 @@ int MachineObject::publish_gcode(std::string gcode_str)
     if (m_agent) {
         j["print"]["user_id"] = m_agent->get_user_id();
         json t;
-        t["dev_id"] = this->dev_id;
+        //t["dev_id"] = this->get_dev_id();
+        t["dev_id"] = "";
         t["signal"] = this->wifi_signal;
         t["gcode"] = j.dump();
         m_agent->track_event("cmd_gcode_line", t.dump());
     }
 
-    return publish_json(j.dump(), 0);
+    return publish_json(j);
+}
+
+void MachineObject::update_device_cert_state(bool ready)
+{
+    device_cert_installed = ready;
 }
 
 BBLSubTask* MachineObject::get_subtask()
@@ -5655,7 +3730,7 @@ void MachineObject::update_model_task()
             res = m_agent->get_model_mall_rating_result(curr_instance_id, rating_result, http_code, http_error);
             request_model_result++;
             BOOST_LOG_TRIVIAL(info) << "request times: " << request_model_result << " http code: " << http_code;
-            auto rating_info = new RatingInfo();
+            auto rating_info = new DevPrintTaskRatingInfo();
             rating_info->http_code = http_code;
             if (0 == res && 200 == http_code) {
                 try {
@@ -5754,10 +3829,12 @@ void MachineObject::update_slice_info(std::string project_id, std::string profil
 
             if (!m_agent) return;
             if (!slice_info) return;
+            if (!get_slice_info_thread) return;/*STUDIO-12264*/
             if (get_slice_info_thread->interruption_requested()) { return;}
 
             if (plate_idx >= 0) {
                 plate_index = plate_idx;
+                this->m_plate_index = plate_idx;
             }
             else {
                 std::string subtask_json;
@@ -5804,7 +3881,10 @@ void MachineObject::update_slice_info(std::string project_id, std::string profil
                                                 slice_info->filaments_info.push_back(f);
                                             }
                                         }
+
+                                        #if !BBL_RELEASE_TO_PUBLIC
                                         BOOST_LOG_TRIVIAL(trace) << "task_info: thumbnail url=" << slice_info->thumbnail_url;
+                                        #endif
                                     }
                                 }
                             }
@@ -5820,8 +3900,7 @@ void MachineObject::update_slice_info(std::string project_id, std::string profil
                     BOOST_LOG_TRIVIAL(error) << "task_info: get subtask id failed!";
                 }
             }
-
-            this->m_plate_index = plate_index;
+            // this->m_plate_index = plate_index;
             });
     }
 }
@@ -5839,7 +3918,7 @@ void MachineObject::get_firmware_info()
             unsigned int http_code;
             std::string  http_body;
             if (!m_agent) return;
-            result = m_agent->get_printer_firmware(dev_id, &http_code, &http_body);
+            result = m_agent->get_printer_firmware(get_dev_id(), &http_code, &http_body);
             if (result < 0) {
                 // get upgrade list failed
                 return;
@@ -5849,7 +3928,7 @@ void MachineObject::get_firmware_info()
                 if (j.contains("devices") && !j["devices"].is_null()) {
                     firmware_list.clear();
                     for (json::iterator it = j["devices"].begin(); it != j["devices"].end(); it++) {
-                        if ((*it)["dev_id"].get<std::string>() == this->dev_id) {
+                        if ((*it)["dev_id"].get<std::string>() == this->get_dev_id()) {
                             try {
                                 json firmware = (*it)["firmware"];
                                 for (json::iterator firmware_it = firmware.begin(); firmware_it != firmware.end(); firmware_it++) {
@@ -5917,111 +3996,11 @@ bool MachineObject::is_firmware_info_valid()
     return m_firmware_valid;
 }
 
-std::string MachineObject::get_string_from_fantype(int type)
+
+DevAmsTray MachineObject::parse_vt_tray(json vtray)
 {
-    switch (type) {
-    case 1:
-        return "cooling_fan";
-    case 2:
-        return "big_cooling_fan";
-    case 3:
-        return "chamber_fan";
-    default:
-        return "";
-    }
-    return "";
-}
-
-void MachineObject::nt_condition_local_tunnel()
-{
-    int full_msg_count_limit = 2;
-    if (!nt_try_local_tunnel && nt_cloud_full_msg_count == full_msg_count_limit) {
-        connect(Slic3r::GUI::wxGetApp().app_config->get("enable_ssl_for_mqtt") == "true" ? true : false);
-        nt_try_local_tunnel = true;
-    }
-
-    if (!nt_use_local_tunnel && nt_try_local_tunnel && nt_local_full_msg_count == full_msg_count_limit) {
-        std::vector<std::string> dev_list{dev_id};
-        Slic3r::GUI::wxGetApp().getAgent()->del_subscribe(dev_list);
-        nt_use_local_tunnel = true;
-    }
-}
-
-void MachineObject::nt_restore_cloud_tunnel()
-{
-    if (is_connected()) {
-        disconnect();
-        std::vector<std::string> dev_list{dev_id};
-        Slic3r::GUI::wxGetApp().getAgent()->add_subscribe(dev_list);
-        nt_use_local_tunnel = false;
-    }
-}
-
-NozzleFlowType MachineObject::get_nozzle_flow_type(int extruder_id) const
-{
-    if (is_nozzle_flow_type_supported() && m_extder_data.extders.size() > extruder_id)
-    {
-        return m_extder_data.extders[extruder_id].current_nozzle_flow_type;
-    }
-
-    return NozzleFlowType::NONE_FLOWTYPE;
-}
-
-Extder MachineObject::get_current_extruder() const
-{
-    if (m_extder_data.extders.size() <= m_extder_data.current_extder_id)
-    {
-        BOOST_LOG_TRIVIAL(error) << "get_current_extruder() failed";
-        return Extder();
-    }
-
-    return m_extder_data.extders[m_extder_data.current_extder_id];
-}
-
-void MachineObject::converse_to_duct(bool is_suppt_part_fun, bool is_suppt_aux_fun, bool is_suppt_cham_fun)
-{
-    m_air_duct_data.modes.clear();
-    m_air_duct_data.parts.clear();
-    m_air_duct_data.curren_mode = -1; //def mode
-
-
-    if (is_suppt_part_fun) {
-        AirParts part_fan;
-        part_fan.type           = int(AirDuctType::AIR_FAN_TYPE);
-        part_fan.id             = int(AIR_FUN::FAN_COOLING_0_AIRDOOR);
-        part_fan.func           = int(AIR_FUN::FAN_COOLING_0_AIRDOOR);
-        part_fan.state          = 0;
-        part_fan.range_start    = 0;
-        part_fan.range_end      = 100;
-        m_air_duct_data.parts.push_back(part_fan);
-    }
-
-    if (is_suppt_aux_fun) {
-        AirParts aux_fan;
-        aux_fan.type            = int(AirDuctType::AIR_FAN_TYPE);
-        aux_fan.id              = int(AIR_FUN::FAN_REMOTE_COOLING_0_IDX);
-        aux_fan.func            = int(AIR_FUN::FAN_REMOTE_COOLING_0_IDX);
-        aux_fan.state           = 0;
-        aux_fan.range_start     = 0;
-        aux_fan.range_end       = 100;
-        m_air_duct_data.parts.push_back(aux_fan);
-    }
-
-    if (is_suppt_aux_fun) {
-        AirParts chamber_fan;
-        chamber_fan.type            = int(AirDuctType::AIR_FAN_TYPE);
-        chamber_fan.id              = int(AIR_FUN::FAN_CHAMBER_0_IDX);
-        chamber_fan.func            = int(AIR_FUN::FAN_CHAMBER_0_IDX);
-        chamber_fan.state           = 0;
-        chamber_fan.range_start     = 0;
-        chamber_fan.range_end       = 100;
-        m_air_duct_data.parts.push_back(chamber_fan);
-    }
-}
-
-AmsTray MachineObject::parse_vt_tray(json vtray)
-{
-    auto vt_tray = AmsTray(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    auto vt_tray = DevAmsTray(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    vt_tray.ams_type = DevAmsType::EXT_SPOOL;
 
     if (vtray.contains("id"))
         vt_tray.id = vtray["id"].get<std::string>();
@@ -6049,18 +4028,18 @@ AmsTray MachineObject::parse_vt_tray(json vtray)
             //std::string type = vtray["tray_type"].get<std::string>();
             std::string type = setting_id_to_type(vt_tray.setting_id, vtray["tray_type"].get<std::string>());
             if (vt_tray.setting_id == "GFS00") {
-                vt_tray.type = "PLA-S";
+                vt_tray.m_fila_type = "PLA-S";
             }
             else if (vt_tray.setting_id == "GFS01") {
-                vt_tray.type = "PA-S";
+                vt_tray.m_fila_type = "PA-S";
             }
             else {
-                vt_tray.type = type;
+                vt_tray.m_fila_type = type;
             }
         }
         else {
             vt_tray.setting_id = "";
-            vt_tray.type = "";
+            vt_tray.m_fila_type = "";
         }
         if (vtray.contains("tray_sub_brands"))
             vt_tray.sub_brands = vtray["tray_sub_brands"].get<std::string>();
@@ -6090,13 +4069,6 @@ AmsTray MachineObject::parse_vt_tray(json vtray)
             vt_tray.bed_temp = vtray["bed_temp"].get<std::string>();
         else
             vt_tray.bed_temp = "";
-        if (vtray.contains("tray_color")) {
-            auto color = vtray["tray_color"].get<std::string>();
-            vt_tray.update_color_from_str(color);
-        }
-        else {
-            vt_tray.color = "";
-        }
         if (vtray.contains("nozzle_temp_max"))
             vt_tray.nozzle_temp_max = vtray["nozzle_temp_max"].get<std::string>();
         else
@@ -6118,11 +4090,32 @@ AmsTray MachineObject::parse_vt_tray(json vtray)
             vt_tray.cali_idx = vtray["cali_idx"].get<int>();
         else
             vt_tray.cali_idx = -1;
-        vt_tray.cols.clear();
-        if (vtray.contains("cols")) {
-            if (vtray.is_array()) {
-                for (auto it = vtray.begin(); it != vtray.end(); it++) {
-                    vt_tray.cols.push_back(it.value().get<std::string>());
+
+        {
+            if (vtray.contains("tray_color")) {
+                vt_tray.UpdateColorFromStr(vtray["tray_color"].get<std::string>());
+            } else {
+                vt_tray.color = "";
+            }
+
+            vt_tray.cols.clear();
+            if (vtray.contains("cols")) {
+                if (vtray["cols"].is_array()) {
+                    for (auto it = vtray["cols"].begin(); it != vtray["cols"].end(); it++) {
+                        vt_tray.cols.push_back(it.value().get<std::string>());
+                    }
+                }
+            } else {
+                vt_tray.cols.push_back(vt_tray.color);
+            }
+
+            if (vtray.contains("ctype")) {
+                vt_tray.ctype = (DevFilaColorType)vtray["ctype"].get<int>();
+            } else {
+                if (vt_tray.cols.size() > 1) {
+                    vt_tray.ctype = DevFilaColorType::CTYPE_MULTI;
+                } else {
+                    vt_tray.ctype = DevFilaColorType::CTYPE_SINGLE;
                 }
             }
         }
@@ -6135,17 +4128,22 @@ AmsTray MachineObject::parse_vt_tray(json vtray)
         }
     }
 
+    if (vt_tray.id == VIRTUAL_AMS_MAIN_ID_STR) {
+        vt_tray.current_extruder_id = MAIN_EXTRUDER_ID;
+        vt_tray.binded_extruder_set = { MAIN_EXTRUDER_ID };
+    } else if (vt_tray.id == VIRTUAL_AMS_DEPUTY_ID_STR) {
+        vt_tray.current_extruder_id = DEPUTY_EXTRUDER_ID;
+        vt_tray.binded_extruder_set = { DEPUTY_EXTRUDER_ID };
+    }
+
     return vt_tray;
 }
 
 bool MachineObject::contains_tray(const std::string &ams_id, const std::string &tray_id) const
 {
     if (ams_id != VIRTUAL_AMS_MAIN_ID_STR && ams_id != VIRTUAL_AMS_DEPUTY_ID_STR) {
-        auto ams_iter = amsList.find(ams_id);
-        if (ams_iter != amsList.end()) {
-            auto tray_iter = ams_iter->second->trayList.find(tray_id);
-            if (tray_iter != ams_iter->second->trayList.end()) { return true;}
-        }
+
+        return m_fila_system->GetAmsTray(ams_id, tray_id) != nullptr;
     } else {
         for (const auto& tray : vt_slot) {
             if (tray.id == ams_id) { return true; }
@@ -6155,14 +4153,15 @@ bool MachineObject::contains_tray(const std::string &ams_id, const std::string &
     return false;
 }
 
-AmsTray MachineObject::get_tray(const std::string &ams_id, const std::string &tray_id) const
+std::optional<DevAmsTray> MachineObject::get_tray(const std::string &ams_id, const std::string &tray_id) const
 {
+    if (ams_id.empty() && tray_id.empty()) {
+        return std::nullopt;
+    }
+
     if (ams_id != VIRTUAL_AMS_MAIN_ID_STR && ams_id != VIRTUAL_AMS_DEPUTY_ID_STR) {
-        auto ams_iter = amsList.find(ams_id);
-        if (ams_iter != amsList.end()) {
-            auto tray_iter = ams_iter->second->trayList.find(tray_id);
-            if (tray_iter != ams_iter->second->trayList.end()) { return *tray_iter->second; }
-        }
+        auto tray = m_fila_system->GetAmsTray(ams_id, tray_id);
+        if (tray) { return *tray;};
     }
     else {
         for (const auto &tray : vt_slot) {
@@ -6170,8 +4169,7 @@ AmsTray MachineObject::get_tray(const std::string &ams_id, const std::string &tr
         }
     }
 
-    assert(0);/*use contains_tray() check first*/
-    return AmsTray(tray_id);
+    return std::nullopt;
 }
 
 bool MachineObject::check_enable_np(const json& print) const
@@ -6182,6 +4180,14 @@ bool MachineObject::check_enable_np(const json& print) const
     }
 
     return false;
+}
+
+int MachineObject::get_max_filament_color_count() const
+{
+    if (is_support_filament_32_colors) return 32;
+    if (is_enable_ams_np && !is_series_x())              return 20;
+    if (!is_series_x() && !is_series_o()) return 16;
+    return 0;
 }
 
 void MachineObject::parse_new_info(json print)
@@ -6202,17 +4208,13 @@ void MachineObject::parse_new_info(json print)
     if(!cfg.empty()){
         if (camera_resolution_hold_count > 0) camera_resolution_hold_count--;
         if (camera_timelapse_hold_count > 0) camera_timelapse_hold_count--;
-        //if (xcam_buildplate_marker_hold_count > 0) xcam_buildplate_marker_hold_count--;first_layer_inspector
-        if (nozzle_setting_hold_count > 0)nozzle_setting_hold_count--;
 
 
         if (time(nullptr) - ams_user_setting_start > HOLD_COUNT_MAX)
         {
-            ams_insert_flag = get_flag_bits(cfg, 0);
-            ams_power_on_flag = get_flag_bits(cfg, 1);
+            m_fila_system->GetAmsSystemSetting().SetDetectOnInsertEnabled(get_flag_bits(cfg, 0));
+            m_fila_system->GetAmsSystemSetting().SetDetectOnPowerupEnabled(get_flag_bits(cfg, 1));
         }
-
-        upgrade_force_upgrade = get_flag_bits(cfg, 2);
 
         if (time(nullptr) - camera_recording_ctl_start > HOLD_COUNT_MAX)
         {
@@ -6238,38 +4240,15 @@ void MachineObject::parse_new_info(json print)
         }
 
         tutk_state = get_flag_bits(cfg, 6) == 1 ? "disable" : "";
-        chamber_light = get_flag_bits(cfg, 7) == 1 ? LIGHT_EFFECT::LIGHT_EFFECT_ON : LIGHT_EFFECT::LIGHT_EFFECT_OFF;
-        printing_speed_lvl = (PrintingSpeedLevel)get_flag_bits(cfg, 8, 3);
+        m_lamp->SetChamberLight(get_flag_bits(cfg, 7) == 1 ? DevLamp::LIGHT_EFFECT_ON : DevLamp::LIGHT_EFFECT_OFF);
         //is_support_build_plate_marker_detect = get_flag_bits(cfg, 12); todo yangcong
 
-        if (time(nullptr) - xcam_first_layer_hold_start > HOLD_TIME_3SEC) {
-            xcam_first_layer_inspector = get_flag_bits(cfg, 12);
-        }
-
-        if (time(nullptr) - xcam_ai_monitoring_hold_start > HOLD_COUNT_MAX)
-        {
-            xcam_ai_monitoring = get_flag_bits(cfg, 15);
-
-            switch (get_flag_bits(cfg, 13, 2))
-            {
-               case 0: xcam_ai_monitoring_sensitivity = "never_halt"; break;
-               case 1: xcam_ai_monitoring_sensitivity = "low"; break;
-               case 2: xcam_ai_monitoring_sensitivity = "medium"; break;
-               case 3: xcam_ai_monitoring_sensitivity = "high"; break;
-               default: break;
-            }
-        }
-
-        if (time(nullptr) - xcam_auto_recovery_hold_start > HOLD_COUNT_MAX) {
-            xcam_auto_recovery_step_loss = get_flag_bits(cfg, 16);
-        }
-
         if (time(nullptr) - ams_user_setting_start > HOLD_COUNT_MAX){
-            ams_calibrate_remain_flag = get_flag_bits(cfg, 17);
+            m_fila_system->GetAmsSystemSetting().SetDetectRemainEnabled(get_flag_bits(cfg, 17));
         }
 
         if (time(nullptr) - ams_switch_filament_start > HOLD_TIME_3SEC){
-            ams_auto_switch_filament_flag = get_flag_bits(cfg, 18);
+            m_fila_system->GetAmsSystemSetting().SetAutoRefillEnabled(get_flag_bits(cfg, 18));
         }
 
         if (time(nullptr) - xcam__save_remote_print_file_to_storage_start_time > HOLD_TIME_3SEC){
@@ -6280,19 +4259,8 @@ void MachineObject::parse_new_info(json print)
             xcam_door_open_check = (DoorOpenCheckState) get_flag_bits(cfg, 20, 2);
         }
 
-        if (time(nullptr) - xcam_prompt_sound_hold_start > HOLD_TIME_3SEC) {
-            xcam_allow_prompt_sound = get_flag_bits(cfg, 22);
-        }
-
-        if (time(nullptr) - xcam_filament_tangle_detect_hold_start > HOLD_TIME_3SEC){
-            xcam_filament_tangle_detect = get_flag_bits(cfg, 23);
-        }
-
-        if (time(nullptr) - nozzle_blob_detection_hold_start > HOLD_TIME_3SEC) {
-            nozzle_blob_detection_enabled = get_flag_bits(cfg, 24);
-        }
-
         installed_upgrade_kit = get_flag_bits(cfg, 25);
+        is_support_liveview_preview = get_flag_bits(cfg, 42);
     }
 
     /*fun*/
@@ -6300,7 +4268,6 @@ void MachineObject::parse_new_info(json print)
     BOOST_LOG_TRIVIAL(info) << "new print data fun = " << fun;
 
     if (!fun.empty()) {
-
         is_support_agora    = get_flag_bits(fun, 1);
         if (is_support_agora) is_support_tunnel_mqtt = false;
 
@@ -6309,16 +4276,41 @@ void MachineObject::parse_new_info(json print)
         if (this->is_series_o()) { is_support_flow_calibration = false; } // todo: Temp modification due to incorrect machine push message for H2D
         is_support_pa_calibration = get_flag_bits(fun, 7);
         if (this->is_series_p()) { is_support_pa_calibration = false; } // todo: Temp modification due to incorrect machine push message for P
-        is_support_prompt_sound = get_flag_bits(fun, 8);
-        is_support_filament_tangle_detect = get_flag_bits(fun, 9);
+
         is_support_motor_noise_cali = get_flag_bits(fun, 10);
         is_support_user_preset = get_flag_bits(fun, 11);
-        is_support_door_open_check = get_flag_bits(fun, 12);
-        is_support_nozzle_blob_detection = get_flag_bits(fun, 13);
         is_support_upgrade_kit = get_flag_bits(fun, 14);
         is_support_internal_timelapse = get_flag_bits(fun, 28);
-        is_support_command_homing = get_flag_bits(fun, 32);
         is_support_brtc = get_flag_bits(fun, 31);
+        m_support_mqtt_bet_ctrl = get_flag_bits(fun, 39);
+        DevCalib::ParseSupportNewAutoCalib(get_flag_bits(fun, 40), m_calib);
+        m_fan->SetSupportCoolingFilter(get_flag_bits(fun, 46));
+        is_support_ext_change_assist = get_flag_bits(fun, 48);
+        is_support_partskip = get_flag_bits(fun, 49);
+        is_support_door_open_check = get_flag_bits(fun, 12);
+        m_nozzle_system->SetSupportNozzleRack(get_flag_bits(fun, 60));
+    }
+
+    /*fun2*/
+    std::string fun2;
+    if (print.contains("fun2") && print["fun2"].is_string()) {
+        fun2 = print["fun2"].get<std::string>();
+        BOOST_LOG_TRIVIAL(info) << "new print data fun2 = " << fun2;
+    }
+
+    // fun2 may have infinite length, use get_flag_bits_no_border
+    if (!fun2.empty()) {
+        is_support_print_with_emmc = get_flag_bits_no_border(fun2, 0) == 1;
+        is_support_pa_mode = (get_flag_bits_no_border(fun2, 3) == 1);
+        is_support_update_remain_hide_display = (get_flag_bits_no_border(fun2, 6) == 1);
+        is_support_remote_dry = (get_flag_bits_no_border(fun2, 5) == 1);
+        is_support_active_arc_fitting = (get_flag_bits_no_border(fun2, 8) == 1);
+        is_support_check_track_switch_match_slice_printer = (get_flag_bits_no_border(fun2, 19) == 1);
+        ams_preload_version = static_cast<int>(get_flag_bits_no_border(fun2, 21, 2));
+
+        if (DevPrinterConfigUtil::support_print_check_firmware_for_tpu_left(printer_type)) {
+            m_firmware_support_print_tpu_left = DevUtil::get_flag_bits_no_border(fun2, 7) == 1;
+        }
     }
 
     /*aux*/
@@ -6327,7 +4319,8 @@ void MachineObject::parse_new_info(json print)
     BOOST_LOG_TRIVIAL(info) << "new print data aux = " << aux;
 
     if (!aux.empty()) {
-         sdcard_state = MachineObject::SdcardState(get_flag_bits(aux, 12, 2));
+        m_storage->set_sdcard_state(get_flag_bits(aux, 12, 2));
+        m_has_timelapse_kit = (get_flag_bits(aux, 26, 1) == 1);
     }
 
     /*stat*/
@@ -6337,258 +4330,28 @@ void MachineObject::parse_new_info(json print)
 
     if (!stat.empty()) {
         camera_recording = get_flag_bits(stat, 7);
-        m_lamp_close_recheck = (get_flag_bits(stat, 36) == 1);
+        m_lamp->SetLampCloseRecheck((get_flag_bits(stat, 36) == 1));
     }
+
+    m_dev_info->ParseInfo(print);
 
     /*device*/
     if (print.contains("device")) {
         json const& device = print["device"];
 
         //new fan data
-        if (device.contains("airduct")) {
-            m_air_duct_data.curren_mode = -1;
-            m_air_duct_data.modes.clear();
-            m_air_duct_data.parts.clear();
+        m_fan->ParseV3_0(device);
 
-            m_air_duct_data.curren_mode = device["airduct"]["modeCur"].get<int>();
+        DevBed::ParseV2_0(device, m_bed);
+        DevNozzleSystemParser::ParseV2_0(device, m_nozzle_system);
 
-            const json& airduct = device["airduct"];
-            if (airduct.contains("modeList") && airduct["modeList"].is_array()) {
-                auto list = airduct["modeList"].get<std::vector<json>>();
-
-                for (int i = 0; i < list.size(); ++i) {
-                    // only show 2 mode for o
-                    if (is_series_o() && i >= 2) { break; }
-
-                    json    mode_json = list[i];
-                    AirMode mode;
-                    if (mode_json.contains("modeId"))
-                        mode.id = mode_json["modeId"].get<int>();
-                    if (mode_json.contains("ctrl")) {
-                        for (auto it_mode_ctrl = mode_json["ctrl"].begin(); it_mode_ctrl != mode_json["ctrl"].end(); it_mode_ctrl++) {
-                            mode.ctrl.push_back((*it_mode_ctrl).get<int>() >> 4);
-                        }
-                    }
-
-                    if (mode_json.contains("off")) {
-                        for (auto it_mode_off = mode_json["off"].begin(); it_mode_off != mode_json["off"].end(); *it_mode_off++) {
-                            mode.off.push_back((*it_mode_off).get<int>() >> 4);
-                        }
-                    }
-
-                    m_air_duct_data.modes[mode.id] = mode;
-                }
-            }
-
-            if (airduct.contains("parts") && airduct["parts"].is_array()) {
-                for (auto it_part = airduct["parts"].begin(); it_part != airduct["parts"].end(); it_part++) {
-                    int state = (*it_part)["state"].get<int>();
-                    int range = (*it_part)["range"].get<int>();
-
-                    AirParts part;
-                    part.type        = get_flag_bits((*it_part)["id"].get<int>(), 0, 4);
-                    part.id          = get_flag_bits((*it_part)["id"].get<int>(), 4, 9);
-                    part.func        = (*it_part)["func"].get<int>();
-                    part.state       = get_flag_bits(state, 0, 8);
-                    part.range_start = get_flag_bits(range, 0, 16);
-                    part.range_end   = get_flag_bits(range, 16, 16);
-
-                    m_air_duct_data.parts.push_back(part);
-                }
-            }
-        }
-
-        if (device.contains("type")) {
-            m_device_mode = (DeviceMode)device["type"].get<int>();// FDM:1<<0 Laser:1<< Cut:1<<2
-        }
-
-        if (device.contains("bed_temp")) {
-            bed_temp        = get_flag_bits(device["bed_temp"].get<int>(), 0, 16);
-            bed_temp_target = get_flag_bits(device["bed_temp"].get<int>(), 16, 16);
-        }
-
-        if (device.contains("nozzle")) {
-            json const &nozzle = device["nozzle"];
-
-            m_nozzle_data = NozzleData();
-
-            m_nozzle_data.extder_exist      = get_flag_bits(nozzle["exist"].get<int>(), 0, 16);
-            m_nozzle_data.cut_exist         = get_flag_bits(nozzle["exist"].get<int>(), 16, 16);
-            m_nozzle_data.state             = get_flag_bits(nozzle["state"].get<int>(), 0, 4);
-
-            for (auto it = nozzle["info"].begin(); it != nozzle["info"].end(); it++) {
-                Nozzle nozzle_obj;
-                auto   njon = it.value();
-                std::string type = njon["type"].get<std::string>();
-                nozzle_obj.id           = njon["id"].get<int>();
-
-                if (type.length() >= 4) {
-                    if (type.substr(0, 1) == std::string("H")) {
-                        nozzle_obj.tool_type = NozzleToolType::H_TOOL;
-                    }
-                    else if (type.substr(0, 1) == std::string("C")) {
-                        nozzle_obj.tool_type = NozzleToolType::C_TOOL;
-                    }
-
-                    if (type.substr(1, 1) == std::string("S")) {
-                        nozzle_obj.nozzle_flow = NozzleFlowType::S_FLOW;
-                    } else if (type.substr(1, 1) == std::string("H")) {
-                        nozzle_obj.nozzle_flow = NozzleFlowType::H_FLOW;
-                    } else if (type.substr(1, 1) == std::string("A")) {
-                        nozzle_obj.nozzle_flow = NozzleFlowType::S_FLOW;
-                    } else if (type.substr(1, 1) == std::string("X")) {
-                        nozzle_obj.nozzle_flow = NozzleFlowType::S_FLOW;
-                    }
-
-                    if (type.substr(2, 2) == std::string("00")) {
-                        nozzle_obj.nozzle_type = NozzleType::ntStainlessSteel;
-                    } else if (type.substr(2, 2) == std::string("01")) {
-                        nozzle_obj.nozzle_type = NozzleType::ntHardenedSteel;
-                    } else if (type.substr(2, 2) == std::string("05")) {
-                        nozzle_obj.nozzle_type = NozzleType::ntTungstenCarbide;
-                    }
-                } else {
-                    nozzle_obj.tool_type   = NozzleToolType::NONE_TOOLTYPE;
-                    nozzle_obj.nozzle_flow = NozzleFlowType::NONE_FLOWTYPE;
-                    nozzle_obj.nozzle_type = NozzleType::ntUndefine;
-                }
-
-                nozzle_obj.diameter     = njon["diameter"].get<float>();
-                nozzle_obj.max_temp     = njon["tm"].get<int>();
-                nozzle_obj.wear         = njon["wear"].get<int>();
-                if (nozzle_obj.diameter == 0.0f) {nozzle_obj.diameter = 0.4f;}
-                m_nozzle_data.nozzles.push_back(nozzle_obj);
-            }
-        }
-
-        if (device.contains("extruder")) {
-            json const& extruder = device["extruder"];
-
-            auto extder_data = ExtderData();
-            extder_data.total_extder_count        = get_flag_bits(extruder["state"].get<int>(), 0, 4);
-
-
-            extder_data.current_extder_id         = get_flag_bits(extruder["state"].get<int>(), 4, 4);
-            extder_data.target_extder_id          = get_flag_bits(extruder["state"].get<int>(), 8, 4);
-            extder_data.switch_extder_state       = (ExtruderSwitchState) get_flag_bits(extruder["state"].get<int>(), 12, 3);
-
-            if (m_extder_data.current_extder_id != extder_data.current_extder_id)
-            {
-                flag_update_nozzle = true;
-                targ_nozzle_id_from_pc = INVALID_NOZZLE_ID;
-            }
-            else if (extder_data.switch_extder_state == ES_SWITCHING_FAILED)
-            {
-                flag_update_nozzle = true;
-                targ_nozzle_id_from_pc = INVALID_NOZZLE_ID;
-            }
-
-            extder_data.current_loading_extder_id = get_flag_bits(extruder["state"].get<int>(), 15, 4);
-            extder_data.current_busy_for_loading  = get_flag_bits(extruder["state"].get<int>(), 19);
-
-            for (auto it = extruder["info"].begin(); it != extruder["info"].end(); it++) {
-
-                Extder extder_obj;
-                auto   njon = it.value();
-
-                extder_obj.id                  = njon["id"].get<int>();
-
-                extder_obj.filam_bak.clear();
-                is_support_show_filament_backup = njon.contains("filam_bak");
-                if (is_support_show_filament_backup)
-                {
-                    const json& filam_bak_items = njon["filam_bak"];
-                    for (const auto& filam_bak_item : filam_bak_items)
-                    {
-                        const auto& filam_bak_val = filam_bak_item.get<int>();
-                        extder_obj.filam_bak.emplace_back(filam_bak_val);
-                    }
-                }
-
-                extder_obj.enable_change_nozzle= get_flag_bits(njon["info"].get<int>(), 0);
-                extder_obj.ext_has_filament    = get_flag_bits(njon["info"].get<int>(), 1);
-                extder_obj.buffer_has_filament = get_flag_bits(njon["info"].get<int>(), 2);
-                extder_obj.nozzle_exist        = get_flag_bits(njon["info"].get<int>(), 3);
-                extder_obj.temp                = get_flag_bits(njon["temp"].get<int>(), 0, 16);
-                extder_obj.target_temp         = get_flag_bits(njon["temp"].get<int>(), 16, 16);
-
-                AmsSlot spre;
-                spre.slot_id  = std::to_string(get_flag_bits(njon["spre"].get<int>(), 0, 8));
-                spre.ams_id = std::to_string(get_flag_bits(njon["spre"].get<int>(), 8, 8));
-
-                AmsSlot snow;
-                snow.slot_id = std::to_string(get_flag_bits(njon["snow"].get<int>(), 0, 8));
-                snow.ams_id = std::to_string(get_flag_bits(njon["snow"].get<int>(), 8, 8));
-
-                AmsSlot star;
-                star.slot_id  = std::to_string(get_flag_bits(njon["star"].get<int>(), 0, 8));
-                star.ams_id = std::to_string(get_flag_bits(njon["star"].get<int>(), 8, 8));
-
-                extder_obj.nozzle_id = njon["hnow"].get<int>();
-                extder_obj.target_nozzle_id =  njon["htar"].get<int>();
-
-                extder_obj.spre      = spre;
-                extder_obj.snow      = snow;
-                extder_obj.star      = star;
-                extder_obj.ams_stat  = get_flag_bits(njon["stat"].get<int>(), 0, 16);
-                extder_obj.rfid_stat = get_flag_bits(njon["stat"].get<int>(), 16, 16);
-
-                //current nozzle info
-                if (extder_obj.nozzle_id == 0xff) {
-                    extder_obj.current_nozzle_type = NozzleType::ntUndefine;
-                    extder_obj.current_nozzle_diameter = 0.4f;
-                    extder_obj.current_nozzle_flow_type = NozzleFlowType::NONE_FLOWTYPE;
-                } else {
-                    for (auto i = 0; i < m_nozzle_data.nozzles.size(); i++) {
-                        if (m_nozzle_data.nozzles[i].id == extder_obj.nozzle_id) {
-                            extder_obj.current_nozzle_type      = m_nozzle_data.nozzles[i].nozzle_type;
-                            extder_obj.current_nozzle_diameter  = m_nozzle_data.nozzles[i].diameter;
-                            extder_obj.current_nozzle_flow_type = m_nozzle_data.nozzles[i].nozzle_flow;
-                        }
-                    }
-                }
-                extder_data.extders.push_back(extder_obj);
-            }
-
-            if (extder_data.extders.size() <= 0) {
-                // def data
-                extder_data.current_extder_id  = 0;
-                extder_data.target_extder_id   = 0;
-                extder_data.total_extder_count = 1;
-                Extder nozzle;
-                extder_data.extders.push_back(nozzle);
-            }
-
-            m_extder_data = extder_data;
-        }
-
-        if (device.contains("ctc")) {
-            json const& ctc = device["ctc"];
-            int state = get_flag_bits(ctc["state"].get<int>(), 0, 4);
-
-            if (ctc.contains("info")) {
-                json const &info = ctc["info"];
-                chamber_temp = get_flag_bits(info["temp"].get<int>(), 0, 16);
-                chamber_temp_target  = get_flag_bits(info["temp"].get<int>(), 16, 16);
-            }
-
-
-        }
+        if (device.contains("extruder")) { ExtderSystemParser::ParseV2_0(device["extruder"], m_extder_system);}
+        if (device.contains("ext_tool")) { DevExtensionToolParser::ParseV2_0(device["ext_tool"], m_extension_tool); }
     }
 }
 
-bool MachineObject::is_nozzle_data_invalid()
-{
-    for (const auto &ext : m_extder_data.extders)
-    {
-        if (ext.current_nozzle_type == NozzleType::ntUndefine ||
-            ext.current_nozzle_diameter <= 0.0f ||
-            ext.current_nozzle_flow_type == NozzleFlowType::NONE_FLOWTYPE) {
-            return true;
-        }
-    }
-
-    return false;
+static bool is_hex_digit(char c) {
+    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
 }
 
 int MachineObject::get_flag_bits(std::string str, int start, int count) const
@@ -6598,7 +4361,94 @@ int MachineObject::get_flag_bits(std::string str, int start, int count) const
         unsigned long long mask = (1ULL << count) - 1;
         int flag = (decimal_value >> start) & mask;
         return flag;
-    } catch (...) {
+    }
+    catch (...) {
+        return 0;
+    }
+}
+
+uint32_t MachineObject::get_flag_bits_no_border(std::string str, int start_idx, int count) const
+{
+    if (start_idx < 0 || count <= 0) return 0;
+
+    try {
+        // --- 1) trim ---
+        auto ltrim = [](std::string& s) {
+            s.erase(s.begin(), std::find_if(s.begin(), s.end(),
+                [](unsigned char ch) { return !std::isspace(ch); }));
+            };
+        auto rtrim = [](std::string& s) {
+            s.erase(std::find_if(s.rbegin(), s.rend(),
+                [](unsigned char ch) { return !std::isspace(ch); }).base(), s.end());
+            };
+        ltrim(str); rtrim(str);
+
+        // --- 2) remove 0x/0X prefix ---
+        if (str.size() >= 2 && str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) {
+            str.erase(0, 2);
+        }
+
+        // --- 3) keep only hex digits ---
+        std::string hex;
+        hex.reserve(str.size());
+        for (char c : str) {
+            if (std::isxdigit(static_cast<unsigned char>(c))) hex.push_back(c);
+        }
+        if (hex.empty()) return 0;
+
+        // --- 4) use size_t for all index/bit math ---
+        const size_t total_bits = hex.size() * 4ULL;
+
+        const size_t ustart = static_cast<size_t>(start_idx);
+        if (ustart >= total_bits) return 0;
+
+        const int int_bits = std::numeric_limits<uint32_t>::digits; // typically 32
+        const size_t need_bits = static_cast<size_t>(std::min(count, int_bits));
+
+        // [first_bit, last_bit]
+        const size_t first_bit = ustart;
+        const size_t last_bit = std::min(ustart + need_bits, total_bits) - 1ULL;
+        if (last_bit < first_bit) return 0;
+
+
+        const size_t right_index = hex.size() - 1ULL;
+
+        const size_t first_nibble = first_bit / 4ULL;
+        const size_t last_nibble = last_bit / 4ULL;
+
+        const size_t start_idx = right_index - last_nibble;
+        const size_t end_idx = right_index - first_nibble;
+        if (end_idx < start_idx) return 0;
+
+        const size_t sub_len = end_idx - start_idx + 1ULL;
+        if (end_idx >= hex.size()) return 0;
+
+        const std::string sub_hex = hex.substr(start_idx, sub_len);
+
+        unsigned long long chunk = std::stoull(sub_hex, nullptr, 16);
+
+        const unsigned nibble_offset = static_cast<unsigned>(first_bit % 4ULL);
+        const unsigned long long shifted =
+            (nibble_offset == 0U) ? chunk : (chunk >> nibble_offset);
+
+        uint32_t mask;
+        if (need_bits >= static_cast<size_t>(std::numeric_limits<uint32_t>::digits)) {
+            mask = std::numeric_limits<uint32_t>::max();
+        }
+        else {
+            mask = static_cast<uint32_t>((1ULL << need_bits) - 1ULL);
+        }
+
+        const uint32_t val = static_cast<uint32_t>(shifted & mask);
+        return val;
+    }
+    catch (const std::invalid_argument&) {
+        return 0;
+    }
+    catch (const std::out_of_range&) {
+        return 0;
+    }
+    catch (...) {
         return 0;
     }
 }
@@ -6667,7 +4517,7 @@ void MachineObject::update_filament_list()
 
         for (auto it = filament_list.begin(); it != filament_list.end(); it++) {
             if (m_filament_list.find(it->first) != m_filament_list.end()) {
-                assert(it->first.size() == 8 && it->first[0] == 'P');
+               // assert(it->first.size() == 8 && it->first[0] == 'P');
 
                 if (it->second.first != m_filament_list[it->first].first) {
                     BOOST_LOG_TRIVIAL(info) << "old min temp is not equal to new min temp and filament id: " << it->first;
@@ -6683,7 +4533,7 @@ void MachineObject::update_filament_list()
             }
         }
 
-        for (auto it = m_filament_list.begin(); it != m_filament_list.end(); it++) { m_checked_filament.erase(it->first); }
+        for (auto it = m_filament_list.begin(); it != m_filament_list.end(); it++) { m_checked_filament.insert(it->first); }
 
         m_filament_list = filament_list;
     }
@@ -6694,10 +4544,10 @@ void MachineObject::update_printer_preset_name()
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " " << __LINE__ << "start update preset_name";
     PresetBundle *     preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     if (!preset_bundle) return;
-    auto               printer_model = MachineObject::get_preset_printer_model_name(this->printer_type);
+    auto               printer_model = DevPrinterConfigUtil::get_printer_display_name(this->printer_type);
     std::set<std::string> diameter_set;
-    for (auto &nozzle : m_extder_data.extders) {
-        float diameter = nozzle.current_nozzle_diameter;
+    for (auto &nozzle : m_extder_system->m_extders) {
+        float diameter = nozzle.GetNozzleDiameter();
         std::ostringstream stream;
         stream << std::fixed << std::setprecision(1) << diameter;
         std::string nozzle_diameter_str = stream.str();
@@ -6729,16 +4579,23 @@ void MachineObject::update_printer_preset_name()
 void MachineObject::check_ams_filament_valid()
 {
     PresetBundle * preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
-    auto printer_model = MachineObject::get_preset_printer_model_name(this->printer_type);
+    auto printer_model = DevPrinterConfigUtil::get_printer_display_name(this->printer_type);
     std::map<std::string, std::set<std::string>> need_checked_filament_id;
-    for (auto &ams_pair : amsList) {
+    for (auto &ams_pair : m_fila_system->GetAmsList()) {
         auto ams_id = ams_pair.first;
         auto &ams = ams_pair.second;
         std::ostringstream stream;
-        if (ams->nozzle < 0 || ams->nozzle >= m_extder_data.extders.size()) {
+
+        const auto& uniq_extruder_id = ams->GetUniqueBindedExtruderId();
+        if (!uniq_extruder_id.has_value()) {
+            continue;
+        }
+
+        int ext_id = uniq_extruder_id.value();
+        if (ext_id < 0 || ext_id >= m_extder_system->GetTotalExtderCount()) {
             return;
         }
-        stream << std::fixed << std::setprecision(1) << m_extder_data.extders[ams->nozzle].current_nozzle_diameter;
+        stream << std::fixed << std::setprecision(1) << m_extder_system->GetNozzleDiameter(ext_id);
         std::string nozzle_diameter_str = stream.str();
         assert(nozzle_diameter_str.size() == 3);
         if (m_nozzle_filament_data.find(nozzle_diameter_str) == m_nozzle_filament_data.end()) {
@@ -6748,10 +4605,10 @@ void MachineObject::check_ams_filament_valid()
         auto &data = m_nozzle_filament_data[nozzle_diameter_str];
         auto &filament_list = data.filament_list;
         auto &checked_filament = data.checked_filament;
-        for (const auto &[slot_id, curr_tray] : ams->trayList) {
+        for (const auto &[slot_id, curr_tray] : ams->GetTrays()) {
 
             if (curr_tray->setting_id.size() == 8 && curr_tray->setting_id[0] == 'P' && filament_list.find(curr_tray->setting_id) == filament_list.end()) {
-                if (checked_filament.find(curr_tray->setting_id) == checked_filament.end()) {
+                if (checked_filament.find(curr_tray->setting_id) != checked_filament.end()) {
                     need_checked_filament_id[nozzle_diameter_str].insert(curr_tray->setting_id);
                     wxColour color = *wxWHITE;
                     char     col_buf[10];
@@ -6768,7 +4625,7 @@ void MachineObject::check_ams_filament_valid()
                 }
             }
             if (curr_tray->setting_id.size() == 8 && curr_tray->setting_id[0] == 'P' && curr_tray->nozzle_temp_min != "" && curr_tray->nozzle_temp_max != "") {
-                if (checked_filament.find(curr_tray->setting_id) == checked_filament.end()) {
+                if (checked_filament.find(curr_tray->setting_id) != checked_filament.end()) {
                     need_checked_filament_id[nozzle_diameter_str].insert(curr_tray->setting_id);
                     try {
                         std::string preset_setting_id;
@@ -6781,7 +4638,7 @@ void MachineObject::check_ams_filament_valid()
                                                     << slot_id << "filament_id: " << curr_tray->setting_id;
 
 
-                            command_ams_filament_settings(std::stoi(ams_id), std::stoi(slot_id), curr_tray->setting_id, preset_setting_id, curr_tray->color, curr_tray->type,
+                            command_ams_filament_settings(std::stoi(ams_id), std::stoi(slot_id), curr_tray->setting_id, preset_setting_id, curr_tray->color, curr_tray->m_fila_type,
                                                           std::stoi(curr_tray->nozzle_temp_min), std::stoi(curr_tray->nozzle_temp_max));
                         }
                         continue;
@@ -6796,11 +4653,11 @@ void MachineObject::check_ams_filament_valid()
     for (auto vt_tray : vt_slot) {
         int vt_id = std::stoi(vt_tray.id);
         int index = 255 - vt_id;
-        if (index >= m_extder_data.total_extder_count) {
-            BOOST_LOG_TRIVIAL(error) << " vt_tray id map for nozzle id is not exist, index is: " << index << " nozzle count" << m_extder_data.total_extder_count;
+        if (index >= m_extder_system->GetTotalExtderCount()) {
+            BOOST_LOG_TRIVIAL(error) << " vt_tray id map for nozzle id is not exist, index is: " << index << " nozzle count" << m_extder_system->GetTotalExtderCount();
             continue;
         }
-        auto diameter = m_extder_data.extders[index].current_nozzle_diameter;
+        auto diameter = m_extder_system->GetNozzleDiameter(index);
         std::ostringstream stream;
         stream << std::fixed << std::setprecision(1) << diameter;
         std::string nozzle_diameter_str = stream.str();
@@ -6811,7 +4668,7 @@ void MachineObject::check_ams_filament_valid()
         auto &checked_filament = data.checked_filament;
         auto &filament_list    = data.filament_list;
         if (vt_tray.setting_id.size() == 8 && vt_tray.setting_id[0] == 'P' && filament_list.find(vt_tray.setting_id) == filament_list.end()) {
-            if (checked_filament.find(vt_tray.setting_id) == checked_filament.end()) {
+            if (checked_filament.find(vt_tray.setting_id) != checked_filament.end()) {
                 need_checked_filament_id[nozzle_diameter_str].insert(vt_tray.setting_id);
                 wxColour color = *wxWHITE;
                 char     col_buf[10];
@@ -6826,15 +4683,15 @@ void MachineObject::check_ams_filament_valid()
             }
         }
         if (vt_tray.setting_id.size() == 8 && vt_tray.setting_id[0] == 'P' && vt_tray.nozzle_temp_min != "" && vt_tray.nozzle_temp_max != "") {
-            if (checked_filament.find(vt_tray.setting_id) == checked_filament.end()) {
+            if (checked_filament.find(vt_tray.setting_id) != checked_filament.end()) {
                 need_checked_filament_id[nozzle_diameter_str].insert(vt_tray.setting_id);
                 try {
                     std::string        preset_setting_id;
                     PresetBundle *     preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
                     std::ostringstream stream;
-                    stream << std::fixed << std::setprecision(1) << m_extder_data.extders[MAIN_NOZZLE_ID].current_nozzle_diameter;
+                    stream << std::fixed << std::setprecision(1) << m_extder_system->GetNozzleDiameter(MAIN_EXTRUDER_ID);
                     std::string nozzle_diameter_str = stream.str();
-                    bool        is_equation = preset_bundle->check_filament_temp_equation_by_printer_type_and_nozzle_for_mas_tray(MachineObject::get_preset_printer_model_name(
+                    bool        is_equation = preset_bundle->check_filament_temp_equation_by_printer_type_and_nozzle_for_mas_tray(DevPrinterConfigUtil::get_printer_display_name(
                                                                                                                                this->printer_type),
                                                                                                                            nozzle_diameter_str, vt_tray.setting_id,
                                                                                                                            vt_tray.tag_uid, vt_tray.nozzle_temp_min,
@@ -6842,7 +4699,7 @@ void MachineObject::check_ams_filament_valid()
                     if (!is_equation) {
                         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " " << __LINE__
                                                 << " vt_tray filament is not match min max temp and reset, filament_id: " << vt_tray.setting_id;
-                        command_ams_filament_settings(vt_id, 0, vt_tray.setting_id, preset_setting_id, vt_tray.color, vt_tray.type, std::stoi(vt_tray.nozzle_temp_min),
+                        command_ams_filament_settings(vt_id, 0, vt_tray.setting_id, preset_setting_id, vt_tray.color, vt_tray.m_fila_type, std::stoi(vt_tray.nozzle_temp_min),
                                                           std::stoi(vt_tray.nozzle_temp_max));
 
                     }
@@ -6857,27 +4714,9 @@ void MachineObject::check_ams_filament_valid()
         auto &diameter = diameter_pair.first;
         auto &data     = diameter_pair.second;
         for (auto &filament_id : need_checked_filament_id[diameter]) {
-            data.checked_filament.insert(filament_id);
+            data.checked_filament.erase(filament_id);
         }
     }
-}
-
-int MachineObject::command_handle_response(const json &response)
-{
-    if (!response.contains("sequence_id")) {
-        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ", error reponse.";
-        return -1;
-    }
-
-    std::string  reply = response["sequence_id"].get<std::string>();
-    auto it    = m_callback_list.find(reply);
-    if (it != m_callback_list.end()) {
-        if (it->second)
-            it->second(response);
-        m_callback_list.erase(it);
-    }
-
-    return 0;
 }
 
 void MachineObject::command_set_door_open_check(DoorOpenCheckState state)
@@ -6893,13 +4732,12 @@ void MachineObject::command_set_door_open_check(DoorOpenCheckState state)
          default: assert(0); return;
     }
 
-    if (publish_json(j.dump()) == 0)
+    if (publish_json(j) == 0)
     {
         xcam_door_open_check = state;
         xcam_door_open_check_start_time = time(nullptr);
     }
 }
-
 
 void MachineObject::command_set_save_remote_print_file_to_storage(bool save)
 {
@@ -6910,7 +4748,7 @@ void MachineObject::command_set_save_remote_print_file_to_storage(bool save)
         j["system"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
         j["system"]["config"] = save ? true : false;
 
-        if (publish_json(j.dump()) == 0)
+        if (publish_json(j) == 0)
         {
             xcam__save_remote_print_file_to_storage = save;
             xcam__save_remote_print_file_to_storage_start_time = time(nullptr);
@@ -6918,1158 +4756,156 @@ void MachineObject::command_set_save_remote_print_file_to_storage(bool save)
     }
 }
 
-bool DeviceManager::EnableMultiMachine = false;
-bool DeviceManager::key_field_only = false;
-
-std::vector<float> nozzle_diameter_list{ 0.2f,0.4f,0.6f,0.8f };
-std::vector<std::string> nozzle_type_list {"hardened_steel", "stainless_steel", "tungsten_carbide"};
-
-DeviceManager::DeviceManager(NetworkAgent* agent)
+wxString MachineObject::get_nozzle_replace_url() const
 {
-    m_agent = agent;
-    m_refresher = new DeviceManagerRefresher(this);
-}
+    const wxString& strLanguage = GUI::wxGetApp().app_config->get("language");
+    const wxString& lan_code = strLanguage.BeforeFirst('_');
 
-DeviceManager::~DeviceManager()
-{
-    delete m_refresher;
-
-    for (auto it = localMachineList.begin(); it != localMachineList.end(); it++) {
-        if (it->second) {
-            delete it->second;
-            it->second = nullptr;
-        }
-    }
-    localMachineList.clear();
-
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        if (it->second) {
-            delete it->second;
-            it->second = nullptr;
-        }
-    }
-    userMachineList.clear();
-}
-
-
-float DeviceManager::nozzle_diameter_conver(int diame)
-{
-    if (diame < nozzle_diameter_list.size() && diame >= 0) {
-        return nozzle_diameter_list[diame];
-    }
-    return 0.4f;
-}
-
-int DeviceManager::nozzle_diameter_conver(float diame)
-{
-    int index = -1;
-    for (int i = 0; i < nozzle_diameter_list.size(); i++) {
-        if (nozzle_diameter_list[i] == diame) {
-            index = i;
-        }
-    }
-    return index;
-}
-
-std::string DeviceManager::nozzle_type_conver(int type)
-{
-    if (type < nozzle_type_list.size() && type >= 0) {
-        return nozzle_type_list[type];
-    }
-    return "";
-}
-
-int DeviceManager::nozzle_type_conver(std::string& type)
-{
-    int index = -1;
-    for (int i = 0; i < nozzle_type_list.size(); i++) {
-        if (nozzle_type_list[i] == type) {
-            index = i;
-        }
-    }
-    return index;
-}
-
-void DeviceManager::set_agent(NetworkAgent* agent)
-{
-    m_agent = agent;
-}
-
-void DeviceManager::start_refresher() { m_refresher->Start(); }
-void DeviceManager::stop_refresher() { m_refresher->Stop(); }
-void DeviceManager::keep_alive()
-{
-    MachineObject* obj = this->get_selected_machine();
-    if (obj) {
-        if (obj->keep_alive_count == 0) {
-            obj->last_keep_alive = std::chrono::system_clock::now();
-        }
-        obj->keep_alive_count++;
-        std::chrono::system_clock::time_point start = std::chrono::system_clock::now();
-        auto internal = std::chrono::duration_cast<std::chrono::milliseconds>(start - obj->last_keep_alive);
-        if (internal.count() > TIMEOUT_FOR_KEEPALIVE && (internal.count() < 1000 * 60 * 60 * 300) ) {
-            BOOST_LOG_TRIVIAL(info) << "keep alive = " << internal.count() << ", count = " << obj->keep_alive_count;
-            obj->command_request_push_all();
-            obj->last_keep_alive = start;
-        }
-        else if(obj->m_push_count == 0){
-            BOOST_LOG_TRIVIAL(info) << "keep alive = " << internal.count() << ", push_count = 0, count = " << obj->keep_alive_count;
-            obj->command_request_push_all();
-            obj->last_keep_alive = start;
-        }
-    }
-}
-
-void DeviceManager::check_pushing()
-{
-    keep_alive();
-    MachineObject* obj = this->get_selected_machine();
-
-    std::chrono::system_clock::time_point start = std::chrono::system_clock::now();
-    auto internal = std::chrono::duration_cast<std::chrono::milliseconds>(start - obj->last_update_time);
-
-    if (obj && !obj->is_support_mqtt_alive) {
-        if (internal.count() > TIMEOUT_FOR_STRAT && internal.count() < 1000 * 60 * 60 * 300) {
-            BOOST_LOG_TRIVIAL(info) << "command_pushing: diff = " << internal.count();
-            obj->command_pushing("start");
-        }
+    const json& link_map = DevPrinterConfigUtil::get_json_from_config(printer_type, "print", "nozzle_replace_wiki");
+    if (link_map.contains(lan_code.ToStdString())) {
+        return link_map[lan_code.ToStdString()].get<wxString>();
     }
 
-    /*check local tunnel state*/
-    if (obj && obj->nt_use_local_tunnel && internal.count() > PUSHINFO_TIMEOUT) {
-        obj->nt_restore_cloud_tunnel();
-        BOOST_LOG_TRIVIAL(info) << "Unable to receive more data in LAN tunnel";
-    }
+    if (link_map.contains("en")){
+        return link_map["en"].get<wxString>();
+    }/*retry with en*/
+
+    return "https://wiki.bambulab.com/en/h2/maintenance/replace-hotend";
 }
 
-void DeviceManager::on_machine_alive(std::string json_str)
+std::string MachineObject::get_error_code_str(int error_code)
 {
-    try {
-        //BOOST_LOG_TRIVIAL(trace) << "DeviceManager::SsdpDiscovery, json" << json_str;
-        json j = json::parse(json_str);
-        std::string dev_name        = j["dev_name"].get<std::string>();
-        std::string dev_id          = j["dev_id"].get<std::string>();
-        std::string dev_ip          = j["dev_ip"].get<std::string>();
-        std::string printer_type_str= j["dev_type"].get<std::string>();
-        std::string printer_signal  = j["dev_signal"].get<std::string>();
-        std::string connect_type    = j["connect_type"].get<std::string>();
-        std::string bind_state      = j["bind_state"].get<std::string>();
+    if (error_code < 0) { return std::string();}
 
-        if (connect_type == "farm") {
-            connect_type ="lan";
-            bind_state   = "free";
-        }
-
-        std::string sec_link = "";
-        std::string ssdp_version = "";
-        if (j.contains("sec_link")) {
-            sec_link = j["sec_link"].get<std::string>();
-        }
-        if (j.contains("ssdp_version")) {
-            ssdp_version = j["ssdp_version"].get<std::string>();
-        }
-        std::string connection_name = "";
-        if (j.contains("connection_name")) {
-            connection_name = j["connection_name"].get<std::string>();
-        }
-
-        MachineObject* obj;
-
-        /* update userMachineList info */
-        auto it = userMachineList.find(dev_id);
-        if (it != userMachineList.end()) {
-            if (it->second->dev_ip != dev_ip ||
-                it->second->bind_state != bind_state ||
-                it->second->bind_sec_link != sec_link ||
-                it->second->dev_connection_type != connect_type ||
-                it->second->bind_ssdp_version != ssdp_version)
-            {
-                if (it->second->bind_state != bind_state) {
-                    OnMachineBindStateChanged(it->second, bind_state);
-                }
-
-                it->second->dev_ip              = dev_ip;
-                it->second->bind_state          = bind_state;
-                it->second->bind_sec_link       = sec_link;
-                it->second->dev_connection_type = connect_type;
-                it->second->bind_ssdp_version   = ssdp_version;
-                BOOST_LOG_TRIVIAL(trace) << "DeviceManager::SsdpDiscovery, update userMachineList json" << json_str;
-            }
-        }
-
-        /* update localMachineList */
-        it = localMachineList.find(dev_id);
-        if (it != localMachineList.end()) {
-            // update properties
-            /* ip changed */
-            obj = it->second;
-
-            if (obj->dev_ip.compare(dev_ip) != 0) {
-                if ( connection_name.empty() ) {
-                    BOOST_LOG_TRIVIAL(info) << "MachineObject IP changed from " << Slic3r::GUI::wxGetApp().format_IP(obj->dev_ip) << " to " << Slic3r::GUI::wxGetApp().format_IP(dev_ip);
-                    obj->dev_ip = dev_ip;
-                }
-                else {
-                    if ( obj->dev_connection_name.empty() || obj->dev_connection_name.compare(connection_name) == 0) {
-                        BOOST_LOG_TRIVIAL(info) << "MachineObject IP changed from " << Slic3r::GUI::wxGetApp().format_IP(obj->dev_ip) << " to " << Slic3r::GUI::wxGetApp().format_IP(dev_ip) << " connection_name is " << connection_name;
-                        if(obj->dev_connection_name.empty()){obj->dev_connection_name = connection_name;}
-                        obj->dev_ip = dev_ip;
-                    }
-
-                }
-                /* ip changed reconnect mqtt */
-            }
-
-            if (obj->wifi_signal != printer_signal ||
-                obj->dev_connection_type != connect_type ||
-                obj->bind_state != bind_state ||
-                obj->bind_sec_link != sec_link ||
-                obj->bind_ssdp_version != ssdp_version ||
-                obj->printer_type != MachineObject::parse_printer_type(printer_type_str))
-            {
-                obj->wifi_signal         = printer_signal;
-                obj->dev_connection_type = connect_type;
-                obj->bind_state          = bind_state;
-                obj->bind_sec_link       = sec_link;
-                obj->bind_ssdp_version   = ssdp_version;
-                obj->printer_type        = MachineObject::parse_printer_type(printer_type_str);
-                BOOST_LOG_TRIVIAL(trace) << "DeviceManager::SsdpDiscovery, update localMachineList json" << json_str;
-            }
-
-            // U0 firmware
-            if (obj->dev_connection_type.empty() && obj->bind_state.empty())
-                obj->bind_state = "free";
-
-            //BOOST_LOG_TRIVIAL(debug) << "SsdpDiscovery:: Update Machine Info, printer_sn = " << dev_id << ", signal = " << printer_signal;
-            obj->last_alive = Slic3r::Utils::get_current_time_utc();
-            obj->m_is_online = true;
-
-            /* if (!obj->dev_ip.empty()) {
-                 Slic3r::GUI::wxGetApp().app_config->set_str("ip_address", obj->dev_id, obj->dev_ip);
-                 Slic3r::GUI::wxGetApp().app_config->save();
-             }*/
-        }
-        else {
-            /* insert a new machine */
-            obj = new MachineObject(m_agent, dev_name, dev_id, dev_ip);
-            obj->printer_type = MachineObject::parse_printer_type(printer_type_str);
-            obj->wifi_signal = printer_signal;
-            obj->dev_connection_type = connect_type;
-            obj->bind_state     = bind_state;
-            obj->bind_sec_link  = sec_link;
-            obj->dev_connection_name = connection_name;
-            obj->bind_ssdp_version = ssdp_version;
-            obj->m_is_online = true;
-
-            //load access code
-            AppConfig* config = Slic3r::GUI::wxGetApp().app_config;
-            if (config) {
-                obj->set_access_code(Slic3r::GUI::wxGetApp().app_config->get("access_code", dev_id));
-                obj->set_user_access_code(Slic3r::GUI::wxGetApp().app_config->get("user_access_code", dev_id));
-            }
-            localMachineList.insert(std::make_pair(dev_id, obj));
-
-            /* if (!obj->dev_ip.empty()) {
-                 Slic3r::GUI::wxGetApp().app_config->set_str("ip_address", obj->dev_id, obj->dev_ip);
-                 Slic3r::GUI::wxGetApp().app_config->save();
-             }*/
-            BOOST_LOG_TRIVIAL(info) << "SsdpDiscovery::New Machine, ip= " << Slic3r::GUI::wxGetApp().format_IP(dev_ip) << ", printer_name= " << dev_name
-                                    << ", printer_type= " << printer_type_str << ", con_type= "
-                                    << connect_type <<", signal= " << printer_signal << ", bind_state= " << bind_state;
-        }
-    }
-    catch (...) {
-        ;
-    }
+    char buf[32];
+    ::sprintf(buf, "%08X", error_code);
+    std::string print_error_str = std::string(buf);
+    if (print_error_str.size() > 4) { print_error_str.insert(4, "-"); }
+    return print_error_str;
 }
 
-MachineObject* DeviceManager::insert_local_device(std::string dev_name, std::string dev_id, std::string dev_ip, std::string connection_type, std::string bind_state, std::string version, std::string access_code)
+void MachineObject::add_command_error_code_dlg(int command_err, json action_json)
 {
-    MachineObject* obj;
-    obj = new MachineObject(m_agent, dev_name, dev_id, dev_ip);
-    obj->printer_type = MachineObject::parse_printer_type("C11");
-    obj->dev_connection_type = connection_type;
-    obj->bind_state = bind_state;
-    obj->bind_sec_link = "secure";
-    obj->bind_ssdp_version = version;
-    obj->m_is_online = true;
-    obj->set_access_code(access_code, false);
-    obj->set_user_access_code(access_code, false);
-    return obj;
-}
-
-void DeviceManager::disconnect_all()
-{
-
-}
-
-int DeviceManager::query_bind_status(std::string &msg)
-{
-    if (!m_agent) {
-        msg = "";
-        return -1;
-    }
-
-    BOOST_LOG_TRIVIAL(trace) << "DeviceManager::query_bind_status";
-    std::map<std::string, MachineObject*>::iterator it;
-    std::vector<std::string> query_list;
-    for (it = localMachineList.begin(); it != localMachineList.end(); it++) {
-        query_list.push_back(it->first);
-    }
-
-    unsigned int http_code;
-    std::string http_body;
-    int result = m_agent->query_bind_status(query_list, &http_code, &http_body);
-
-    if (result < 0) {
-        msg = (boost::format("code=%1%,body=%2") % http_code % http_body).str();
-    } else {
-        msg = "";
-        try {
-            json j = json::parse(http_body);
-            if (j.contains("bind_list")) {
-
-                for (auto& item : j["bind_list"]) {
-                    auto it = localMachineList.find(item["dev_id"].get<std::string>());
-                    if (it != localMachineList.end()) {
-                        if (!item["user_id"].is_null())
-                            it->second->bind_user_id = item["user_id"].get<std::string>();
-                        if (!item["user_name"].is_null())
-                            it->second->bind_user_name = item["user_name"].get<std::string>();
-                        else
-                            it->second->bind_user_name = "Free";
-                    }
-                }
-            }
-        } catch(...) {
-            ;
-        }
-    }
-    return result;
-}
-
-MachineObject* DeviceManager::get_local_selected_machine()
-{
-    return get_local_machine(local_selected_machine);
-}
-
-void DeviceManager::reload_printer_settings()
-{
-    for (auto obj : this->userMachineList)
-        obj.second->reload_printer_settings();
-}
-
-MachineObject* DeviceManager::get_default_machine() {
-
-    std::string dev_id;
-    if (m_agent) {
-        m_agent->get_user_selected_machine();
-    }
-    if (dev_id.empty()) return nullptr;
-
-    auto it = userMachineList.find(dev_id);
-    if (it == userMachineList.end()) return nullptr;
-    return it->second;
-}
-
-MachineObject* DeviceManager::get_local_machine(std::string dev_id)
-{
-    if (dev_id.empty()) return nullptr;
-    auto it = localMachineList.find(dev_id);
-    if (it == localMachineList.end()) return nullptr;
-    return it->second;
-}
-
-void DeviceManager::erase_user_machine(std::string dev_id)
-{
-    userMachineList.erase(dev_id);
-}
-
-MachineObject* DeviceManager::get_user_machine(std::string dev_id)
-{
-    if (!Slic3r::GUI::wxGetApp().is_user_login())
-        return nullptr;
-
-    std::map<std::string, MachineObject*>::iterator it = userMachineList.find(dev_id);
-    if (it == userMachineList.end()) return nullptr;
-    return it->second;
-}
-
-MachineObject* DeviceManager::get_my_machine(std::string dev_id)
-{
-    auto list = get_my_machine_list();
-    auto it = list.find(dev_id);
-    if (it != list.end()) {
-        return it->second;
-    }
-    return nullptr;
-}
-
-void DeviceManager::clean_user_info()
-{
-    BOOST_LOG_TRIVIAL(trace) << "DeviceManager::clean_user_info";
-    // reset selected_machine
-    selected_machine = "";
-    local_selected_machine = "";
-
-    // clean access code
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        it->second->set_access_code("");
-    }
-    // clean user list
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        if (it->second) {
-            delete it->second;
-            it->second = nullptr;
-        }
-    }
-    userMachineList.clear();
-}
-
-bool DeviceManager::set_selected_machine(std::string dev_id, bool need_disconnect)
-{
-    BOOST_LOG_TRIVIAL(info) << "set_selected_machine=" << dev_id;
-    auto my_machine_list = get_my_machine_list();
-    auto it = my_machine_list.find(dev_id);
-
-    // disconnect last
-    auto last_selected = my_machine_list.find(selected_machine);
-    if (last_selected != my_machine_list.end()) {
-        last_selected->second->m_active_state = MachineObject::NotActive;
-        if (last_selected->second->connection_type() == "lan") {
-            if (last_selected->second->is_connecting() && !need_disconnect)
-                return false;
-
-            if (!need_disconnect) {m_agent->disconnect_printer(); }
-        }
-    }
-
-    // connect curr
-    if (it != my_machine_list.end()) {
-        if (selected_machine == dev_id) {
-            if (it->second->connection_type() != "lan") {
-                // only reset update time
-                it->second->reset_update_time();
-
-                // check subscribe state
-                Slic3r::GUI::wxGetApp().on_start_subscribe_again(dev_id);
-
-                return true;
-            } else {
-                // lan mode printer reconnect printer
-                if (m_agent) {
-                    if (!need_disconnect) {m_agent->disconnect_printer();}
-                    it->second->reset();
-#if !BBL_RELEASE_TO_PUBLIC
-                    it->second->connect(Slic3r::GUI::wxGetApp().app_config->get("enable_ssl_for_mqtt") == "true" ? true : false);
-#else
-                    it->second->connect(it->second->local_use_ssl_for_mqtt);
-#endif
-                    it->second->set_lan_mode_connection_state(true);
-                }
-            }
-        } else {
-            if (m_agent) {
-                if (it->second->connection_type() != "lan" || it->second->connection_type().empty()) {
-                    if (m_agent->get_user_selected_machine() == dev_id) {
-                        it->second->reset_update_time();
-                        it->second->nt_reset_data();
-                    }
-                    else {
-                        BOOST_LOG_TRIVIAL(info) << "static: set_selected_machine: same dev_id = " << dev_id;
-                        m_agent->set_user_selected_machine(dev_id);
-                        it->second->reset();
-                    }
-                } else {
-                    BOOST_LOG_TRIVIAL(info) << "static: set_selected_machine: same dev_id = empty";
-                    it->second->reset();
-#if !BBL_RELEASE_TO_PUBLIC
-                    it->second->connect(Slic3r::GUI::wxGetApp().app_config->get("enable_ssl_for_mqtt") == "true" ? true : false);
-#else
-                    it->second->connect(it->second->local_use_ssl_for_mqtt);
-#endif
-                    m_agent->set_user_selected_machine(dev_id);
-                    it->second->set_lan_mode_connection_state(true);
-                }
-            }
-        }
-        for (auto& data : it->second->m_nozzle_filament_data) {
-            data.second.checked_filament.clear();
-        }
-    }
-    selected_machine = dev_id;
-    return true;
-}
-
-MachineObject* DeviceManager::get_selected_machine()
-{
-    if (selected_machine.empty()) return nullptr;
-
-    MachineObject* obj = get_user_machine(selected_machine);
-    if (obj)
-        return obj;
-
-    // return local machine has access code
-    auto it = localMachineList.find(selected_machine);
-    if (it != localMachineList.end()) {
-        if (it->second->has_access_right())
-            return it->second;
-    }
-    return nullptr;
-}
-
-void DeviceManager::add_user_subscribe()
-{
-    /* user machine */
-    std::vector<std::string> dev_list;
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        dev_list.push_back(it->first);
-        BOOST_LOG_TRIVIAL(trace) << "add_user_subscribe: " << it->first;
-    }
-    m_agent->add_subscribe(dev_list);
-}
-
-void DeviceManager::del_user_subscribe()
-{
-    /* user machine */
-    std::vector<std::string> dev_list;
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        dev_list.push_back(it->first);
-        BOOST_LOG_TRIVIAL(trace) << "del_user_subscribe: " << it->first;
-    }
-    m_agent->del_subscribe(dev_list);
-}
-
-void DeviceManager::subscribe_device_list(std::vector<std::string> dev_list)
-{
-    std::vector<std::string> unsub_list;
-    subscribe_list_cache.clear();
-    for (auto& it : subscribe_list_cache) {
-        if (it != selected_machine) {
-            unsub_list.push_back(it);
-            BOOST_LOG_TRIVIAL(trace) << "subscribe_device_list: unsub dev id = " << it;
-        }
-    }
-    BOOST_LOG_TRIVIAL(trace) << "subscribe_device_list: unsub_list size = " << unsub_list.size();
-
-    if (!selected_machine.empty()) {
-        subscribe_list_cache.push_back(selected_machine);
-    }
-    for (auto& it : dev_list) {
-        subscribe_list_cache.push_back(it);
-        BOOST_LOG_TRIVIAL(trace) << "subscribe_device_list: sub dev id = " << it;
-    }
-    BOOST_LOG_TRIVIAL(trace) << "subscribe_device_list: sub_list size = " << subscribe_list_cache.size();
-    if (!unsub_list.empty())
-        m_agent->del_subscribe(unsub_list);
-    if (!dev_list.empty())
-        m_agent->add_subscribe(subscribe_list_cache);
-}
-
-std::map<std::string, MachineObject*> DeviceManager::get_my_machine_list()
-{
-    std::map<std::string, MachineObject*> result;
-
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        if (!it->second)
-            continue;
-        if (!it->second->is_lan_mode_printer())
-            result.insert(std::make_pair(it->first, it->second));
-    }
-
-    for (auto it = localMachineList.begin(); it != localMachineList.end(); it++) {
-        if (!it->second)
-            continue;
-        if (it->second->has_access_right() && it->second->is_avaliable() && it->second->is_lan_mode_printer()) {
-            // remove redundant in userMachineList
-            if (result.find(it->first) == result.end()) {
-                result.emplace(std::make_pair(it->first, it->second));
-            }
-        }
-    }
-    return result;
-}
-
-std::map<std::string, MachineObject*> DeviceManager::get_my_cloud_machine_list()
-{
-    std::map<std::string, MachineObject*> result;
-
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        if (!it->second)
-            continue;
-        if (!it->second->is_lan_mode_printer())
-            result.emplace(*it);
-    }
-    return result;
-}
-
-std::string DeviceManager::get_first_online_user_machine() {
-    for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-        if (it->second && it->second->is_online()) {
-            return it->second->dev_id;
-        }
-    }
-    return "";
-}
-
-void DeviceManager::modify_device_name(std::string dev_id, std::string dev_name)
-{
-    BOOST_LOG_TRIVIAL(trace) << "modify_device_name";
-    if (m_agent) {
-        int result = m_agent->modify_printer_name(dev_id, dev_name);
-        if (result == 0) {
-            update_user_machine_list_info();
-        }
-    }
-}
-
-void DeviceManager::parse_user_print_info(std::string body)
-{
-    BOOST_LOG_TRIVIAL(trace) << "DeviceManager::parse_user_print_info";
-    std::lock_guard<std::mutex> lock(listMutex);
-    std::set<std::string> new_list;
-    try {
-        json j = json::parse(body);
-        if (j.contains("devices") && !j["devices"].is_null()) {
-            for (auto& elem : j["devices"]) {
-                MachineObject* obj = nullptr;
-                std::string dev_id;
-                if (!elem["dev_id"].is_null()) {
-                    dev_id = elem["dev_id"].get<std::string>();
-                    new_list.insert(dev_id);
-                }
-                std::map<std::string, MachineObject*>::iterator iter = userMachineList.find(dev_id);
-                if (iter != userMachineList.end()) {
-                    /* update field */
-                    obj = iter->second;
-                    obj->dev_id = dev_id;
-                }
-                else {
-                    obj = new MachineObject(m_agent, "", "", "");
-                    if (m_agent) {
-                        obj->set_bind_status(m_agent->get_user_name());
-                    }
-
-                    if (obj->dev_ip.empty()) {
-                        obj->dev_ip = Slic3r::GUI::wxGetApp().app_config->get("ip_address", dev_id);
-                    }
-                    userMachineList.insert(std::make_pair(dev_id, obj));
-                }
-
-                if (!obj) continue;
-
-                if (!elem["dev_id"].is_null())
-                    obj->dev_id = elem["dev_id"].get<std::string>();
-                if (!elem["dev_name"].is_null())
-                    obj->dev_name = elem["dev_name"].get<std::string>();
-                if (!elem["dev_online"].is_null())
-                    obj->m_is_online = elem["dev_online"].get<bool>();
-                if (elem.contains("dev_model_name") && !elem["dev_model_name"].is_null())
-                    obj->printer_type = elem["dev_model_name"].get<std::string>();
-                if (!elem["task_status"].is_null())
-                    obj->iot_print_status = elem["task_status"].get<std::string>();
-                if (elem.contains("dev_product_name") && !elem["dev_product_name"].is_null())
-                    obj->product_name = elem["dev_product_name"].get<std::string>();
-                if (elem.contains("dev_access_code") && !elem["dev_access_code"].is_null()) {
-                    std::string acc_code = elem["dev_access_code"].get<std::string>();
-                    acc_code.erase(std::remove(acc_code.begin(), acc_code.end(), '\n'), acc_code.end());
-                    obj->set_access_code(acc_code);
-                }
-            }
-
-            //remove MachineObject from userMachineList
-            std::map<std::string, MachineObject*>::iterator iterat;
-            for (iterat = userMachineList.begin(); iterat != userMachineList.end(); ) {
-                if (new_list.find(iterat->first) == new_list.end()) {
-                    iterat = userMachineList.erase(iterat);
-                }
-                else {
-                    iterat++;
-                }
-            }
-        }
-    }
-    catch (std::exception&) {
-        ;
-    }
-}
-
-void DeviceManager::update_user_machine_list_info()
-{
-    if (!m_agent) return;
-
-    BOOST_LOG_TRIVIAL(debug) << "update_user_machine_list_info";
-    unsigned int http_code;
-    std::string body;
-    int result = m_agent->get_user_print_info(&http_code, &body);
-    if (result == 0) {
-        parse_user_print_info(body);
-    }
-}
-
-
-std::map<std::string ,MachineObject*> DeviceManager::get_local_machine_list()
-{
-    std::map<std::string, MachineObject*> result;
-    std::map<std::string, MachineObject*>::iterator it;
-
-    for (it = localMachineList.begin(); it != localMachineList.end(); it++) {
-        if (it->second->m_is_online) {
-            result.insert(std::make_pair(it->first, it->second));
-        }
-    }
-
-    return result;
-}
-
-void DeviceManager::load_last_machine()
-{
-    if (userMachineList.empty()) return;
-
-    else if (userMachineList.size() == 1) {
-        this->set_selected_machine(userMachineList.begin()->second->dev_id);
-    } else {
-        if (m_agent) {
-            std::string last_monitor_machine = m_agent->get_user_selected_machine();
-            bool found = false;
-            for (auto it = userMachineList.begin(); it != userMachineList.end(); it++) {
-                if (last_monitor_machine == it->first) {
-                    this->set_selected_machine(last_monitor_machine);
-                    found = true;
-                }
-            }
-            if (!found)
-                this->set_selected_machine(userMachineList.begin()->second->dev_id);
-        }
-    }
-}
-
-json DeviceManager::filaments_blacklist = json::object();
-
-
-std::string DeviceManager::parse_printer_type(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "printer_type");
-}
-std::string DeviceManager::get_printer_display_name(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "display_name");
-}
-std::string DeviceManager::get_ftp_folder(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "ftp_folder");
-}
-PrinterArch DeviceManager::get_printer_arch(std::string type_str)
-{
-    return get_printer_arch_by_str(get_value_from_config<std::string>(type_str, "printer_arch"));
-}
-std::string DeviceManager::get_printer_thumbnail_img(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "printer_thumbnail_image");
-}
-std::string DeviceManager::get_printer_ams_type(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "use_ams_type");
-}
-std::string DeviceManager::get_printer_series(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "printer_series");
-}
-std::string DeviceManager::get_printer_diagram_img(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "printer_connect_help_image");
-}
-std::string DeviceManager::get_printer_ams_img(std::string type_str)
-{
-    return get_value_from_config<std::string>(type_str, "printer_use_ams_image"); }
-
-std::string DeviceManager::get_printer_ext_img(std::string type_str, int pos) {
-    const auto& vec = get_value_from_config<std::vector<std::string>>(type_str, "printer_ext_image");
-    if (vec.size() > pos) { return vec[pos];}
-    return std::string();
-}
-
-bool DeviceManager::get_printer_is_enclosed(std::string type_str) {
-    return get_value_from_config<bool>(type_str, "printer_is_enclosed"); }
-
-bool DeviceManager::get_printer_can_set_nozzle(std::string type_str)
-{
-    return get_value_from_config<bool>(type_str, "enable_set_nozzle_info");
-}
-
-std::vector<std::string> DeviceManager::get_resolution_supported(std::string type_str)
-{
-    std::vector<std::string> resolution_supported;
-
-    std::string config_file = Slic3r::resources_dir() + "/printers/" + type_str + ".json";
-    boost::nowide::ifstream json_file(config_file.c_str());
-    try {
-        json jj;
-        if (json_file.is_open()) {
-            json_file >> jj;
-            if (jj.contains("00.00.00.00")) {
-                json const& printer = jj["00.00.00.00"];
-                if (printer.contains("camera_resolution")) {
-                    for (auto res : printer["camera_resolution"])
-                        resolution_supported.emplace_back(res.get<std::string>());
-                }
-            }
-        }
-    }
-    catch (...) {}
-    return resolution_supported;
-}
-
-std::vector<std::string> DeviceManager::get_compatible_machine(std::string type_str)
-{
-    std::vector<std::string> compatible_machine;
-    std::string config_file = Slic3r::resources_dir() + "/printers/" + type_str + ".json";
-    boost::nowide::ifstream json_file(config_file.c_str());
-    try {
-        json jj;
-        if (json_file.is_open()) {
-            json_file >> jj;
-            if (jj.contains("00.00.00.00")) {
-                json const& printer = jj["00.00.00.00"];
-                if (printer.contains("compatible_machine")) {
-                    for (auto res : printer["compatible_machine"])
-                        compatible_machine.emplace_back(res.get<std::string>());
-                }
-            }
-        }
-    }
-    catch (...) {}
-    return compatible_machine;
-}
-
-std::vector<std::string> DeviceManager::get_unsupport_auto_cali_filaments(std::string type_str)
-{
-    std::vector<std::string> filaments;
-    std::string              config_file = Slic3r::resources_dir() + "/printers/" + type_str + ".json";
-    boost::nowide::ifstream  json_file(config_file.c_str());
-    try {
-        json jj;
-        if (json_file.is_open()) {
-            json_file >> jj;
-            if (jj.contains("00.00.00.00")) {
-                json const &printer = jj["00.00.00.00"];
-                if (printer.contains("auto_cali_not_support_filaments")) {
-                    for (auto res : printer["auto_cali_not_support_filaments"])
-                        filaments.emplace_back(res.get<std::string>());
-                }
-            }
-        }
-    } catch (...) {}
-    return filaments;
-}
-
-boost::bimaps::bimap<std::string, std::string> DeviceManager::get_all_model_id_with_name()
-{
-    boost::bimaps::bimap<std::string, std::string> models;
-    std::vector<wxString> m_files;
-
-    wxDir dir(Slic3r::resources_dir() + "/printers/");
-    if (!dir.IsOpened()) {
-        return models;
-    }
-
-    wxString filename;
-    bool     hasFile = dir.GetFirst(&filename, wxEmptyString, wxDIR_FILES);
-    while (hasFile) {
-        m_files.push_back(filename);
-        hasFile = dir.GetNext(&filename);
-    }
-
-    for (wxString file : m_files) {
-        std::string config_file = Slic3r::resources_dir() + "/printers/" + file.ToStdString();
-        boost::nowide::ifstream json_file(config_file.c_str());
-
-        try {
-            json jj;
-            if (json_file.is_open()) {
-                json_file >> jj;
-                if (jj.contains("00.00.00.00")) {
-                    json const &printer = jj["00.00.00.00"];
-
-                    std::string model_id;
-                    std::string display_name;
-                    if (printer.contains("model_id")) {model_id = printer["model_id"].get<std::string>();}
-                    if (printer.contains("display_name")) {display_name = printer["display_name"].get<std::string>();}
-
-                    if (!model_id.empty() && !display_name.empty()) {
-                        models.left.insert(make_pair(model_id, display_name));
-                    }
-                }
-            }
-        } catch (...) {}
-    }
-
-    return models;
-}
-
-bool DeviceManager::load_filaments_blacklist_config()
-{
-    filaments_blacklist = json::object();
-
-    std::string config_file = Slic3r::resources_dir() + "/printers/filaments_blacklist.json";
-    boost::nowide::ifstream json_file(config_file.c_str());
-
-    try {
-        if (json_file.is_open()) {
-            json_file >> filaments_blacklist;
-            return true;
-        }
-        else {
-            BOOST_LOG_TRIVIAL(error) << "load filaments blacklist config failed, file = " << config_file;
-        }
-    }
-    catch (...) {
-        BOOST_LOG_TRIVIAL(error) << "load filaments blacklist config failed, file = " << config_file;
-        return false;
-    }
-    return true;
-}
-
-bool DeviceManager::is_virtual_slot(int ams_id)
-{
-    if (ams_id == VIRTUAL_TRAY_MAIN_ID || ams_id == VIRTUAL_TRAY_DEPUTY_ID)
-        return true;
-    return false;
-}
-
-std::string DeviceManager::get_filament_name_from_ams(int ams_id, int slot_id)
-{
-    std::string name;
-    DeviceManager *dev = Slic3r::GUI::wxGetApp().getDeviceManager();
-    if (!dev) { return name; }
-
-    MachineObject *obj = dev->get_selected_machine();
-    if (obj == nullptr) { return name; }
-
-    if (ams_id < 0 || slot_id < 0 ) {
-        return name;
-    }
-
-    if (obj->amsList.find(std::to_string(ams_id)) == obj->amsList.end()) {return name;}
-
-    if (obj->amsList[std::to_string(ams_id)]->trayList.find(std::to_string(slot_id)) == obj->amsList[std::to_string(ams_id)]->trayList.end()) { return name; }
-
-    std::string filament_id = obj->amsList[std::to_string(ams_id)]->trayList[std::to_string(slot_id)]->setting_id;
-
-    PresetBundle *preset_bundle = GUI::wxGetApp().preset_bundle;
-    auto          option        = preset_bundle->get_filament_by_filament_id(filament_id);
-    name      = option ? option->filament_name : "";
-    return name;
-}
-
-void DeviceManager::OnMachineBindStateChanged(MachineObject *obj, const std::string &new_state) {
-    if (!obj) { return; }
-    if (obj->dev_id == selected_machine) {
-        if (new_state == "free") { OnSelectedMachineLost();}
-    }
-}
-
-void DeviceManager::OnSelectedMachineLost() {
-    GUI::wxGetApp().sidebar().update_sync_status(nullptr);
-    GUI::wxGetApp().sidebar().load_ams_list(string(), nullptr);
-}
-
-// moved from tao.wang and zhimin.zeng
-void check_filaments_for_ams_slot(std::string model_id,
-                                  std::string tag_vendor,
-                                  std::string tag_type,
-                                  int                ams_id,
-                                  int                slot_id,
-                                  std::string        tag_name,
-                                  bool& in_blacklist,
-                                  std::string& ac,
-                                  wxString& info)
-{
-    if (tag_name.empty())
+    BOOST_LOG_TRIVIAL(error) << __FUNCTION__  << command_err;
+    if (command_err > 0 && !Slic3r::GUI::wxGetApp().get_hms_query()->is_internal_error(this, command_err))
     {
-        tag_name = DeviceManager::get_filament_name_from_ams(ams_id, slot_id);
-    }
+        GUI::wxGetApp().CallAfter([this, command_err, action_json, token = std::weak_ptr<int>(m_token)]
+        {
+            if (token.expired()) { return;}
+            GUI::DeviceErrorDialog* device_error_dialog = new GUI::DeviceErrorDialog(this, (wxWindow*)GUI::wxGetApp().mainframe);
+            device_error_dialog->Bind(wxEVT_DESTROY, [this, token = std::weak_ptr<int>(m_token)](auto& event)
+                {
+                    if (!token.expired()) { m_command_error_code_dlgs.erase((GUI::DeviceErrorDialog*)event.GetEventObject());}
+                    event.Skip();
+                });
 
-    std::unordered_map<std::string, wxString> blacklist_prompt =
-    {
-    {"TPU: not supported", _L("TPU is not supported by AMS.")},
-    {"Bambu CF: not supported",  _L("Bambu PET-CF/PA6-CF/PPA-CF/PPS-CF is not supported by AMS.")},
-    {"PVA: flexible", _L("Damp PVA will become flexible and get stuck inside AMS,please take care to dry it before use.")},
-    {"CF/GF: hard and brittle", _L("CF/GF filaments are hard and brittle, It's easy to break or get stuck in AMS, please use with caution.")},
-    {"PLA-Glow", _L("The rough surface of PLA Glow can accelerate wear on the AMS system, particularly on the internal components of the AMS Lite.")}
+            if(!action_json.is_null()) device_error_dialog->set_action_json(action_json);
+            device_error_dialog->show_error_code(command_err);
+            m_command_error_code_dlgs.insert(device_error_dialog);
+        });
     };
-
-    in_blacklist = false;
-
-    std::transform(tag_vendor.begin(), tag_vendor.end(), tag_vendor.begin(), ::tolower);
-    std::transform(tag_type.begin(), tag_type.end(), tag_type.begin(), ::tolower);
-    std::transform(tag_name.begin(), tag_name.end(), tag_name.begin(), ::tolower);
-    if (DeviceManager::filaments_blacklist.contains("blacklist")) {
-        for (auto filament_item : DeviceManager::filaments_blacklist["blacklist"]) {
-
-            std::string vendor                 = filament_item.contains("vendor") ? filament_item["vendor"].get<std::string>() : "";
-            std::string type                   = filament_item.contains("type") ? filament_item["type"].get<std::string>() : "";
-            std::string type_suffix            = filament_item.contains("type_suffix") ? filament_item["type_suffix"].get<std::string>() : "";
-            std::string name                   = filament_item.contains("name") ? filament_item["name"].get<std::string>() : "";
-            std::vector<std::string> model_ids = filament_item.contains("model_id") ? filament_item["model_id"].get<std::vector<std::string>>() : std::vector<std::string>();
-            std::string action                 = filament_item.contains("action") ? filament_item["action"].get<std::string>() : "";
-            std::string description            = filament_item.contains("description") ? filament_item["description"].get<std::string>() : "";
-
-            // check model id
-            if (!model_ids.empty() && std::find(model_ids.begin(), model_ids.end(), model_id) == model_ids.end()) { continue;}
-
-            // check vendor
-            std::transform(vendor.begin(), vendor.end(), vendor.begin(), ::tolower);
-            if (!vendor.empty()) {
-                if ((vendor == "bambu lab" && (tag_vendor == vendor)) ||
-                    (vendor == "third party" && (tag_vendor != "bambu lab"))){
-                    // Do nothing
-                } else {
-                    continue;
-                }
-            }
-
-            // check type
-            std::transform(type.begin(), type.end(), type.begin(), ::tolower);
-            if (!type.empty() && (type != tag_type)) { continue; }
-
-            // check type suffix
-            std::transform(type_suffix.begin(), type_suffix.end(), type_suffix.begin(), ::tolower);
-            if (!type_suffix.empty()) {
-                if (tag_type.length() < type_suffix.length()) { continue; }
-                if ((tag_type.substr(tag_type.length() - type_suffix.length()) != type_suffix)) { continue; }
-            }
-
-            // check name
-            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-            if (!name.empty() && (name != tag_name)) { continue;}
-
-            in_blacklist = true;
-            ac = action;
-            info = blacklist_prompt[description];
-            return;
-        }
-    }
 }
 
-
-
-void DeviceManager::check_filaments_in_blacklist(std::string model_id,
-                                                 std::string tag_vendor,
-                                                 std::string tag_type,
-                                                 const std::string &filament_id,
-                                                 int                ams_id,
-                                                 int                slot_id,
-                                                 std::string        tag_name,
-                                                 bool              &in_blacklist,
-                                                 std::string       &ac,
-                                                 wxString       &info)
+bool MachineObject::is_multi_extruders() const
 {
-    if (ams_id < 0 || slot_id < 0) {
-        return;
-    }
-
-    if (!check_filaments_printable(tag_vendor, tag_type, filament_id, ams_id, in_blacklist, ac, info)) {
-        return;
-    }
-
-    if (!DeviceManager::is_virtual_slot(ams_id)) {
-        check_filaments_for_ams_slot(model_id, tag_vendor, tag_type, ams_id, slot_id, tag_name, in_blacklist, ac, info);
-    }
+    return m_extder_system->GetTotalExtderCount() > 1;
 }
 
-std::string DeviceManager::load_gcode(std::string type_str, std::string gcode_file)
+DevNozzle MachineObject::get_nozzle_by_id_code(int id_code) const
 {
-    std::string gcode_full_path = Slic3r::resources_dir() + "/printers/" + gcode_file;
-    std::ifstream gcode(encode_path(gcode_full_path.c_str()).c_str());
-    try {
-        std::stringstream gcode_str;
-        if (gcode.is_open()) {
-            gcode_str << gcode.rdbuf();
-            gcode.close();
-            return gcode_str.str();
+    /* toolhead nozzle*/
+    if (id_code == MAIN_EXTRUDER_ID || id_code == DEPUTY_EXTRUDER_ID) {
+        auto extruder = m_extder_system->GetExtderById(id_code);
+        if(extruder.has_value()){
+            return m_nozzle_system->GetExtNozzle(extruder->GetNozzleId());
+        } else{
+            BOOST_LOG_TRIVIAL(error) << "Invalid nozzle pos id: " << id_code << ", replace with main extuder nozzle";
+            return m_nozzle_system->GetExtNozzle(MAIN_EXTRUDER_ID);
         }
-    } catch(...) {
-        BOOST_LOG_TRIVIAL(error) << "load gcode file failed, file = " << gcode_file << ", path = " << gcode_full_path;
+    } else if (id_code >= 0x10) {
+        /* rack nozzle*/
+        auto rack       = m_nozzle_system->GetNozzleRack();
+        auto nozzle_map = rack->GetRackNozzles();
+        return nozzle_map[id_code - 0x10];
+    } else {
+        BOOST_LOG_TRIVIAL(error) << "Invalid nozzle pos id: " << id_code << ", replace with main extuder nozzle";
+        return m_nozzle_system->GetExtNozzle(MAIN_EXTRUDER_ID);
     }
-
-
-    return "";
 }
 
-DeviceManagerRefresher::DeviceManagerRefresher(DeviceManager *manger) : wxObject() {
-    m_manager = manger;
-    m_timer   = new wxTimer();
-    m_timer->Bind(wxEVT_TIMER, &DeviceManagerRefresher::on_timer, this);
-}
+DevNozzle MachineObject::get_nozzle_by_sn(const std::string& sn) const
+{
+    int nozzle_id;
+    DevNozzle nozzle;
 
-DeviceManagerRefresher::~DeviceManagerRefresher() {
-    m_timer->Stop();
-    delete m_timer;
-}
+    nozzle_id = m_extder_system->GetExtderById(MAIN_EXTRUDER_ID)->GetNozzleId();
+    nozzle = m_nozzle_system->GetExtNozzle(nozzle_id);
+    if(nozzle.GetSerialNumber().compare(sn) == 0)
+        return nozzle;
 
-void DeviceManagerRefresher::on_timer(wxTimerEvent &event) {
-    if (!m_manager) { return;}
+    nozzle_id = m_extder_system->GetExtderById(DEPUTY_EXTRUDER_ID)->GetNozzleId();
+    nozzle = m_nozzle_system->GetExtNozzle(nozzle_id);
+    if(nozzle.GetSerialNumber().compare(sn) == 0)
+        return nozzle;
 
-    NetworkAgent *agent = m_manager->get_agent();
-    if (!agent) { return; }
-
-    // reset to active
-    Slic3r::GUI::wxGetApp().reset_to_active();
-
-    MachineObject *obj = m_manager->get_selected_machine();
-    if (!obj) { return; }
-
-    // check valid machine
-    if (obj && m_manager->get_my_machine(obj->dev_id) == nullptr) {
-        m_manager->set_selected_machine("");
-        agent->set_user_selected_machine("");
-        return;
+    auto rack = m_nozzle_system->GetNozzleRack();
+    auto nozzle_map = rack->GetRackNozzles();
+    for(auto& rack_nozzle : nozzle_map){
+        if(rack_nozzle.second.GetSerialNumber().compare(sn) == 0)
+            return rack_nozzle.second;
     }
-
-    // do some refresh
-    if (Slic3r::GUI::wxGetApp().is_user_login())
-    {
-        m_manager->check_pushing();
-        try {
-            agent->refresh_connection();
-        } catch (...) {
-            ;
-        }
-    }
-
-    // certificate
-    agent->install_device_cert(obj->dev_id, obj->is_lan_mode_printer());
+    return nozzle;
 }
+
+Slic3r::DevPrintingSpeedLevel MachineObject::GetPrintingSpeedLevel() const
+{
+    return m_print_options->GetPrintingSpeedLevel();
+}
+
+bool MachineObject::is_target_slot_unload() const
+{
+    return m_extder_system->GetTargetSlotId().compare("255") == 0;
+}
+
+Slic3r::DevAms* MachineObject::get_curr_Ams()
+{
+    return m_fila_system->GetAmsById(m_extder_system->GetCurrentAmsId());
+}
+
+Slic3r::DevAmsTray* MachineObject::get_ams_tray(std::string ams_id, std::string tray_id)
+{
+    return m_fila_system->GetAmsTray(ams_id, tray_id);
+}
+
+bool MachineObject::HasAms() const
+{
+    return m_fila_system->HasAms();
+}
+
+std::optional<bool> MachineObject::IsDetectOnInsertEnabled() const
+{
+    return m_fila_system->GetAmsSystemSetting().IsDetectOnInsertEnabled();
+}
+
+std::shared_ptr<Slic3r::DevNozzleRack> MachineObject::GetNozzleRack() const
+{
+    return m_nozzle_system->GetNozzleRack();
+}
+
+std::string MachineObject::get_dev_id() const {
+    return m_dev_info->GetDevId();
+}
+
+void MachineObject::set_dev_id(std::string val) {
+    m_dev_info->SetDevId(val);
+}
+
 
 void change_the_opacity(wxColour& colour)
 {
     if (colour.Alpha() == 255) {
         colour = wxColour(colour.Red(), colour.Green(), colour.Blue(), 254);
     }
-}
-
-
-//************************************
-// Method:    get_longlong_val
-// FullName:  Slic3r::JsonValParser::get_longlong_val
-// Access:    public static
-// Returns:   std::string
-// Qualifier:
-// Parameter: const json & j
-//************************************
-std::string JsonValParser::get_longlong_val(const json& j)
-{
-    if (j.is_number())
-    {
-        return std::to_string(j.get<long long>());
-    }
-    else if (j.is_string())
-    {
-        return j.get<std::string>();
-    }
-
-    return string();
 }
 
 } // namespace Slic3r

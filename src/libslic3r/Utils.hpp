@@ -10,9 +10,11 @@
 
 #include <boost/system/error_code.hpp>
 #include <boost/algorithm/string.hpp>
+#include <boost/filesystem/path.hpp>
 #include <openssl/md5.h>
 
 #include "libslic3r.h"
+#include "libslic3r_version.h"
 
 //define CLI errors
 
@@ -42,6 +44,7 @@
 #define CLI_OBJECT_ORIENT_FAILED       -22
 #define CLI_MODIFIED_PARAMS_TO_PRINTER -23
 #define CLI_FILE_VERSION_NOT_SUPPORTED -24
+#define CLI_3MF_FEATURE_NOT_SUPPORTED  -25
 
 
 #define CLI_NO_SUITABLE_OBJECTS     -50
@@ -68,6 +71,8 @@
 #define CLI_GCODE_PATH_CONFLICTS           -101
 #define CLI_GCODE_PATH_IN_UNPRINTABLE_AREA -102
 #define CLI_FILAMENT_UNPRINTABLE_ON_FIRST_LAYER -103
+#define CLI_GCODE_PATH_OUTSIDE             -104
+#define CLI_GCODE_IN_WRAPPING_DETECT_AREA  -105
 
 
 namespace boost { namespace filesystem { class directory_entry; }}
@@ -96,6 +101,8 @@ const std::string& var_dir();
 // Return a full resource path for a file_name.
 std::string var(const std::string &file_name);
 
+std::string format_diameter_to_str(double diameter, int precision = 1);
+
 // Set a path with various static definition data (for example the initial config bundles).
 void set_resources_dir(const std::string &path);
 // Return a full path to the resources directory.
@@ -123,6 +130,167 @@ inline std::string convert_to_full_version(std::string short_version)
     }
     return result;
 }
+
+class PathSanitizer
+{
+public:
+    static std::string sanitize(const std::string &path) {
+        return sanitize_impl(path);
+    }
+
+    static std::string sanitize(std::string &&path) {
+        return sanitize_impl(path);
+    }
+
+    static std::string sanitize(const char *path) {
+        return path ? sanitize_impl(std::string(path)) : "";
+    }
+
+    static std::string sanitize(const boost::filesystem::path &path) {
+        return sanitize_impl(path.string());
+    }
+
+private:
+    inline static size_t start_pos = std::string::npos;
+    inline static size_t id_start_pos = std::string::npos;
+    inline static size_t name_size = 0;
+    inline static std::string full;
+
+    static bool init_usrname_range()
+    {
+        if (start_pos != std::string::npos) {
+            return true;
+        }
+#ifdef _WIN32
+        const char *env = std::getenv("USERPROFILE");
+    #if BBL_RELEASE_TO_PUBLIC
+        const size_t len = strlen("\\AppData\\Roaming\\BambuStudio\\user");
+    #else
+        const size_t len = BBL_INTERNAL_TESTING == 1 ? strlen("\\AppData\\Roaming\\BambuStudioInternal\\user") : strlen("\\AppData\\Roaming\\BambuStudioBeta\\user");
+    #endif
+#elif __APPLE__
+        const char *env = std::getenv("HOME");
+    #if BBL_RELEASE_TO_PUBLIC
+        const size_t len = strlen("/Library/Application Support/BambuStudio/user");
+    #else
+        const size_t len = BBL_INTERNAL_TESTING == 1 ? strlen("/Library/Application Support/BambuStudioInternal/user") : strlen("/Library/Application Support/BambuStudioBeta/user");
+    #endif
+#elif __linux__
+        const char *env = std::getenv("HOME");
+    #if BBL_RELEASE_TO_PUBLIC
+        const size_t len = strlen("/.config/BambuStudio/user");
+    #else
+        const size_t len = BBL_INTERNAL_TESTING == 1 ? strlen("/.config/BambuStudioInternal/user") : strlen("/.config/BambuStudioBeta/user");
+    #endif
+#else
+        // Unsupported platform, return raw input
+        return false;
+#endif
+        if (!env) {
+            return false;
+        }
+        full = std::string(env);
+        size_t sep_pos = full.find_last_of("\\/");
+        if (sep_pos == std::string::npos) {
+            return false;
+        }
+        start_pos = sep_pos + 1;
+        name_size = full.length() - start_pos;
+        id_start_pos = full.length() + len + 1;
+
+        if (name_size == 0) {
+            return false;
+        }
+        if (start_pos + name_size > full.length()) {
+            return false;
+        }
+        return true;
+    }
+
+    static inline std::string file_name(const std::string &name) {
+        return boost::filesystem::path(name).filename().string();
+    }
+
+    static std::string sanitize_impl(const std::string &raw)
+    {
+        if (!init_usrname_range()) {
+            return file_name(raw);
+        }
+
+        if (raw.length() < full.length() || raw.empty()) {
+            return file_name(raw);
+        }
+
+        std::string sanitized = raw;
+        if (raw[0] != full[0] || raw[full.length() - 1] != full[full.length() - 1]) {
+            if (std::isupper(raw[start_pos]) && std::tolower(raw[start_pos]) == full[start_pos]) {
+                sanitized.replace(start_pos, 12, std::string(12, '*'));
+                return sanitized;
+            }
+            return file_name(raw);
+        }
+
+        if (raw[start_pos + name_size] == '\\' || raw[start_pos + name_size] == '/') {
+            sanitized.replace(start_pos, name_size, std::string(name_size, '*'));
+        } else if (std::isupper(raw[start_pos]) && std::tolower(raw[start_pos]) == full[start_pos]) {
+            sanitized.replace(start_pos, 12, std::string(12, '*'));
+        } else {
+            return file_name(raw);
+        }
+
+        if (id_start_pos != std::string::npos && id_start_pos < sanitized.length() && (sanitized[id_start_pos - 1] == '\\' || sanitized[id_start_pos - 1] == '/') &&
+            std::isdigit(sanitized[id_start_pos])) {
+            // If the ID part is present, sanitize it as well
+            size_t id_end_pos = sanitized.find_first_of("\\/", id_start_pos);
+            if (id_end_pos == std::string::npos) {
+                id_end_pos = sanitized.length();
+            }
+            sanitized.replace(id_start_pos, id_end_pos - id_start_pos, std::string(id_end_pos - id_start_pos, '*'));
+        }
+
+        return file_name(sanitized);
+    }
+
+    static std::string sanitize_impl(std::string &&raw)
+    {
+        if (!init_usrname_range()) {
+            return file_name(raw);
+        }
+
+        if (raw.length() < full.length() || raw.empty()) {
+            return std::move(file_name(raw));
+        }
+
+        if (raw[0] != full[0] || raw[full.length() - 1] != full[full.length() - 1]) {
+            if (std::isupper(raw[start_pos]) && std::tolower(raw[start_pos]) == full[start_pos]) {
+                raw.replace(start_pos, 12, std::string(12, '*'));
+                return std::move(file_name(raw));
+            }
+            return std::move(file_name(raw));
+        }
+
+        if (raw[start_pos + name_size] == '\\' || raw[start_pos + name_size] == '/') {
+            raw.replace(start_pos, name_size, std::string(name_size, '*'));
+        } else if (std::isupper(raw[start_pos]) && std::tolower(raw[start_pos]) == full[start_pos]) {
+            raw.replace(start_pos, 12, std::string(12, '*'));
+        } else {
+            return std::move(file_name(raw));
+        }
+
+        if (id_start_pos != std::string::npos && id_start_pos < raw.length() && (raw[id_start_pos - 1] == '\\' || raw[id_start_pos - 1] == '/') &&
+            std::isdigit(raw[id_start_pos])) {
+            // If the ID part is present, sanitize it as well
+            size_t id_end_pos = raw.find_first_of("\\/", id_start_pos);
+            if (id_end_pos == std::string::npos) {
+                id_end_pos = raw.length();
+            }
+            raw.replace(id_start_pos, id_end_pos - id_start_pos, std::string(id_end_pos - id_start_pos, '*'));
+        }
+
+        return std::move(file_name(raw));
+    }
+};
+
 template<typename DataType>
 inline DataType round_divide(DataType dividend, DataType divisor) //!< Return dividend divided by divisor rounded to the nearest integer
 {
@@ -193,8 +361,24 @@ bool makedir(const std::string path);
 // Writes out the output path prefix to the console for the first time the function is called,
 // so the user knows where to search for the debugging output.
 std::string debug_out_path(const char *name, ...);
+
 // smaller level means less log. level=5 means saving all logs.
-void set_log_path_and_level(const std::string& file, unsigned int level);
+struct LogEncOptions
+{
+    enum LogEncType : unsigned char
+    {
+        LOG_ENC_NONE = 0,
+        LOG_ENC_AES_256_CBC = 1,
+        //ENC_RSA_2048 = 2, maybe supported in future
+    };
+
+    LogEncType enc_type = LOG_ENC_AES_256_CBC;
+    std::string enc_key_url;
+    std::string enc_key_host_env;
+};
+bool is_log_trivival_valid();
+void set_log_path_and_level(const std::string& file, unsigned int level, const LogEncOptions& enc_options);
+void update_log_sink(const std::string& file, const LogEncOptions& enc_options);
 void flush_logs();
 
 // A special type for strings encoded in the local Windows 8-bit code page.
@@ -481,6 +665,7 @@ inline std::string short_time(const std::string &time)
     }
     // Format the dhm time.
     char buffer[64];
+    buffer[0] = '\0';
     if (days > 0)
         ::sprintf(buffer, "%dd%dh%dm", days, hours, minutes);
     else if (hours > 0)
@@ -601,15 +786,15 @@ inline std::string get_bbl_monitor_time_dhm(float time_in_secs)
     time_in_secs -= (float)days * 86400.0f;
     int hours = (int)(time_in_secs / 3600.0f);
     time_in_secs -= (float)hours * 3600.0f;
-    int minutes = (int)(time_in_secs / 60.0f);
+    int minutes = (int) std::ceil(time_in_secs / 60.0f);
 
     char buffer[64];
     if (days > 0)
-        ::sprintf(buffer, "%dd%dh%dm", days, hours, minutes);
+        ::sprintf(buffer, "%dd%dh%dmin", days, hours, minutes);
     else if (hours > 0)
-        ::sprintf(buffer, "%dh%dm", hours, minutes);
+        ::sprintf(buffer, "%dh%dmin", hours, minutes);
     else if (minutes >= 0)
-        ::sprintf(buffer, "%dm", minutes);
+        ::sprintf(buffer, "%dmin", minutes);
     else {
         return "";
     }
@@ -617,19 +802,45 @@ inline std::string get_bbl_monitor_time_dhm(float time_in_secs)
     return buffer;
 }
 
-inline std::string get_bbl_finish_time_dhm(float time_in_secs)
+// Centralized function to format time from a std::tm structure
+// This is the single source of truth for time formatting throughout the application
+inline std::string format_time_hm(const std::tm* tm, bool use_12h_format = false)
+{
+    std::ostringstream formattedTime;
+
+    if (use_12h_format) {
+        int hour = tm->tm_hour;
+        std::string suffix = (hour >= 12) ? "PM" : "AM";
+        int display_hour = hour % 12;
+        if (display_hour == 0) display_hour = 12; // Midnight = 12AM, Noon = 12PM
+        formattedTime << std::setw(2) << std::setfill('0') << display_hour << ":"
+                      << std::setw(2) << std::setfill('0') << tm->tm_min << suffix;
+    } else {
+        // 24-hour format
+        formattedTime << std::setw(2) << std::setfill('0') << tm->tm_hour << ":"
+                      << std::setw(2) << std::setfill('0') << tm->tm_min;
+    }
+
+    return formattedTime.str();
+}
+
+inline std::string get_bbl_finish_time_dhm(float time_in_secs, bool use_12h_format = false)
 {
     if (time_in_secs < 1) return "Finished";
-    time_t   finish_time    = std::time(nullptr) + static_cast<time_t>(time_in_secs);
-    std::tm *finish_tm      = std::localtime(&finish_time);
-    int      finish_hour    = finish_tm->tm_hour;
-    int      finish_minute  = finish_tm->tm_min;
-    int      finish_day     = finish_tm->tm_yday;
-    int      finish_year    = finish_tm->tm_year + 1900;
+
+    // Get current time first
     time_t   current_time   = std::time(nullptr);
     std::tm *current_tm     = std::localtime(&current_time);
     int      current_day    = current_tm->tm_yday;
     int      current_year   = current_tm->tm_year + 1900;
+
+    // Calculate finish time and get its local time
+    time_t   finish_time    = current_time + static_cast<time_t>(time_in_secs);
+    std::tm  finish_tm      = *std::localtime(&finish_time);  // Copy to avoid overwrite
+    int      finish_hour    = finish_tm.tm_hour;
+    int      finish_minute  = finish_tm.tm_min;
+    int      finish_day     = finish_tm.tm_yday;
+    int      finish_year    = finish_tm.tm_year + 1900;
 
     int diff_day = 0;
     if (current_year != finish_year) {
@@ -648,9 +859,18 @@ inline std::string get_bbl_finish_time_dhm(float time_in_secs)
         diff_day = finish_day - current_day;
     }
 
-    std::ostringstream formattedTime;
-    formattedTime << std::setw(2) << std::setfill('0') << finish_hour << ":" << std::setw(2) << std::setfill('0') << finish_minute;
-    std::string finish_time_str = formattedTime.str();
+    std::string finish_time_str{};
+    //using 24 hour clock format
+    if (current_tm == nullptr)
+    {
+        std::ostringstream formattedTime;
+        formattedTime << std::setw(2) << std::setfill('0') << finish_hour << ":" << std::setw(2) << std::setfill('0') << finish_minute;
+        finish_time_str = formattedTime.str();
+    }
+    else
+    {
+        finish_time_str = format_time_hm(&finish_tm, use_12h_format);
+    }
     if (diff_day != 0) finish_time_str += "+" + std::to_string(diff_day);
 
     return finish_time_str;
@@ -662,7 +882,7 @@ inline std::string get_bbl_remain_time_dhms(float time_in_secs)
     time_in_secs -= (float) days * 86400.0f;
     int hours = (int) (time_in_secs / 3600.0f);
     time_in_secs -= (float) hours * 3600.0f;
-    int minutes = (int) (time_in_secs / 60.0f);
+    int minutes = (int) std::ceil(time_in_secs / 60.0f);
     time_in_secs -= (float) minutes * 60.0f;
 
     char buffer[64];
@@ -692,6 +912,9 @@ inline std::string filter_characters(const std::string& str, const std::string& 
 
     return filteredStr;
 }
+
+void save_string_file(const boost::filesystem::path& p, const std::string& str);
+void load_string_file(const boost::filesystem::path& p, std::string& str);
 
 } // namespace Slic3r
 

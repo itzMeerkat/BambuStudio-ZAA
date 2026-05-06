@@ -14,7 +14,6 @@
 #include "libslic3r/Model.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 
-
 #include <GL/glew.h>
 
 namespace Slic3r::GUI {
@@ -62,6 +61,18 @@ bool GLGizmoMmuSegmentation::on_is_activable() const
     return !selection.is_empty() && (selection.is_single_full_instance() || selection.is_any_volume());
 }
 
+void GLGizmoMmuSegmentation::on_load(cereal::BinaryInputArchive &ar)
+{
+    GLGizmoPainterBase::on_load(ar);
+    ar(m_selected_extruder_idx);
+}
+
+void GLGizmoMmuSegmentation::on_save(cereal::BinaryOutputArchive &ar) const
+{
+    GLGizmoPainterBase::on_save(ar);
+    ar(m_selected_extruder_idx);
+}
+
 static std::vector<int> get_extruder_id_for_volumes(const ModelObject &model_object)
 {
     std::vector<int> extruders_idx;
@@ -82,6 +93,14 @@ void GLGizmoMmuSegmentation::init_extruders_data()
     size_t n_extruder_colors = std::min((size_t) EnforcerBlockerType::ExtruderMax, m_extruders_colors.size());
     if (n_extruder_colors == 2 || m_selected_extruder_idx >= n_extruder_colors) {
         m_selected_extruder_idx = n_extruder_colors - 1;
+    }
+
+    auto plater_grad = wxGetApp().plater()->get_filament_gradient_info();
+    m_gradient_info.resize(m_extruders_colors.size());
+    for (size_t i = 0; i < m_gradient_info.size() && i < plater_grad.size(); ++i) {
+        m_gradient_info[i].is_gradient = plater_grad[i].is_gradient;
+        m_gradient_info[i].color_from  = plater_grad[i].color_from;
+        m_gradient_info[i].color_to    = plater_grad[i].color_to;
     }
 }
 
@@ -104,6 +123,7 @@ bool GLGizmoMmuSegmentation::on_init()
     m_desc["erase"]                = _L("Erase");
     m_desc["shortcut_key_caption"] = _L("Key 1~9");
     m_desc["shortcut_key"]         = _L("Choose filament");
+    m_desc["same_color_connection"] = _L("Connected same color");
     m_desc["edge_detection"]       = _L("Edge detection");
     m_desc["gap_area_caption"]     = ctrl + _L("Mouse wheel");
     m_desc["gap_area"]             = _L("Gap area");
@@ -137,9 +157,10 @@ bool GLGizmoMmuSegmentation::on_init()
     return true;
 }
 
-GLGizmoMmuSegmentation::GLGizmoMmuSegmentation(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
-    : GLGizmoPainterBase(parent, icon_filename, sprite_id), m_current_tool(ImGui::CircleButtonIcon)
+GLGizmoMmuSegmentation::GLGizmoMmuSegmentation(GLCanvas3D& parent, unsigned int sprite_id)
+    : GLGizmoPainterBase(parent, sprite_id)
 {
+    m_current_tool =ImGui::CircleButtonIcon;
 }
 
 void GLGizmoMmuSegmentation::data_changed(bool is_serializing) {
@@ -278,10 +299,66 @@ void GLGizmoMmuSegmentation::render_triangles(const Selection &selection) const
 
         shader->set_uniform("volume_world_matrix", trafo_matrix);
         shader->set_uniform("volume_mirrored", is_left_handed);
-        m_triangle_selectors[mesh_id]->render(m_imgui, trafo_matrix);
 
+        m_triangle_selectors[mesh_id]->render(m_imgui, trafo_matrix, m_tool_type != ToolType::BUCKET_FILL);
+        //add selected glvolume for BucketFillType::SameColor ,because no paint_contour
+        if (m_tool_type == ToolType::BUCKET_FILL) {
+            auto temp_patch = dynamic_cast<TriangleSelectorPatch *>(m_triangle_selectors[mesh_id].get());
+            int  state      = -1;
+            auto its        = m_triangle_selectors[mesh_id]->get_seed_fill_mesh(state);
+            TriangleMesh mesh(its);
+            if (m_rr.mesh_id == mesh_id && !(state == m_last_hit_state && m_last_hit_state_faces == mesh.facets_count() && (m_last_hit_its_center - mesh.bounding_box().center()).norm() > 0.01)) {
+                m_last_hit_state = state;
+                m_last_hit_state_faces = mesh.facets_count();
+                m_last_hit_its_center =mesh.bounding_box().center();
+                if (!m_parent.get_paint_outline_volumes().empty()) { m_parent.get_paint_outline_volumes().clear(); }
+                if (temp_patch && !m_triangle_selectors[mesh_id]->get_paint_contour_has_data()) {
+                    auto colors =temp_patch->get_ebt_colors();
+                    auto triangles = temp_patch->get_triangles();
+                    if (triangles.size() > 0 && state >= 0) {
+                        if (state < colors.size()) {
+                            auto color = colors[state];
+                            m_parent.get_paint_outline_volumes().volumes.emplace_back(new GLVolume(color));
+                            auto& v = m_parent.get_paint_outline_volumes().volumes.back();
+
+                            init_selected_glvolume(*v, mesh, Geometry::Transformation(trafo_matrix));
+                        }
+                    }
+                }
+            }
+        }
+        if (m_rr.mesh_id < 0 || m_tool_type != ToolType::BUCKET_FILL) {
+            clear_parent_paint_outline_volumes();
+        }
         if (is_left_handed)
             glsafe(::glFrontFace(GL_CCW));
+    }
+    if (m_tool_type == ToolType::BUCKET_FILL) {
+        mesh_id = -1;
+        for (const ModelVolume *mv : mo->volumes) {
+            if (!mv->is_model_part()) continue;
+
+            ++mesh_id;
+            if (mesh_id != m_rr.mesh_id) { continue; }
+            Transform3d trafo_matrix;
+            if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
+                trafo_matrix = mo->instances[selection.get_instance_idx()]->get_assemble_transformation().get_matrix() * mv->get_matrix();
+                trafo_matrix.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) +
+                                       mo->instances[selection.get_instance_idx()]->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
+            } else {
+                trafo_matrix = mo->instances[selection.get_instance_idx()]->get_transformation().get_matrix() * mv->get_matrix();
+            }
+
+            bool is_left_handed = trafo_matrix.matrix().determinant() < 0.;
+            if (is_left_handed) glsafe(::glFrontFace(GL_CW));
+
+            const Camera &    camera = wxGetApp().plater()->get_camera();
+            const Transform3d matrix = camera.get_view_matrix() * trafo_matrix;
+
+            m_triangle_selectors[mesh_id]->render_paint_contour(trafo_matrix,true);
+
+            if (is_left_handed) glsafe(::glFrontFace(GL_CCW));
+        }
     }
 }
 
@@ -323,10 +400,16 @@ bool GLGizmoMmuSegmentation::on_key_down_select_tool_type(int keyCode) {
     return true;
 }
 
+std::string GLGizmoMmuSegmentation::get_icon_filename(bool is_dark_mode) const
+{
+    return is_dark_mode ? "mmu_segmentation_dark.svg" : "mmu_segmentation.svg";
+}
+
 static void render_extruders_combo(const std::string                       &label,
                                    const std::vector<std::string>          &extruders,
                                    const std::vector<std::array<float, 4>> &extruders_colors,
-                                   size_t                                  &selection_idx)
+                                   size_t                                  &selection_idx,
+                                   const std::vector<GLGizmoMmuSegmentation::GradientInfo> &gradient_info = {})
 {
     assert(!extruders_colors.empty());
     assert(extruders_colors.size() == extruders_colors.size());
@@ -335,8 +418,19 @@ static void render_extruders_combo(const std::string                       &labe
         return IM_COL32(uint8_t(color[0] * 255.f), uint8_t(color[1] * 255.f), uint8_t(color[2] * 255.f), uint8_t(color[3] * 255.f));
     };
 
+    auto draw_swatch = [&](ImVec2 p_min, ImVec2 p_max, size_t idx) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (idx < gradient_info.size() && gradient_info[idx].is_gradient) {
+            ImU32 col_from = convert_to_imu32(gradient_info[idx].color_from);
+            ImU32 col_to   = convert_to_imu32(gradient_info[idx].color_to);
+            dl->AddRectFilledMultiColor(p_min, p_max, col_from, col_to, col_to, col_from);
+        } else {
+            dl->AddRectFilled(p_min, p_max, convert_to_imu32(extruders_colors[idx]));
+        }
+        dl->AddRect(p_min, p_max, IM_COL32_BLACK);
+    };
+
     size_t selection_out = selection_idx;
-    // It is necessary to use BeginGroup(). Otherwise, when using SameLine() is called, then other items will be drawn inside the combobox.
     ImGui::BeginGroup();
     ImVec2 combo_pos = ImGui::GetCursorScreenPos();
     if (ImGui::BeginCombo(label.c_str(), "")) {
@@ -350,8 +444,7 @@ static void render_extruders_combo(const std::string                       &labe
             ImGui::SameLine();
             ImGuiStyle &style  = ImGui::GetStyle();
             float       height = ImGui::GetTextLineHeight();
-            ImGui::GetWindowDrawList()->AddRectFilled(start_position, ImVec2(start_position.x + height + height / 2, start_position.y + height), convert_to_imu32(extruders_colors[extruder_idx]));
-            ImGui::GetWindowDrawList()->AddRect(start_position, ImVec2(start_position.x + height + height / 2, start_position.y + height), IM_COL32_BLACK);
+            draw_swatch(start_position, ImVec2(start_position.x + height + height / 2, start_position.y + height), extruder_idx);
 
             ImGui::SetCursorScreenPos(ImVec2(start_position.x + height + height / 2 + style.FramePadding.x, start_position.y));
             ImGui::Text("%s", extruders[extruder_idx].c_str());
@@ -368,8 +461,7 @@ static void render_extruders_combo(const std::string                       &labe
     ImVec2 p      = ImGui::GetCursorScreenPos();
     float  height = ImGui::GetTextLineHeight();
 
-    ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + height + height / 2, p.y + height), convert_to_imu32(extruders_colors[selection_idx]));
-    ImGui::GetWindowDrawList()->AddRect(p, ImVec2(p.x + height + height / 2, p.y + height), IM_COL32_BLACK);
+    draw_swatch(p, ImVec2(p.x + height + height / 2, p.y + height), selection_idx);
 
     ImGui::SetCursorScreenPos(ImVec2(p.x + height + height / 2 + style.FramePadding.x, p.y));
     ImGui::Text("%s", extruders[selection_out].c_str());
@@ -425,7 +517,17 @@ void GLGizmoMmuSegmentation::show_tooltip_information(float caption_max, float x
 
 void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bottom_limit)
 {
-    if (!m_c->selection_info()->model_object()) return;
+    if (!m_c) {
+        return;
+    }
+    const auto& p_selection_info = m_c->selection_info();
+    if (!p_selection_info) {
+        return;
+    }
+    const auto& p_model_object = p_selection_info->model_object();
+    if (!p_model_object) {
+        return;
+    }
 
     const float approx_height = m_imgui->scaled(22.0f);
     y = std::min(y, bottom_limit - approx_height);
@@ -480,7 +582,7 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
     window_width = std::max(window_width, total_text_max);
     window_width = std::max(window_width, buttons_width);
     window_width = std::max(window_width, max_filament_items_per_line * filament_item_width + m_imgui->scaled(0.5f));
-
+    window_width = std::max(window_width, m_imgui->calc_button_size(m_desc["same_color_connection"]).x + m_imgui->calc_button_size("edge_detection").x + m_imgui->scaled(2.5f));
     const float sliders_width = m_imgui->scaled(7.0f);
     const float drag_left_width = ImGui::GetStyle().WindowPadding.x + sliders_width - space_size;
 
@@ -492,7 +594,7 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     float color_button = ImGui::GetCursorPos().y;
 
-    float textbox_width       = 1.5 * slider_icon_width;
+    float             textbox_width       = 1.5 * slider_icon_width;
     SliderInputLayout slider_input_layout = {clipping_slider_left, sliders_width, drag_left_width + circle_max_width, textbox_width};
     if (wxGetApp().plater()->is_show_non_manifold_edges()) {
         m_imgui->text(_L("hit face") + ":" + std::to_string(m_rr.facet));
@@ -562,6 +664,16 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor(1);
         #endif
+        if (extruder_idx < (int)m_gradient_info.size() && m_gradient_info[extruder_idx].is_gradient) {
+            auto to_imu32 = [](const std::array<float, 4> &c) -> ImU32 {
+                return IM_COL32(uint8_t(c[0]*255.f), uint8_t(c[1]*255.f), uint8_t(c[2]*255.f), uint8_t(c[3]*255.f));
+            };
+            ImVec2 r_min = ImGui::GetItemRectMin();
+            ImVec2 r_max = ImGui::GetItemRectMax();
+            ImU32 col_from = to_imu32(m_gradient_info[extruder_idx].color_from);
+            ImU32 col_to   = to_imu32(m_gradient_info[extruder_idx].color_to);
+            ImGui::GetWindowDrawList()->AddRectFilledMultiColor(r_min, r_max, col_from, col_to, col_to, col_from);
+        }
         color_button_high = ImGui::GetCursorPos().y - color_button - 2.0;
         if (color_picked) { m_selected_extruder_idx = extruder_idx; }
 
@@ -703,10 +815,25 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     } else if (m_current_tool == ImGui::FillButtonIcon) {
         m_cursor_type = TriangleSelector::CursorType::POINTER;
-        m_imgui->bbl_checkbox(m_desc["edge_detection"], m_detect_geometry_edge);
+        bool is_same_color = m_bucket_fill_mode == BucketFillType::SameColor;
+        ImGuiWrapper::push_radio_style();
+        if (ImGui::RadioButton(m_desc["same_color_connection"].ToUTF8().data(), is_same_color)) {
+            m_bucket_fill_mode = BucketFillType::SameColor;
+            m_smart_fill_angle = -1;// set to negative value to disable edge detection
+        }
+        ImGui::SameLine();
+        bool is_detect_geometry_edge = m_bucket_fill_mode == BucketFillType::EdgeDetect;
+        if (ImGui::RadioButton(m_desc["edge_detection"].ToUTF8().data(), is_detect_geometry_edge)) {
+            m_bucket_fill_mode = BucketFillType::EdgeDetect;
+            m_smart_fill_angle = m_last_edge_detection_smart_fill_angle;
+        }
+        ImGuiWrapper::pop_radio_style();
         m_tool_type = ToolType::BUCKET_FILL;
 
-        if (m_detect_geometry_edge) {
+        if (is_detect_geometry_edge) {
+            if (m_last_edge_detection_smart_fill_angle != m_smart_fill_angle) {
+                m_last_edge_detection_smart_fill_angle = m_smart_fill_angle;
+            }
             ImGui::AlignTextToFramePadding();
             m_imgui->text(m_desc["smart_fill_angle"]);
             std::string format_str = std::string("%.f") + I18N::translate_utf8("°", "Face angle threshold,"
@@ -721,9 +848,6 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
             ImGui::SameLine(drag_left_width + sliders_left_width);
             ImGui::PushItemWidth(1.5 * slider_icon_width);
             ImGui::BBLDragFloat("##smart_fill_angle_input", &m_smart_fill_angle, 0.05f, 0.0f, 0.0f, "%.2f");
-        } else {
-            // set to negative value to disable edge detection
-            m_smart_fill_angle = -1.f;
         }
         ImGui::Separator();
         if (m_c->object_clipper()->get_position() == 0.f) {
@@ -849,7 +973,7 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
     float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
     show_tooltip_information(caption_max, x, get_cur_y);
 
-    float f_scale =m_parent.get_gizmos_manager().get_layout_scale();
+    float f_scale = m_parent.get_main_toolbar_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
 
     ImGui::SameLine();
@@ -911,6 +1035,7 @@ void GLGizmoMmuSegmentation::update_model_object()
         if (! mv->is_model_part())
             continue;
         ++idx;
+
         updated |= mv->mmu_segmentation_facets.set(*m_triangle_selectors[idx].get());
     }
 
@@ -942,6 +1067,8 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
             continue;
 
         int extruder_idx = (mv->extruder_id() > 0) ? mv->extruder_id() - 1 : 0;
+        if (extruder_idx >= (int)m_extruders_colors.size())
+            extruder_idx = 0;
         std::vector<std::array<float, 4>> ebt_colors;
         ebt_colors.push_back(m_extruders_colors[size_t(extruder_idx)]);
         ebt_colors.insert(ebt_colors.end(), m_extruders_colors.begin(), m_extruders_colors.end());
@@ -964,6 +1091,8 @@ void GLGizmoMmuSegmentation::update_triangle_selectors_colors()
         TriangleSelectorPatch* selector = dynamic_cast<TriangleSelectorPatch*>(m_triangle_selectors[i].get());
         int extruder_idx = m_volumes_extruder_idxs[i];
         int extruder_color_idx = std::max(0, extruder_idx - 1);
+        if (extruder_color_idx >= (int)m_extruders_colors.size())
+            extruder_color_idx = 0;
         std::vector<std::array<float, 4>> ebt_colors;
         ebt_colors.push_back(m_extruders_colors[extruder_color_idx]);
         ebt_colors.insert(ebt_colors.end(), m_extruders_colors.begin(), m_extruders_colors.end());
@@ -1019,10 +1148,16 @@ void GLGizmoMmuSegmentation::on_set_state()
             m_selected_extruder_idx = 1;
         }
         m_non_manifold_edges_model.reset();
+        m_bucket_fill_mode = BucketFillType::SameColor;
+        m_smart_fill_angle = -1;
     }
     else if (get_state() == Off) {
+        clear_parent_paint_outline_volumes();
+
         ModelObject* mo = m_c->selection_info()->model_object();
-        if (mo) Slic3r::save_object_mesh(*mo);
+        if (mo) {
+            Slic3r::save_object_mesh(*mo);
+        }
         m_parent.post_event(SimpleEvent(EVT_GLCANVAS_FORCE_UPDATE));
         if (m_current_tool == ImGui::GapFillIcon) {//exit gap fill
             m_current_tool = ImGui::CircleButtonIcon;
@@ -1039,6 +1174,16 @@ wxString GLGizmoMmuSegmentation::handle_snapshot_action_name(bool shift_down, GL
         action_name        = GUI::format(_L("Painted using: Filament %1%"), m_selected_extruder_idx);
     }
     return action_name;
+}
+
+void GLGizmoMmuSegmentation::clear_parent_paint_outline_volumes() const
+{
+    m_last_hit_state = -1;
+    m_last_hit_state_faces = -1;
+    m_last_hit_its_center  = Vec3d::Zero();
+    if (!m_parent.get_paint_outline_volumes().empty()) {
+        m_parent.get_paint_outline_volumes().clear();
+    }
 }
 
 void GLMmSegmentationGizmo3DScene::release_geometry() {

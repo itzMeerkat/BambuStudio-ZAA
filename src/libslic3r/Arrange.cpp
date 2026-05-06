@@ -1,4 +1,4 @@
-#include "Arrange.hpp"
+﻿#include "Arrange.hpp"
 #include "Print.hpp"
 #include "BoundingBox.hpp"
 
@@ -96,10 +96,6 @@ void update_arrange_params(ArrangeParams& params, const DynamicPrintConfig & pri
         }
         else
             params.min_obj_distance = std::max(params.min_obj_distance, scaled(params.cleareance_radius + 0.001)); // +0.001mm to avoid clearance check fail due to rounding error
-
-        // for sequential print, we need to inflate the bed because cleareance_radius is so large
-        params.bed_shrink_x -= unscale_(params.min_obj_distance / 2);
-        params.bed_shrink_y -= unscale_(params.min_obj_distance / 2);
     }
 }
 
@@ -107,18 +103,24 @@ void update_selected_items_inflation(ArrangePolygons& selected, const DynamicPri
     // do not inflate brim_width. Objects are allowed to have overlapped brim.
     Points      bedpts = get_shrink_bedpts(print_cfg, params);
     BoundingBox bedbb = Polygon(bedpts).bounding_box();
-    double brim_max = 0;
-    bool plate_has_tree_support = false;
+    params.brim_max = 0;
+    params.plate_has_tree_support = false;
     std::for_each(selected.begin(), selected.end(), [&](ArrangePolygon& ap) {
-        brim_max = std::max(brim_max, ap.brim_width);
-        if (ap.has_tree_support) plate_has_tree_support = true; });
+        params.brim_max = std::max(params.brim_max, ap.brim_width);
+        if (ap.has_tree_support) params.plate_has_tree_support = true;
+    });
     std::for_each(selected.begin(), selected.end(), [&](ArrangePolygon& ap) {
         // 1. if user input a distance, use it
         // 2. if there is an object with tree support, all objects use the max tree branch radius (brim_max=branch diameter)
         // 3. otherwise, use each object's own brim width
-        ap.inflation = params.min_obj_distance != 0 ? params.min_obj_distance / 2 :
-            plate_has_tree_support ? scaled(brim_max / 2) : scaled(ap.brim_width);
+        ap.inflation = params.min_obj_distance != 0 ? params.min_obj_distance / 2 : params.plate_has_tree_support ? scaled(params.brim_max / 2) : scaled(ap.brim_width);
+        // STUDIO: 调用方可通过 params.min_inflation_floor 显式要求"最小可见间隙"。
+        // 仅在自动档位（用户没显式设 min_obj_distance）下生效，避免污染显式间距语义。
+        // 默认 0 = 关闭，保持各 arrange 路径的旧行为；FillBedJob 会在调用前主动设置。
+        if (params.min_obj_distance == 0 && params.min_inflation_floor > 0)
+            ap.inflation = std::max(ap.inflation, params.min_inflation_floor);
         });
+    params.brim_skirt_distance = std::max(params.brim_skirt_distance, float(params.brim_max));
 }
 
 void update_unselected_items_inflation(ArrangePolygons& unselected, const DynamicPrintConfig & print_cfg, const ArrangeParams& params)
@@ -137,9 +139,11 @@ void update_unselected_items_inflation(ArrangePolygons& unselected, const Dynami
     // 屏蔽区域只需要膨胀brim宽度，防止brim长过去；挤出标定区域不需要膨胀，brim可以长过去。
     // 以前我们认为还需要膨胀clearance_radius/2，这其实是不需要的，因为这些区域并不会真的摆放物体，
     // 其他物体的膨胀轮廓是可以跟它们重叠的。
-    std::for_each(unselected.begin(), unselected.end(),
-        [&](auto& ap) { ap.inflation = !ap.is_virt_object ? (params.min_obj_distance == 0 ? scaled(ap.brim_width) : params.min_obj_distance / 2)
-        : (ap.is_extrusion_cali_object ? 0 : exclusion_gap); });
+    std::for_each(unselected.begin(), unselected.end(), [&](auto &ap) {
+        ap.inflation = !ap.is_virt_object                                  ? (params.min_obj_distance == 0 ? scaled(ap.brim_width) : params.min_obj_distance / 2) :
+                       (ap.is_wipe_tower && params.plate_has_tree_support) ? scaled(params.brim_max / 2) :
+                                                                             (ap.is_extrusion_cali_object ? 0 : exclusion_gap);
+    });
 }
 
 //it will be accurate after call update_params
@@ -152,8 +156,19 @@ Points get_shrink_bedpts(const DynamicPrintConfig & print_cfg, const ArrangePara
         Point center = Polygon(bedpts).bounding_box().center();
         for (auto& pt : bedpts) pt[direction] += dist * SGN(center[direction] - pt[direction]);
     };
-    shrinkFun(bedpts, scaled(params.bed_shrink_x), 0);
-    shrinkFun(bedpts, scaled(params.bed_shrink_y), 1);
+
+    ArrangeParams params_copy = params;
+    if (params.is_seq_print) {
+        // for sequential print, we need to inflate the bed because cleareance_radius is so large
+        params_copy.bed_shrink_x -= unscale_(params_copy.min_obj_distance / 2);
+        params_copy.bed_shrink_y -= unscale_(params_copy.min_obj_distance / 2);
+    } else {
+        // for non-seq print, we need to shrink the bed so the first layer of support won't exceed the bed
+        params_copy.bed_shrink_x = std::max(params_copy.bed_shrink_x, params_copy.brim_skirt_distance / 2);
+        params_copy.bed_shrink_y = std::max(params_copy.bed_shrink_y, params_copy.brim_skirt_distance / 2);
+    }
+    shrinkFun(bedpts, scaled(params_copy.bed_shrink_x), 0);
+    shrinkFun(bedpts, scaled(params_copy.bed_shrink_y), 1);
     return bedpts;
 }
 
@@ -212,10 +227,10 @@ void fill_config(PConf& pcfg, const ArrangeParams &params) {
 static double fixed_overfit(const std::tuple<double, Box>& result, const Box &binbb)
 {
     double score = std::get<0>(result);
-    Box pilebb  = std::get<1>(result);
-    Box fullbb  = sl::boundingBox(pilebb, binbb);
-    auto diff = double(fullbb.area()) - binbb.area();
-    if(diff > 0) score += diff;
+    //Box pilebb  = std::get<1>(result);
+    //Box fullbb  = sl::boundingBox(pilebb, binbb);
+    //auto diff = double(fullbb.area()) - binbb.area();
+    //if(diff > 0) score += diff;
 
     return score;
 }
@@ -315,8 +330,9 @@ protected:
         double bindist = 0;
         if (starting_point_alignment == PConfig::Alignment::BOTTOM_LEFT)
             bindist = norm(pl::distance(ibb.minCorner(), origin_pack));
-        else if (starting_point_alignment == PConfig::Alignment::TOP_RIGHT)
+        else if (starting_point_alignment == PConfig::Alignment::TOP_RIGHT) {
             bindist = norm(pl::distance(ibb.maxCorner(), origin_pack));
+        }
         else
             bindist = norm(pl::distance(ibb.center(), origin_pack));
         return bindist;
@@ -404,9 +420,7 @@ protected:
                 score = 0.2 * dist + 0.8 * bindist;
             }
             else {
-                double bindist = dist_to_bin(ibb, origin_pack, m_pconf.starting_point);
-                dist = 0.8 * dist + 0.2 * bindist;
-
+                dist = dist_to_bin(ibb, origin_pack, m_pconf.starting_point);
 
                 // Prepare a variable for the alignment score.
                 // This will indicate: how well is the candidate item
@@ -529,24 +543,38 @@ protected:
             score += lambda4 * hasRowHeightConflict + lambda4 * hasLidHeightConflict;
         }
         else {
-            int valid_items_cnt = 0;
+            // 高度接近的件尽量摆到一起
             double height_score = 0;
+            constexpr double height_weight = 0.1;
+
+            auto query = bgi::intersects(ibb);
+            auto& index = isBig(item.area()) ? spatindex : smalls_spatindex;
+            std::vector<SpatElement> result;
+            result.reserve(index.size());
+            index.query(query, std::back_inserter(result));
+
+            for (auto& e : result) {
+                auto idx = e.second;
+                Item& p = m_items[idx];
+                height_score += std::abs(item.height - p.height) / params.printable_height * norm(pl::distance(ibb.center(), p.boundingBox().center()));
+            }
+
+            if (result.size() > 0) {
+                height_score /= result.size();
+                score = (1 - height_weight) * score + height_weight * height_score;
+            }
+
+            // 耗材类型检查
             for (int i = 0; i < m_items.size(); i++) {
                 Item& p = m_items[i];
-                if (!p.is_virt_object) {
-                    valid_items_cnt++;
-                    // 高度接近的件尽量摆到一起
-                    height_score += (1- std::abs(item.height - p.height) / params.printable_height)
-                        * norm(pl::distance(ibb.center(), p.boundingBox().center()));
-                    //score += LARGE_COST_TO_REJECT * (item.bed_temp - p.bed_temp != 0);
-                    if (!Print::is_filaments_compatible({ item.filament_temp_type,p.filament_temp_type })) {
-                        score += LARGE_COST_TO_REJECT;
-                        break;
-                    }
+                if (p.is_virt_object) {
+                    continue;
+                }
+                if (!Print::is_filaments_compatible({ item.filament_temp_type,p.filament_temp_type })) {
+                    score += LARGE_COST_TO_REJECT;
+                    break;
                 }
             }
-            if (valid_items_cnt > 0)
-                score += height_score / valid_items_cnt;
         }
 
         std::map<int, std::string> extruder_id_types;
@@ -597,7 +625,7 @@ public:
         , m_bin(bin)
     {
         m_bin_area = abs(sl::area(bin));  // due to clockwise or anti-clockwise, the result of sl::area may be negative
-        m_norm = std::sqrt(m_bin_area);
+        m_norm = std::sqrt(2.0 * m_bin_area);
         fill_config(m_pconf, params);
         this->params = params;
 
@@ -874,39 +902,78 @@ void _arrange(
     ArrangeParams mod_params    = params;
     mod_params.min_obj_distance = 0; // items are already inflated
 
-    // Use the minimum bounding box rotation as a starting point.
-    // TODO: This only works for convex hull. If we ever switch to concave
-    // polygon nesting, a convex hull needs to be calculated.
-    if (params.align_to_y_axis) {
-        for (auto &itm : shapes) {
-            itm.allowed_rotations = {0.0};
-            // only rotate the object if its long axis is significanly larger than its short axis (more than 10%)
-            try {
-                auto bbox = minAreaBoundingBox<ExPolygon, TCompute<ExPolygon>, boost::rational<LargeInt>>(itm.transformedShape());
-                auto w = bbox.width(), h = bbox.height();
-                if (w > h * 1.1 || h > w * 1.1) {
-                    itm.allowed_rotations = {bbox.angleToX() + PI / 2, 0.0};
-                }
-            } catch (const std::exception &e) {
-                // min_area_boundingbox_rotation may throw exception of dividing 0 if the object is already perfectly aligned to X
-                BOOST_LOG_TRIVIAL(error) << "arranging min_area_boundingbox_rotation fails, msg=" << e.what();
+    for (auto &itm : shapes) {
+        // If the item is too big, try to find a rotation that makes it fit
+        if constexpr (std::is_same_v<BinT, Box>) {
+            std::vector<double> allowed_angles{0.};
+            auto bb = itm.boundingBox();
+            auto pure_bin_width = bin.width() + scale_(params.bed_shrink_x) * 2;
+            auto pure_bin_height = bin.height() + scale_(params.bed_shrink_y) * 2;
+            auto pure_item_width = bb.width() - itm.inflation() * 2;
+            auto pure_item_height = bb.height() - itm.inflation() * 2;
+            if (pure_item_width > pure_bin_width || pure_item_height > pure_bin_height) {
+                auto angle = min_area_boundingbox_rotation(itm.transformedShape());
+                BOOST_LOG_TRIVIAL(debug) << itm.name << " too big, rotate to fit_into_box_rotation=" << angle;
+                allowed_angles.emplace_back(angle);
             }
-        }
-    } else if (params.allow_rotations) {
-        for (auto &itm : shapes) {
-            auto angle = min_area_boundingbox_rotation(itm.transformedShape());
-            BOOST_LOG_TRIVIAL(debug) << itm.name << " min_area_boundingbox_rotation=" << angle << ", original angle=" << itm.rotation();
-            itm.rotate(angle);
+            // Use the minimum bounding box rotation as a starting point.
+            // TODO: This only works for convex hull. If we ever switch to concave
+            // polygon nesting, a convex hull needs to be calculated.
+            if (params.align_to_y_axis) {
+                // only rotate the object if its long axis is significanly larger than its short axis (more than 10%)
+                try {
+                    auto bbox = minAreaBoundingBox<ExPolygon, TCompute<ExPolygon>, boost::rational<LargeInt>>(itm.transformedShape());
+                    auto w = bbox.width(), h = bbox.height();
+                    if (w > h * 1.1 || h > w * 1.1) {
+                        if (fabs(bbox.angleToX() + PI / 2) > EPSILON)
+                            allowed_angles = {bbox.angleToX() + PI / 2, 0.0};
+                        else
+                            allowed_angles = {0.0};
+                    }
+                } catch (const std::exception &e) {
+                    // min_area_boundingbox_rotation may throw exception of dividing 0 if the object is already perfectly aligned to X
+                    BOOST_LOG_TRIVIAL(error) << "arranging min_area_boundingbox_rotation fails, msg=" << e.what();
+                }
+            } else if (params.allow_rotations) {
+                auto angle = min_area_boundingbox_rotation(itm.transformedShape());
+                BOOST_LOG_TRIVIAL(debug) << itm.name << " min_area_boundingbox_rotation=" << angle << ", original angle=" << itm.rotation();
 
-            // If the item is too big, try to find a rotation that makes it fit
-            if constexpr (std::is_same_v<BinT, Box>) {
-                auto bb = itm.boundingBox();
-                if (bb.width() >= bin.width() || bb.height() >= bin.height()) {
-                    BOOST_LOG_TRIVIAL(debug) << itm.name << " too big, rotate to " << fit_into_box_rotation(itm.transformedShape(), bin);
-                    itm.rotate(fit_into_box_rotation(itm.transformedShape(), bin));
+                if (fabs(angle) < EPSILON) {
+                    allowed_angles = {0., PI * 0.25, PI * 0.5, PI * 0.75};
+                } else {
+                    allowed_angles = {0., angle, angle + PI * 0.25, angle + PI * 0.5, angle + PI * 0.75};
                 }
             }
-            itm.allowed_rotations = {0., PI / 4., PI / 2, 3. * PI / 4.};
+
+            itm.allowed_rotations.clear();
+            itm.allowed_rotations.reserve(allowed_angles.size());
+            double original_angle = itm.rotation();
+            auto original_infl  = itm.inflation();
+            for (auto angle : allowed_angles) {
+                auto rotsh = itm.rawShape();
+                sl::rotate(rotsh, angle);
+                bb = sl::boundingBox(rotsh);
+                bp2d::Coord infl = std::min(original_infl, static_cast<bp2d::Coord>(std::floor(std::min(pure_bin_width - bb.width(), pure_bin_height - bb.height())) / 2.0));
+
+                // check and correct the inflation
+                if (infl > 0 && infl < original_infl){
+                    sl::offset(rotsh, infl);
+                    auto box = sl::boundingBox(rotsh);
+                    auto diff_w = box.width() - pure_bin_width;
+                    auto diff_h = box.height() - pure_bin_height;
+                    if (diff_w > 1 || diff_h > 1)
+                    {
+                        infl -= static_cast<bp2d::Coord>(std::max(diff_w, diff_h));
+                    }
+                }
+
+                if (infl >= 0) {
+                    if (params.bed_shrink_x < 0) {
+                        infl = std::max(infl,(bp2d::Coord) scale_(-params.bed_shrink_x));
+                    }
+                    itm.allowed_rotations.push_back({angle, infl});
+                }
+            }
         }
     }
 
@@ -923,7 +990,7 @@ void _arrange(
 
     std::vector<std::reference_wrapper<Item>> inp;
     inp.reserve(shapes.size() + excludes.size());
-    for (auto &itm : shapes  ) inp.emplace_back(itm);
+    for (auto &itm : shapes) inp.emplace_back(itm);
     for (auto &itm : excludes) inp.emplace_back(itm);
 
 
@@ -1002,7 +1069,7 @@ static void process_arrangeable(const ArrangePolygon &arrpoly,
     item.bed_temp = arrpoly.first_bed_temp;
     item.print_temp = arrpoly.print_temp;
     item.vitrify_temp = arrpoly.vitrify_temp;
-    item.inflation(arrpoly.inflation);
+    item.inflation(std::max(arrpoly.inflation, static_cast<coord_t>(MIN_SEPARATION)));
     item.filament_temp_type = arrpoly.filament_temp_type;
 }
 

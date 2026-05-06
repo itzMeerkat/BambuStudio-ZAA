@@ -2,6 +2,7 @@
 
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
+#include "GLToolbar.hpp"
 #include <wx/panel.h>
 #include <wx/notebook.h>
 #include <wx/listbook.h>
@@ -28,6 +29,7 @@
 #include "ProgressStatusBar.hpp"
 #include "3DScene.hpp"
 #include "ParamsDialog.hpp"
+#include "UserPresetsDialog.hpp"
 #include "PrintHostDialogs.hpp"
 #include "libslic3r/Utils.hpp"
 #include "wxExtensions.hpp"
@@ -63,12 +65,17 @@
 #include "ConfigWizard.hpp"
 #include "Widgets/WebView.hpp"
 #include "DailyTips.hpp"
+#include "FilamentGroupPopup.hpp"
 #include "FilamentMapDialog.hpp"
+
+#include "DeviceCore/DevManager.h"
+#include "slic3r/GUI/DeviceWeb/DeviceWebPage.hpp"
 
 #ifdef _WIN32
 #include <dbt.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #endif // _WIN32
 #include <slic3r/GUI/CreatePresetsDialog.hpp>
 
@@ -83,7 +90,6 @@ wxDEFINE_EVENT(EVT_USER_LOGIN_HANDLE, wxCommandEvent);
 wxDEFINE_EVENT(EVT_CHECK_PRIVACY_VER, wxCommandEvent);
 wxDEFINE_EVENT(EVT_CHECK_PRIVACY_SHOW, wxCommandEvent);
 wxDEFINE_EVENT(EVT_SHOW_IP_DIALOG, wxCommandEvent);
-wxDEFINE_EVENT(EVT_SET_SELECTED_MACHINE, wxCommandEvent);
 wxDEFINE_EVENT(EVT_UPDATE_MACHINE_LIST, wxCommandEvent);
 wxDEFINE_EVENT(EVT_UPDATE_PRESET_CB, SimpleEvent);
 
@@ -184,6 +190,14 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 {
 #ifdef __WXOSX__
     set_miniaturizable(GetHandle());
+#endif
+
+#ifdef _WIN32
+    // Enable DWM hardware-accelerated compositing for this borderless window.
+    // Without this, dragging the window by the title bar causes lag because
+    // DWM can't efficiently composite a frameless window during drag.
+    MARGINS margins = {0, 0, 0, 1};
+    DwmExtendFrameIntoClientArea((HWND)GetHandle(), &margins);
 #endif
 
     if (!wxGetApp().app_config->has("user_mode")) {
@@ -348,6 +362,14 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
                 m_topbar->SetMaximizedSize();
             }
 #endif
+#ifdef _WIN32
+        if (m_is_in_move_or_resize) {
+            ULONGLONG now = GetTickCount64();
+            if (now - m_last_resize_layout_ms < 33)
+                return;
+            m_last_resize_layout_ms = now;
+        }
+#endif
         Refresh();
         Layout();
         wxQueueEvent(wxGetApp().plater(), new SimpleEvent(EVT_NOTICE_CHILDE_SIZE_CHANGED));
@@ -507,16 +529,20 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
                 j["split_to_objects"] = get_value("split_to_objects");
                 j["split_to_part"] = get_value("split_to_part");
                 j["custom_height"] = get_value("custom_height");
-                j["move"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Move));
-                j["rotate"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Rotate));
-                j["scale"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Scale));
-                j["flatten"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Flatten));
-                j["cut"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Cut));
-                j["meshboolean"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::MeshBoolean));
-                j["custom_support"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::FdmSupports));
-                j["custom_seam"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Seam));
-                j["text_shape"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::Text));
-                j["color_painting"] = get_value(get_name_from_gizmo_etype(GLGizmosManager::EType::MmuSegmentation));
+                j["move"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Move));
+                j["rotate"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Rotate));
+                j["scale"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Scale));
+                j["flatten"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Flatten));
+                j["cut"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Cut));
+                j["meshboolean"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::MeshBoolean));
+                j["custom_support"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::FdmSupports));
+                j["custom_fuzzyskin"]      = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::FuzzySkin));
+                j["custom_seam"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Seam));
+                j["text_shape"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Text));
+                j["measure"]            = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Measure));
+                j["assembly"]               = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::Assembly));
+                j["color_painting"] = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::MmuSegmentation));
+                j["brimears"]            = get_value(GLGizmosManager::convert_gizmo_type_to_string(GLGizmosManager::EType::BrimEars));
                 j["assembly_view"] = get_value("assembly_view");
 
                 agent->track_event("key_func", j.dump());
@@ -529,11 +555,15 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
                 j["scale_duration"] = get_value("Scale_duration");
                 j["flatten_duration"] = get_value("Lay on face_duration");
                 j["cut_duration"] = get_value("Cut_duration");
+                j["brimears_duration"]         = get_value("Brimears_duration");
                 j["meshboolean_duration"] = get_value("Mesh Boolean_duration");
                 j["custom_support_duration"] = get_value("Supports Painting_duration");
                 j["custom_seam_duration"] = get_value("Seam painting_duration");
                 j["text_shape_duration"] = get_value("Text shape_duration");
                 j["color_painting_duration"] = get_value("Color Painting_duration");
+                j["fuzzyskin_painting_duration"] = get_value("FuzzySkin Painting_duration");
+                j["assembly_duration"]         = get_value("Assemble_duration");
+                j["measure_duration"]         = get_value("Measure_duration");
                 j["assembly_view_duration"] = get_value("assembly_view_duration");
 
                 agent->track_event("key_func_duration", j.dump());
@@ -675,6 +705,15 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             if (dlg.seq_top_layer_only_changed())
 #endif // ENABLE_GCODE_LINES_ID_IN_H_SLIDER
                 plater()->refresh_print();
+
+            // Refresh recent list if time format changed
+            if (dlg.use_12h_time_format_changed() && m_webview) {
+                wxGetApp().CallAfter([this]() {
+                    if (m_webview) {
+                        m_webview->SendRecentList(-1);
+                    }
+                });
+            }
             return;
         }
 
@@ -683,6 +722,12 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             if (m_plater) { m_plater->add_file(); }
             return;
         }
+
+        if (!evt.HasAnyModifiers() && evt.GetKeyCode() == 'Z') {
+            view_zoom_to_fit();
+            return;
+        }
+
         evt.Skip();
     });
 
@@ -808,7 +853,17 @@ WXLRESULT MainFrame::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam
             AdjustWorkingAreaForAutoHide(hWnd, mmi);
             return 0;
         }
-      }
+        break;
+    }
+    case WM_ENTERSIZEMOVE:
+        m_is_in_move_or_resize = true;
+        break;
+    case WM_EXITSIZEMOVE:
+        m_is_in_move_or_resize = false;
+        Refresh();
+        Layout();
+        wxQueueEvent(wxGetApp().plater(), new SimpleEvent(EVT_NOTICE_CHILDE_SIZE_CHANGED));
+        break;
     }
     return wxFrame::MSWWindowProc(nMsg, wParam, lParam);
 }
@@ -896,15 +951,9 @@ void MainFrame::update_layout()
         {
             // jump to 3deditor under preview_only mode
             if (evt.GetId() == tp3DEditor){
-                Sidebar& sidebar = GUI::wxGetApp().sidebar();
-                if (sidebar.need_auto_sync_after_connect_printer()) {
-                    sidebar.set_need_auto_sync_after_connect_printer(false);
-                    sidebar.sync_extruder_list();
-                }
-
-                m_plater->update(true);
-
-                if (!preview_only_hint())
+                wxCommandEvent event(EVT_SWITCH_TO_PREPARE_TAB);
+                wxPostEvent(m_plater, event);
+                if(!preview_only_hint())
                     return;
             }
             else if (evt.GetId() == tpCalibration) {
@@ -922,7 +971,7 @@ void MainFrame::update_layout()
     {
         m_main_sizer->Add(m_plater, 1, wxEXPAND);
         //BBS: add bed exclude area
-        m_plater->set_bed_shape({ { 0.0, 0.0 }, { 200.0, 0.0 }, { 200.0, 200.0 }, { 0.0, 200.0 } }, {}, 0.0, {}, {}, {}, {}, true);
+        m_plater->set_bed_shape({{0.0, 0.0}, {200.0, 0.0}, {200.0, 200.0}, {0.0, 200.0}}, {}, {}, 0.0, {}, {}, {}, {}, true);
         m_plater->get_collapse_toolbar().set_enabled(false);
         m_plater->enable_sidebar(false);
         m_plater->Show();
@@ -1042,7 +1091,7 @@ void MainFrame::update_title()
     return;
 }
 
-void MainFrame::show_calibration_button(bool show)
+void MainFrame::show_calibration_button(bool show, bool is_BBL)
 {
 #ifdef __APPLE__
     bool shown = m_menubar->FindMenu(_L("Calibration")) != wxNOT_FOUND;
@@ -1055,14 +1104,32 @@ void MainFrame::show_calibration_button(bool show)
 #else
     topbar()->ShowCalibrationButton(show);
 #endif
-    show = !show;
-    auto shown2 = m_tabpanel->FindPage(m_calibration) != wxNOT_FOUND;
+    show = is_BBL;
+    // STUDIO-18116: locate the Calibration tab by its page pointer instead of relying on
+    // the hardcoded `tpCalibration` enum index. The enum value (6) is calibrated for the
+    // multi_machine-enabled layout (8 pages); when multi_machine is disabled the actual
+    // notebook only has 7 pages and Calibration sits at index 5 while the Filament Manager
+    // tab sits at index 6. Calling RemovePage(tpCalibration=6) in that situation removes
+    // the Filament Manager tab instead, which is exactly the "no Filament Manager tab on
+    // first launch" symptom users hit when no BBL preset is selected yet.
+    int cal_page_id = m_tabpanel->FindPage(m_calibration);
+    auto shown2 = cal_page_id != wxNOT_FOUND;
     if (shown2 == show)
         ;
-    else if (show)
-        m_tabpanel->InsertPage(tpCalibration, m_calibration, _L("Calibration"), std::string("tab_monitor_active"), std::string("tab_monitor_active"), false);
-    else
-        m_tabpanel->RemovePage(tpCalibration);
+    else if (show) {
+        // Insert right before the Filament Manager tab (or append if it isn't there) so
+        // the visual order stays Project / Calibration / Filament Manager regardless of
+        // how many leading plater pages update_layout() has inserted.
+        int fm_page_id = m_web_device ? m_tabpanel->FindPage(m_web_device) : wxNOT_FOUND;
+        size_t insert_at = (fm_page_id != wxNOT_FOUND)
+                               ? static_cast<size_t>(fm_page_id)
+                               : m_tabpanel->GetPageCount();
+        m_tabpanel->InsertPage(insert_at, m_calibration, _L("Calibration"),
+                               std::string("tab_monitor_active"),
+                               std::string("tab_monitor_active"), false);
+    } else {
+        m_tabpanel->RemovePage(static_cast<size_t>(cal_page_id));
+    }
 }
 
 void MainFrame::update_title_colour_after_set_title()
@@ -1081,6 +1148,8 @@ void MainFrame::show_option(bool show)
             m_print_btn->Hide();
             m_slice_option_btn->Hide();
             m_print_option_btn->Hide();
+            split_line_icon->Hide();
+            expand_program_holder->Hide();
             Layout();
         }
     } else {
@@ -1089,6 +1158,8 @@ void MainFrame::show_option(bool show)
             m_print_btn->Show();
             m_slice_option_btn->Show();
             m_print_option_btn->Show();
+            split_line_icon->Show();
+            expand_program_holder->Show();
             Layout();
         }
     }
@@ -1112,6 +1183,54 @@ void MainFrame::init_tabpanel()
     m_tabpanel->Bind(wxEVT_NOTEBOOK_PAGE_CHANGING, [this](wxBookCtrlEvent& e) {
         int old_sel = e.GetOldSelection();
         int new_sel = e.GetSelection();
+
+        //if (bool test = false) {
+        //    SupportRecommendDialog* dialog = new SupportRecommendDialog(nullptr, _L("Notice"));;
+
+        //    wxArrayString params;
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+        //    params.Add(wxString::FromUTF8("支撑独立层高：关闭"));
+
+        //    std::vector<wxString> objects;
+        //    for (int i = 0; i < 10; i++) {
+        //        objects.push_back("ABCABCABCABC");
+        //    }
+
+        //    std::vector<std::tuple<int, wxColour, wxString>> mainMat;
+        //    mainMat.push_back(std::make_tuple(2, *wxRED, "Bambu PLA Basic"));
+        //    mainMat.push_back(std::make_tuple(5, *wxBLUE, "Bambu PLA Basic"));
+        //    mainMat.push_back(std::make_tuple(3, *wxGREEN, "Bambu PLA Basic"));
+        //    mainMat.push_back(std::make_tuple(1, *wxWHITE, "Bambu PLA Basic"));
+
+        //    dialog->AddSupportComboCard(objects, mainMat, std::make_tuple(1, *wxWHITE, "Bambu PLA Basic"), params);
+        //    dialog->AddSupportComboCard(objects, mainMat, std::make_tuple(1, *wxWHITE, "Bambu PLA Basic"), params);
+        //    dialog->ShowModal();
+        //}
+
+        if (old_sel != wxNOT_FOUND &&
+            new_sel != old_sel &&
+            m_project != nullptr &&
+            m_tabpanel->GetPage((size_t)old_sel) == m_project &&
+            m_project->is_editing_page()) {
+            MessageDialog dlg(this,
+                              _L("The current page has unsaved changes. You can continue editing or choose to save/discard before leaving."),
+                              _L("Save"),
+                              wxYES_NO | wxCANCEL |wxCENTRE);
+            int ret = dlg.ShowModal();
+            if (ret == wxID_YES) {
+                m_project->save_project();
+            } else {
+                e.Veto();
+                return;
+            }
+        }
         if (wxGetApp().preset_bundle &&
             wxGetApp().preset_bundle->printers.get_edited_preset().is_bbl_vendor_preset(wxGetApp().preset_bundle) &&
             new_sel == tpMonitor) {
@@ -1166,6 +1285,10 @@ void MainFrame::init_tabpanel()
 #else
     m_tabpanel->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
 #endif
+        if (e.GetEventObject() != m_tabpanel){
+            return;// The event maybe from child TabPanel
+        }
+
         //BBS
         wxWindow* panel = m_tabpanel->GetCurrentPage();
         int sel = m_tabpanel->GetSelection();
@@ -1189,6 +1312,17 @@ void MainFrame::init_tabpanel()
             if (agent)
                 agent->track_update_property("select_device_page", std::to_string(++select_device_page_count));
         }
+        else if (panel == m_web_device) {
+#if defined(__WXOSX__)
+            // Defer hash navigation until after the notebook paints (macOS + WKWebView).
+            CallAfter([this]() {
+                if (m_web_device && m_tabpanel && m_tabpanel->GetCurrentPage() == m_web_device)
+                    m_web_device->NavigateTo("/filament");
+            });
+#else
+            m_web_device->NavigateTo("/filament");
+#endif
+        }
 #ifndef __APPLE__
         if (sel == tp3DEditor) {
             m_topbar->EnableUndoRedoItems();
@@ -1198,7 +1332,12 @@ void MainFrame::init_tabpanel()
         }
 #endif
 #ifndef __WXGTK__
-        if (panel)
+        // macOS: avoid moving first responder into WKWebView on Filament Manager (STUDIO-18111).
+        if (panel
+#if defined(__WXOSX__)
+            && panel != m_web_device
+#endif
+        )
             panel->SetFocus();
 #endif
         /*switch (sel) {
@@ -1266,6 +1405,9 @@ void MainFrame::init_tabpanel()
     m_calibration = new CalibrationPanel(m_tabpanel, wxID_ANY, wxDefaultPosition, wxDefaultSize);
     m_calibration->SetBackgroundColour(*wxWHITE);
     m_tabpanel->AddPage(m_calibration, _L("Calibration"), std::string("tab_calibration_active"), std::string("tab_calibration_active"), false);
+
+    m_web_device = new DeviceWebPage(m_tabpanel);
+    m_tabpanel->AddPage(m_web_device, _L("Filament Manager"), std::string("tab_filament_active"), std::string("tab_filament_active"), false);
 
     if (m_plater) {
         // load initial config
@@ -1573,8 +1715,10 @@ bool MainFrame::can_send_gcode() const
     if (m_plater && !m_plater->model().objects.empty())
     {
         auto cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-        if (const auto *print_host_opt = cfg.option<ConfigOptionString>("print_host"); print_host_opt)
-            return !print_host_opt->value.empty();
+
+        const auto *print_host_opt = cfg.option<ConfigOptionString>("print_host");
+        if (! print_host_opt) return false;
+        else return !print_host_opt->value.empty();
     }
     return true;
 }
@@ -1659,6 +1803,40 @@ wxBoxSizer* MainFrame::create_side_tools()
     int em = em_unit();
     wxBoxSizer* sizer = new wxBoxSizer(wxHORIZONTAL);
 
+    /*helio*/
+    split_line_icon = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("topbar_line", this, 22), wxDefaultPosition, wxSize(FromDIP(3), FromDIP(22)), 0);
+    expand_program_holder = new ExpandButtonHolder(this);
+    expand_program_holder->addExpandButton(expand_helio_id, "helio_icon");
+    expand_program_holder->addExpandButton(expand_program_id, "expand_program");
+    expand_program_holder->Bind(wxEXPAND_LEFT_DOWN, [=](const wxCommandEvent& e) {
+
+        if (e.GetInt() == expand_helio_id) {
+            BOOST_LOG_TRIVIAL(info) << "Helio button clicked";
+            Plater* plater = wxGetApp().plater();
+            wxCommandEvent evt(EVT_HELIO_INPUT_DLG);
+            evt.SetEventObject(plater);
+            wxPostEvent(plater, evt);
+        }
+
+        if (e.GetInt() == expand_program_id) {
+            ExpandCenterDialog dlg;
+            dlg.ShowModal();
+        }
+        });
+
+    if (wxGetApp().app_config->get("helio_enable") == "true") {
+        expand_program_holder->ShowExpandButton(expand_helio_id, true);
+    }
+    else {
+        expand_program_holder->ShowExpandButton(expand_helio_id, false);
+    }
+
+    // Set tooltip for Helio expand button
+    expand_program_holder->SetExpandButtonRichTooltip(expand_helio_id, "monitor_speed", _L("Unlock faster, more reliable, warp-free prints with Helio Additive."));
+    // Set tooltip for program expand button (same tooltip as Helio for consistency)
+    expand_program_holder->SetExpandButtonRichTooltip(expand_program_id, "monitor_speed", _L("Unlock faster, more reliable, warp-free prints with Helio Additive."));
+
+    /*slice*/
     m_slice_select = eSlicePlate;
     m_print_select = ePrintPlate;
 
@@ -1683,10 +1861,15 @@ wxBoxSizer* MainFrame::create_side_tools()
     update_side_button_style();
     m_slice_option_btn->Enable();
     m_print_option_btn->Enable();
-    sizer->Add(FromDIP(15), 0, 0, 0, 0);
+    sizer->Add( 0, 0, 1, wxEXPAND, 0);
+    sizer->Add(expand_program_holder, 0, wxALIGN_CENTER, 0);
+    sizer->Add(FromDIP(4), 0, 0, 0, 0);
+    sizer->Add(split_line_icon, 0, wxALIGN_CENTER, 0);
+    sizer->Add(FromDIP(10), 0, 0, 0, 0);
     sizer->Add(slice_panel);
     sizer->Add(FromDIP(15), 0, 0, 0, 0);
     sizer->Add(print_panel);
+    sizer->Add(FromDIP(4), 0, 0, 0, 0);
     sizer->Add(FromDIP(19), 0, 0, 0, 0);
 
     sizer->Layout();
@@ -1705,7 +1888,7 @@ wxBoxSizer* MainFrame::create_side_tools()
         auto curr_plate = this->m_plater->get_partplate_list().get_curr_plate();
         m_filament_group_popup->SetPosition(pos);
         m_filament_group_popup->tryPopup(m_plater, curr_plate, m_slice_select == eSliceAll);
-        };
+    };
 
 #ifndef __linux__
 // in linux plateform, the pop up will taker over the mouse event and make the slice button cannot handle click event
@@ -1731,9 +1914,13 @@ wxBoxSizer* MainFrame::create_side_tools()
 
     m_slice_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
         {
+            if (m_plater->is_background_process_update_scheduled())
+                m_plater->update(false, true);
+
             m_plater->reset_check_status();
             if (!m_plater->check_ams_status(m_slice_select == eSliceAll))
                 return;
+            m_plater->set_slice_from_slice_btn(true);
 
             //this->m_plater->select_view_3D("Preview");
             m_plater->exit_gizmo();
@@ -1748,11 +1935,17 @@ wxBoxSizer* MainFrame::create_side_tools()
                 slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, false);
             #endif
 
-            if (slice) {
+            bool model_fits     = false;
+            bool validate_error = false;
+            m_plater->validate_current_plate(model_fits, validate_error);
+
+            if (slice && model_fits && !validate_error) {
                 std::string printer_model = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_model");
-                if (printer_model == "Bambu Lab H2D") {
+                std::unordered_set<std::string> printer_models = {"Bambu Lab H2D", "Bambu Lab H2D Pro", "Bambu Lab H2C"};
+                int extruder_count = wxGetApp().preset_bundle->get_printer_extruder_count();
+                if (extruder_count > 1 && printer_models.count(printer_model)) {
                     if (wxGetApp().app_config->get("play_slicing_video") == "true") {
-                        MessageDialog dlg(this, _L("This is your first time slicing with the H2D machine.\nWould you like to watch a quick tutorial video?"), _L("First Guide"), wxYES_NO);
+                        MessageDialog dlg(this, _L("This is your first time slicing with the dual extruder machine.\nWould you like to watch a quick tutorial video?"), _L("First Guide"), wxYES_NO);
                         auto  res = dlg.ShowModal();
                         if (res == wxID_YES) {
                             play_dual_extruder_slice_video();
@@ -1761,13 +1954,13 @@ wxBoxSizer* MainFrame::create_side_tools()
                         wxGetApp().app_config->set("play_slicing_video", "false");
                     }
 
-                    if ((wxGetApp().app_config->get("play_tpu_printing_video") == "true") ) {
+                    if ((wxGetApp().app_config->get("play_tpu_printing_video") == "true")) {
                         auto used_filaments = curr_plate->get_extruders();
                         std::transform(used_filaments.begin(), used_filaments.end(), used_filaments.begin(), [](auto i) {return i - 1; });
                         auto full_config = wxGetApp().preset_bundle->full_config();
                         auto filament_types = full_config.option<ConfigOptionStrings>("filament_type")->values;
                         if (std::any_of(used_filaments.begin(), used_filaments.end(), [filament_types](int idx) { return filament_types[idx] == "TPU"; })) {
-                            MessageDialog dlg(this, _L("This is your first time printing tpu filaments with the H2D machine.\nWould you like to watch a quick tutorial video?"), _L("First Guide"), wxYES_NO);
+                            MessageDialog dlg(this, _L("This is your first time printing tpu filaments with the dual extruder machine.\nWould you like to watch a quick tutorial video?"), _L("First Guide"), wxYES_NO);
                             auto  res = dlg.ShowModal();
                             if (res == wxID_YES) {
                                 play_dual_extruder_print_tpu_video();
@@ -1778,10 +1971,29 @@ wxBoxSizer* MainFrame::create_side_tools()
                     }
                 }
 
+                if (printer_model == "Bambu Lab H2S") {
+                    if ((wxGetApp().app_config->get("prompt_for_brittle_filaments") == "true") ) {
+                        auto used_filaments = curr_plate->get_extruders();
+                        std::transform(used_filaments.begin(), used_filaments.end(), used_filaments.begin(), [](auto i) {return i - 1; });
+                        auto full_config = wxGetApp().preset_bundle->full_config();
+                        auto filament_types = full_config.option<ConfigOptionStrings>("filament_type")->values;
+                        if (std::any_of(used_filaments.begin(), used_filaments.end(), [filament_types](int idx) { return filament_types[idx] == "PPA-CF" || filament_types[idx] == "PPS-CF"; })) {
+                            MessageDialog dlg(this, _L("PPS-CF/PPA-CF is brittle and could break in bended PTFE tube above Toolhead. Please refer to Wiki before use. "), _L("Tips"), wxYES_NO);
+                            auto  res = dlg.ShowModal();
+                            if (res == wxID_YES) {
+                                wxLaunchDefaultBrowser("https://e.bambulab.com/t?c=UC64kdlpHxN3Mb15");
+                                slice = false;
+                            }
+                            wxGetApp().app_config->set("prompt_for_brittle_filaments", "false");
+                        }
+                    }
+                }
+
+
                 if (slice) {
                     if (m_slice_select == eSliceAll)
                         wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SLICE_ALL));
-                    else
+                    else if (m_slice_select == eSlicePlate)
                         wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SLICE_PLATE));
                     this->m_tabpanel->SetSelection(tpPreview);
                 }
@@ -1837,6 +2049,7 @@ wxBoxSizer* MainFrame::create_side_tools()
             slice_plate_btn->SetCornerRadius(0);
 
             slice_all_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+                plater()->get_notification_manager()->close_notification_of_type(NotificationType::HelioSlicingError);
                 m_slice_btn->SetLabel(_L("Slice all"));
                 m_slice_select = eSliceAll;
                 m_slice_enable = get_enable_slice_status();
@@ -1847,6 +2060,7 @@ wxBoxSizer* MainFrame::create_side_tools()
                 });
 
             slice_plate_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+                plater()->get_notification_manager()->close_notification_of_type(NotificationType::HelioSlicingError);
                 m_slice_btn->SetLabel(_L("Slice plate"));
                 m_slice_select = eSlicePlate;
                 m_slice_enable = get_enable_slice_status();
@@ -1855,6 +2069,7 @@ wxBoxSizer* MainFrame::create_side_tools()
                 if(m_slice_option_pop_up)
                     m_slice_option_pop_up->Dismiss();
                 });
+
             m_slice_option_pop_up->append_button(slice_all_btn);
             m_slice_option_pop_up->append_button(slice_plate_btn);
             m_slice_option_pop_up->Popup(m_slice_btn);
@@ -2024,7 +2239,7 @@ wxBoxSizer* MainFrame::create_side_tools()
 
     /*
     Button * aux_btn = new Button(this, _L("Auxiliary"));
-    aux_btn->SetBackgroundColour(0x3B4446);
+    aux_btn->SetBackgroundColour("#3B4446");
     aux_btn->Bind(wxEVT_BUTTON, [](auto e) {
         wxGetApp().sidebar().show_auxiliary_dialog();
     });
@@ -2076,6 +2291,9 @@ bool MainFrame::get_enable_slice_status()
             enable = false;
         }
     }
+
+    if (enable && m_plater->sidebar().has_broken_mixed_filament())
+        enable = false;
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": m_slice_select %1%, enable= %2% ")%m_slice_select %enable;
     return enable;
@@ -2181,12 +2399,6 @@ void MainFrame::update_side_button_style()
     // BBS
     int em = em_unit();
 
-    /*m_slice_btn->SetLayoutStyle(1);
-    m_slice_btn->SetTextLayout(SideButton::EHorizontalOrientation::HO_Center, FromDIP(15));
-    m_slice_btn->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_slice_btn->SetCornerRadius(FromDIP(12));
-    m_slice_btn->SetExtraSize(wxSize(FromDIP(38), FromDIP(10)));
-    m_slice_btn->SetBottomColour(wxColour(0x3B4446));*/
     StateColor m_btn_bg_enable = StateColor(
         std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
         std::pair<wxColour, int>(wxColour(48, 221, 112), StateColor::Hovered),
@@ -2249,7 +2461,15 @@ void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_sl
     m_slice_enable = enable_slice;
     m_print_enable = enable_print;
 
+    /*for healio*/
+    if (expand_program_holder) {
+        expand_program_holder->updateExpandButtonBitmap(expand_helio_id, m_print_enable?"helio_icon":"helio_icon_disable");
+        expand_program_holder->EnableExpandButton(expand_helio_id, m_print_enable);
+    }
+
+
     if (!old_slice_status && enable_slice)
+        m_plater->stop_helio_process();
         m_plater->reset_check_status();
 }
 
@@ -2278,6 +2498,7 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     m_print_btn->Rescale();
     m_slice_option_btn->Rescale();
     m_print_option_btn->Rescale();
+    expand_program_holder->msw_rescale();
 
     // update Plater
     wxGetApp().plater()->msw_rescale();
@@ -2291,6 +2512,8 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     if (m_multi_machine)
         m_multi_machine->msw_rescale();
     m_calibration->msw_rescale();
+    if (m_web_device)
+        m_web_device->msw_rescale();
 
     // BBS
 #if 0
@@ -2350,6 +2573,7 @@ void MainFrame::on_sys_color_changed()
     wxGetApp().plater()->sys_color_changed();
     m_monitor->on_sys_color_changed();
     m_calibration->on_sys_color_changed();
+    if (m_web_device) m_web_device->on_sys_color_changed();
     // update Tabs
     for (auto tab : wxGetApp().tabs_list)
         tab->sys_color_changed();
@@ -2358,6 +2582,9 @@ void MainFrame::on_sys_color_changed()
     wxGetApp().plate_tab->sys_color_changed();
 
     MenuFactory::sys_color_changed(m_menubar);
+
+    // update DiffPresetDialog from here, we're friends
+    diff_dialog.on_sys_color_changed();
 
     WebView::RecreateAll();
 
@@ -2502,6 +2729,8 @@ static void add_common_view_menu_items(wxMenu* view_menu, MainFrame* mainFrame, 
     append_menu_item(view_menu, wxID_ANY, _CTX(L_CONTEXT("Isometric", "Camera"), "Camera") + " 3", _L("Isometric View") + " 3",
         [mainFrame](wxCommandEvent &) { mainFrame->select_view("iso_3"); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
 #endif
+    append_menu_item(view_menu, wxID_ANY, _L("Fit Camera") + "\t" "Z", _L("Fit camera to scene or selected object."),
+        [mainFrame](wxCommandEvent &) { mainFrame->view_zoom_to_fit(); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
 }
 
 void MainFrame::init_menubar_as_editor()
@@ -2578,11 +2807,11 @@ void MainFrame::init_menubar_as_editor()
 
 
 #ifndef __APPLE__
-        append_menu_item(fileMenu, wxID_ANY, _L("Save Project as") + dots + "\t" + ctrl + _L("Shift+") + "S", _L("Save current project as"),
+        append_menu_item(fileMenu, wxID_ANY, _L("Save Project as") + dots + "\t" + ctrl + "Shift+" + "S", _L("Save current project as"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->save_project(true); }, "menu_save", nullptr,
             [this](){return m_plater != nullptr && can_save_as(); }, this);
 #else
-        append_menu_item(fileMenu, wxID_ANY, _L("Save Project as") + dots + "\t" + ctrl + _L("Shift+") + "S", _L("Save current project as"),
+        append_menu_item(fileMenu, wxID_ANY, _L("Save Project as") + dots + "\t" + ctrl + "Shift+" + "S", _L("Save current project as"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->save_project(true); }, "", nullptr,
             [this](){return m_plater != nullptr && can_save_as(); }, this);
 #endif
@@ -2592,20 +2821,11 @@ void MainFrame::init_menubar_as_editor()
 
         // BBS
         wxMenu *import_menu = new wxMenu();
-#ifndef __APPLE__
         append_menu_item(import_menu, wxID_ANY, _L("Import 3MF/STL/STEP/SVG/OBJ/AMF") + dots + "\t" + ctrl + "I", _L("Load a model"),
             [this](wxCommandEvent&) { if (m_plater) {
             m_plater->add_file();
         } }, "menu_import", nullptr,
             [this](){return can_add_models(); }, this);
-#else
-        append_menu_item(import_menu, wxID_ANY, _L("Import 3MF/STL/STEP/SVG/OBJ/AMF") + dots + "\t" + ctrl + "I", _L("Load a model"),
-            [this](wxCommandEvent &) {
-                if (m_plater) { m_plater->add_file(); }
-            },
-            "", nullptr,
-            [this](){return can_add_models(); }, this);
-#endif
         append_menu_item(import_menu, wxID_ANY, _L("Import Configs") + dots /*+ "\tCtrl+I"*/, _L("Load configs"),
             [this](wxCommandEvent&) { load_config_file(); }, "menu_import", nullptr,
             [this](){return true; }, this);
@@ -2638,7 +2858,7 @@ void MainFrame::init_menubar_as_editor()
             [this]() {return can_export_gcode(); }, this);
 
         append_menu_item(export_menu, wxID_ANY, _L("Export toolpaths as OBJ") + dots, _L("Export toolpaths as OBJ"),
-            [this](wxCommandEvent&) { if (m_plater != nullptr) m_plater->export_toolpaths_to_obj(); }, "", nullptr,
+            [this](wxCommandEvent&) { if (m_plater != nullptr) m_plater->export_toolpaths_to_obj(); }, "menu_export_toolpaths", nullptr,
             [this]() {return can_export_toolpaths(); }, this);
 
         append_menu_item(
@@ -2669,6 +2889,14 @@ void MainFrame::init_menubar_as_editor()
             },
             "", nullptr,
             [this](){ return wxGetApp().has_model_mall(); }, this);
+
+        append_menu_item(
+            fileMenu, wxID_ANY, _L("Batch Preset Management"), wxString::Format(_L("Batch Preset Management")),
+            [this](wxCommandEvent &) {
+                UserPresetsDialog dlg(this);
+                dlg.ShowModal();
+            },
+            "", nullptr);
 
         fileMenu->AppendSeparator();
 
@@ -2727,7 +2955,7 @@ void MainFrame::init_menubar_as_editor()
             _L("Deletes the current selection"),[this](wxCommandEvent&) { m_plater->remove_selected(); },
             "menu_remove", nullptr, [this](){return can_delete(); }, this);
         //BBS: delete all
-        append_menu_item(editMenu, wxID_ANY, _L("Delete all") + "\t" + ctrl + _L("Shift+") + "D",
+        append_menu_item(editMenu, wxID_ANY, _L("Delete all") + "\t" + ctrl + "Shift+" + "D",
             _L("Deletes all objects"),[this](wxCommandEvent&) { m_plater->delete_all_objects_from_model(); },
             "menu_remove", nullptr, [this](){return can_delete_all(); }, this);
         editMenu->AppendSeparator();
@@ -2809,7 +3037,7 @@ void MainFrame::init_menubar_as_editor()
             "", nullptr, [this](){return can_delete(); }, this);
 #endif
         //BBS: delete all
-        append_menu_item(editMenu, wxID_ANY, _L("Delete all") + "\t" + ctrl + _L("Shift+") + "D",
+        append_menu_item(editMenu, wxID_ANY, _L("Delete all") + "\t" + ctrl + "Shift+" + "D",
             _L("Deletes all objects"),[this, handle_key_event](wxCommandEvent&) {
                 wxKeyEvent e;
                 e.SetEventType(wxEVT_KEY_DOWN);
@@ -2920,12 +3148,20 @@ void MainFrame::init_menubar_as_editor()
             },
             this, [this]() { return m_tabpanel->GetSelection() == TabPosition::tp3DEditor || m_tabpanel->GetSelection() == TabPosition::tpPreview; },
             [this]() { return wxGetApp().show_3d_navigator(); }, this);
+        append_menu_item(
+            viewMenu, wxID_ANY, _L("Reset Window Layout") + "\t" + ctrl + "W", _L("Reset to default window layout"),
+            [this](wxCommandEvent &) { m_plater->reset_window_layout(); }, "", this,
+            [this]() { return (m_tabpanel->GetSelection() == TabPosition::tp3DEditor || m_tabpanel->GetSelection() == TabPosition::tpPreview) && m_plater->is_sidebar_enabled(); },
+            this);
         viewMenu->AppendSeparator();
-        append_menu_check_item(viewMenu, wxID_ANY, _L("Show Labels") + "\t" + ctrl + "E", _L("Show object labels in 3D scene"),
-            [this](wxCommandEvent&) { m_plater->show_view3D_labels(!m_plater->are_view3D_labels_shown()); m_plater->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT)); }, this,
-            [this]() { return m_plater->is_view3D_shown(); }, [this]() { return m_plater->are_view3D_labels_shown(); }, this);
+        append_menu_check_item(viewMenu, wxID_ANY, _L("Show Labels by Layer") + "\t" + ctrl + "E", _L("Show Labels of printing by layer in 3D scene"),
+            [this](wxCommandEvent&) { m_plater->show_view3D_layer_labels(!m_plater->are_view3D_layer_labels_shown()); m_plater->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT)); }, this,
+            [this]() { return m_plater->is_view3D_shown(); }, [this]() { return m_plater->are_view3D_layer_labels_shown(); }, this);
+        append_menu_check_item(viewMenu, wxID_ANY, _L("Show Labels by Object") + "\t" + ctrl + "Shift+" + "E", _L("Show Labels of printing by object in 3D scene"),
+            [this](wxCommandEvent&) { m_plater->show_view3D_object_labels(!m_plater->are_view3D_object_labels_shown()); m_plater->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT)); }, this,
+            [this]() { return m_plater->is_view3D_shown(); }, [this]() { return m_plater->are_view3D_object_labels_shown(); }, this);
 
-        append_menu_check_item(viewMenu, wxID_ANY, _L("Show &Overhang"), _L("Show object overhang highlight in 3D scene"),
+        append_menu_check_item(viewMenu, wxID_ANY, _L("Show &Overhang") + "\t" + ctrl + "L", _L("Show object overhang highlight in 3D scene"),
             [this](wxCommandEvent &) {
                 m_plater->show_view3D_overhang(!m_plater->is_view3D_overhang_shown());
                 m_plater->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT));
@@ -3095,6 +3331,15 @@ void MainFrame::init_menubar_as_editor()
             if (dlg.seq_top_layer_only_changed())
 #endif
                 plater()->refresh_print();
+
+            // Refresh recent list if time format changed
+            if (dlg.use_12h_time_format_changed() && m_webview) {
+                wxGetApp().CallAfter([this]() {
+                    if (m_webview) {
+                        m_webview->SendRecentList(-1);
+                    }
+                });
+            }
         },
         "", nullptr, []() { return true; }, this, 1);
     //parent_menu->Insert(1, preference_item);
@@ -3121,6 +3366,15 @@ void MainFrame::init_menubar_as_editor()
             if (dlg.seq_top_layer_only_changed())
 #endif
                 plater()->refresh_print();
+
+            // Refresh recent list if time format changed
+            if (dlg.use_12h_time_format_changed() && m_webview) {
+                wxGetApp().CallAfter([this]() {
+                    if (m_webview) {
+                        m_webview->SendRecentList(-1);
+                    }
+                });
+            }
         },
         "", nullptr, []() { return true; }, this);
     //m_topbar->AddDropDownMenuItem(preference_item);
@@ -3487,6 +3741,16 @@ void MainFrame::update_menubar()
     const bool is_fff = plater()->printer_technology() == ptFFF;
 }
 
+void MainFrame::update_calibration_button_status()
+{
+    Preset &printer_preset = wxGetApp().preset_bundle->printers.get_edited_preset();
+    bool isBBL = printer_preset.is_bbl_vendor_preset(wxGetApp().preset_bundle);
+    bool is_multi_extruder = wxGetApp().preset_bundle->get_printer_extruder_count() > 1;
+    // Show calibration Menu for BBL printers if Develop Mode is on.
+    bool show_calibration = (!isBBL || wxGetApp().app_config->get("developer_mode") == "true");
+    wxGetApp().mainframe->show_calibration_button(show_calibration, isBBL);
+}
+
 void MainFrame::reslice_now()
 {
     if (m_plater)
@@ -3574,7 +3838,9 @@ void MainFrame::load_config_file()
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " presets has been import,and size is" << cfiles.size();
         NetworkAgent* agent = wxGetApp().getAgent();
         if (agent) {
+#if !BBL_RELEASE_TO_PUBLIC
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " user is: " << agent->get_user_id();
+#endif
         }
     }
     wxGetApp().preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
@@ -3728,7 +3994,9 @@ void MainFrame::select_tab(wxPanel* panel)
 void MainFrame::jump_to_monitor(std::string dev_id)
 {
     m_tabpanel->SetSelection(tpMonitor);
-    ((MonitorPanel*)m_monitor)->select_machine(dev_id);
+    if (!dev_id.empty()) {
+        ((MonitorPanel*)m_monitor)->select_machine(dev_id);
+    }
 }
 
 void MainFrame::jump_to_multipage()
@@ -3791,6 +4059,12 @@ void MainFrame::select_view(const std::string& direction)
 {
      if (m_plater)
          m_plater->select_view(direction);
+}
+
+void MainFrame::view_zoom_to_fit() const
+{
+    if (GLCanvas3D *canvas = m_plater ? m_plater->canvas3D() : nullptr)
+        canvas->zoom_to_fit();
 }
 
 // #ys_FIXME_to_delete
@@ -3946,8 +4220,25 @@ void MainFrame::get_recent_projects(boost::property_tree::wptree &tree, int imag
         boost::system::error_code ec;
         std::time_t t = boost::filesystem::last_write_time(proj, ec);
         if (!ec) {
-            std::wstring time = wxDateTime(t).FormatISOCombined(' ').ToStdWstring();
-            item.put(L"time", time);
+            std::tm* local_tm = std::localtime(&t);
+            if (local_tm != nullptr)
+            {
+                bool use_12h_format = wxGetApp().app_config->get("use_12h_time_format") == "true";
+
+                // Format date and time: YYYY-MM-DD HH:MM[:SS][AM/PM]
+                std::wstringstream time_stream;
+                time_stream << std::setw(4) << std::setfill(L'0') << (local_tm->tm_year + 1900) << L"-"
+                        << std::setw(2) << std::setfill(L'0') << (local_tm->tm_mon + 1) << L"-"
+                        << std::setw(2) << std::setfill(L'0') << local_tm->tm_mday << L" "
+                        << from_u8(Slic3r::format_time_hm(local_tm, use_12h_format));
+                item.put(L"time", time_stream.str());
+
+            }
+            else
+            {
+                std::wstring time = wxDateTime(t).FormatISOCombined(' ').ToStdWstring();
+                item.put(L"time", time);
+            }
             if (i <= images) {
                 auto thumbnail = m_recent_projects.GetThumbnailUrl(i);
                 if (!thumbnail.empty()) item.put(L"image", thumbnail);
@@ -3966,8 +4257,9 @@ void MainFrame::open_recent_project(size_t file_id, wxString const & filename)
     }
     if (wxFileExists(filename)) {
         CallAfter([this, filename] {
-            if (wxGetApp().can_load_project())
+            if (wxGetApp().can_load_project()) {
                 m_plater->load_project(filename);
+            }
         });
     }
     else
@@ -4013,7 +4305,7 @@ void MainFrame::remove_recent_project(size_t file_id, wxString const &filename)
 
 void MainFrame::load_url(wxString url)
 {
-    BOOST_LOG_TRIVIAL(trace) << "load_url:" << url;
+    BOOST_LOG_TRIVIAL(trace) << "load_url";
     auto evt = new wxCommandEvent(EVT_LOAD_URL, this->GetId());
     evt->SetString(url);
     wxQueueEvent(this, evt);
@@ -4021,7 +4313,7 @@ void MainFrame::load_url(wxString url)
 
 void MainFrame::load_printer_url(wxString url)
 {
-    BOOST_LOG_TRIVIAL(trace) << "load_printer_url:" << url;
+    BOOST_LOG_TRIVIAL(trace) << "load_printer_url";
     auto evt = new wxCommandEvent(EVT_LOAD_PRINTER_URL, this->GetId());
     evt->SetString(url);
     wxQueueEvent(this, evt);

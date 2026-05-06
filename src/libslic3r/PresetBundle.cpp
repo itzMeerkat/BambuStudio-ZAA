@@ -1,6 +1,9 @@
 #include <cassert>
 
 #include "PresetBundle.hpp"
+#include "Semver.hpp"
+#include "FilamentMixer.hpp"
+#include "nlohmann/json.hpp"
 #include "libslic3r.h"
 #include "I18N.hpp"
 #include "Utils.hpp"
@@ -24,6 +27,10 @@
 #include <boost/locale.hpp>
 #include <boost/log/trivial.hpp>
 #include <miniz/miniz.h>
+#include <mutex>
+#include <tbb/parallel_for.h>
+
+#define PARALLEL_LOAD_PRESET 1
 
 // Mark string for localization and translate.
 #define L(s) Slic3r::I18N::translate(s)
@@ -39,6 +46,8 @@ static std::vector<std::string> s_project_options {
     "flush_volumes_matrix",
     // BBS
     "filament_colour",
+    "filament_colour_type",
+    "filament_multi_colour",
     "wipe_tower_x",
     "wipe_tower_y",
     "wipe_tower_rotation_angle",
@@ -46,7 +55,18 @@ static std::vector<std::string> s_project_options {
     "flush_multiplier",
     "nozzle_volume_type",
     "filament_map_mode",
-    "filament_map"
+    "filament_map",
+    "filament_volume_map",
+    "filament_nozzle_map",
+    "extruder_nozzle_stats",
+    "prime_volume_mode",
+    "enable_filament_dynamic_map",
+    "filament_is_mixed",
+    "filament_mixed_components",
+    "filament_mixed_sublayer_ratios",
+    "filament_mixed_gradient",
+    "filament_mixed_gradient_range",
+    "has_filament_switcher"
 };
 
 //BBS: add BBL as default
@@ -54,6 +74,285 @@ const char *PresetBundle::BBL_BUNDLE = "BBL";
 const char *PresetBundle::BBL_DEFAULT_PRINTER_MODEL = "Bambu Lab X1 Carbon";
 const char *PresetBundle::BBL_DEFAULT_PRINTER_VARIANT = "0.4";
 const char *PresetBundle::BBL_DEFAULT_FILAMENT = "Generic PLA";
+
+DynamicPrintConfig PresetBundle::construct_full_config(
+    Preset& in_printer_preset,
+    Preset& in_print_preset,
+    const DynamicPrintConfig& project_config,
+    std::vector<Preset>& in_filament_presets,
+    bool apply_extruder,
+    std::optional<std::vector<int>> filament_maps_new,
+    std::optional<std::vector<int>> filament_volume_maps_new)
+{
+    DynamicPrintConfig &printer_config = in_printer_preset.config;
+    DynamicPrintConfig &print_config   = in_print_preset.config;
+
+    DynamicPrintConfig out;
+    out.apply(FullPrintConfig::defaults());
+    out.apply(printer_config);
+    out.apply(print_config);
+    out.apply(project_config);
+    out.apply(in_filament_presets[0].config);
+
+    size_t num_filaments = in_filament_presets.size();
+
+    std::vector<int> filament_maps = out.option<ConfigOptionInts>("filament_map")->values;
+    std::vector<int> filament_volume_maps(num_filaments, (int)nvtStandard);
+
+    ConfigOptionInts* filament_volume_map_opt = out.option<ConfigOptionInts>("filament_volume_map");
+    if (filament_maps_new.has_value())
+        filament_maps = *filament_maps_new;
+    if (filament_volume_maps_new.has_value())
+        filament_volume_maps = *filament_volume_maps_new;
+    else if (filament_volume_map_opt && filament_volume_map_opt->values.size() == num_filaments)
+        filament_volume_maps = filament_volume_map_opt->values;
+
+    // in some middle state, they may be different
+    if (filament_maps.size() != num_filaments) {
+        filament_maps.resize(num_filaments, 1);
+    }
+    if (filament_volume_maps.size() != num_filaments) {
+        filament_volume_maps.resize(num_filaments, nvtStandard);
+    }
+
+    auto *extruder_diameter = dynamic_cast<const ConfigOptionFloatsNullable *>(out.option("nozzle_diameter"));
+    // Collect the "compatible_printers_condition" and "inherits" values over all presets (print, filaments, printers) into a single vector.
+    std::vector<std::string> compatible_printers_condition;
+    std::vector<std::string> compatible_prints_condition;
+    std::vector<std::string> inherits;
+    std::vector<std::string> filament_ids;
+    std::vector<std::string> print_compatible_printers;
+    // BBS: add logic for settings check between different system presets
+    std::vector<std::string> different_settings;
+    std::string              different_print_settings, different_printer_settings;
+    compatible_printers_condition.emplace_back(in_print_preset.compatible_printers_condition());
+
+    const ConfigOptionStrings *compatible_printers = print_config.option<ConfigOptionStrings>("compatible_printers", false);
+    if (compatible_printers) print_compatible_printers = compatible_printers->values;
+    // BBS: add logic for settings check between different system presets
+    std::string print_inherits = in_print_preset.inherits();
+    inherits.emplace_back(print_inherits);
+
+    //BBS: update printer config related with variants
+    std::vector<std::vector<NozzleVolumeType>> nozzle_volume_types;
+    int extruder_count = 1, extruder_volume_type_count = 1;
+    bool different_extruder = false;
+    if (apply_extruder) {
+        different_extruder = out.support_different_extruders(extruder_count);
+        extruder_volume_type_count = out.get_extruder_nozzle_volume_count(extruder_count, nozzle_volume_types);
+
+        if ((extruder_count > 1) || different_extruder) {
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, printer_options_with_variant_2, "printer_extruder_id", "printer_extruder_variant", 2);
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, printer_options_with_variant_1, "printer_extruder_id", "printer_extruder_variant");
+            // update print config related with variants
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, print_options_with_variant, "print_extruder_id", "print_extruder_variant");
+        }
+    }
+
+    if (num_filaments <= 1) {
+        // BBS: update filament config related with variants
+        DynamicPrintConfig filament_config = in_filament_presets[0].config;
+        if (apply_extruder && ((extruder_count > 1) || different_extruder))
+            filament_config.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[0], (NozzleVolumeType)filament_volume_maps[0]);
+        out.apply(filament_config);
+        compatible_printers_condition.emplace_back(in_filament_presets[0].compatible_printers_condition());
+        compatible_prints_condition.emplace_back(in_filament_presets[0].compatible_prints_condition());
+        std::string filament_inherits = in_filament_presets[0].inherits();
+        inherits.emplace_back(filament_inherits);
+        filament_ids.emplace_back(in_filament_presets[0].filament_id);
+
+        std::vector<int> &filament_self_indice = out.option<ConfigOptionInts>("filament_self_index", true)->values;
+        int               index_size           = out.option<ConfigOptionStrings>("filament_extruder_variant")->size();
+        filament_self_indice.resize(index_size, 1);
+    } else {
+        std::vector<const DynamicPrintConfig *> filament_configs;
+        std::vector<const Preset *>             filament_presets;
+        for (const Preset & preset : in_filament_presets) {
+            filament_presets.emplace_back(&preset);
+            filament_configs.emplace_back(&(preset.config));
+        }
+
+        std::vector<DynamicPrintConfig> filament_temp_configs;
+        filament_temp_configs.resize(num_filaments);
+        for (size_t i = 0; i < num_filaments; ++i) {
+            filament_temp_configs[i] = *(filament_configs[i]);
+            if (apply_extruder && ((extruder_count > 1) || different_extruder))
+                filament_temp_configs[i].update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[i], (NozzleVolumeType)filament_volume_maps[i]);
+        }
+
+        // loop through options and apply them to the resulting config.
+        std::vector<int> filament_variant_count(num_filaments, 1);
+        for (const t_config_option_key &key : in_filament_presets[0].config.keys()) {
+            if (key == "compatible_prints" || key == "compatible_printers") continue;
+            // Get a destination option.
+            ConfigOption *opt_dst = out.option(key, false);
+            if (opt_dst->is_scalar()) {
+                // Get an option, do not create if it does not exist.
+                const ConfigOption *opt_src = filament_temp_configs.front().option(key);
+                if (opt_src != nullptr) opt_dst->set(opt_src);
+            } else {
+                // BBS
+                ConfigOptionVectorBase *opt_vec_dst = static_cast<ConfigOptionVectorBase *>(opt_dst);
+                {
+                    if (apply_extruder) {
+                        std::vector<const ConfigOption *> filament_opts(num_filaments, nullptr);
+                        // Setting a vector value from all filament_configs.
+                        for (size_t i = 0; i < filament_opts.size(); ++i) filament_opts[i] = filament_temp_configs[i].option(key);
+                        opt_vec_dst->set(filament_opts);
+                    } else {
+                        for (size_t i = 0; i < num_filaments; ++i) {
+                            const ConfigOptionVectorBase *filament_option = static_cast<const ConfigOptionVectorBase *>(filament_temp_configs[i].option(key));
+                            if (i == 0)
+                                opt_vec_dst->set(filament_option);
+                            else
+                                opt_vec_dst->append(filament_option);
+
+                            if (key == "filament_extruder_variant") filament_variant_count[i] = filament_option->size();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (apply_extruder) {
+            std::vector<int> &filament_self_indice = out.option<ConfigOptionInts>("filament_self_index", true)->values;
+            int               index_size           = out.option<ConfigOptionStrings>("filament_extruder_variant")->size();
+            filament_self_indice.resize(index_size, 1);
+            for (size_t i = 0; i < num_filaments && i < filament_self_indice.size(); i++) {
+                filament_self_indice[i] = int(i + 1);
+            }
+        } else {
+            // append filament_self_index
+            std::vector<int> &filament_self_indice = out.option<ConfigOptionInts>("filament_self_index", true)->values;
+            int               index_size           = out.option<ConfigOptionStrings>("filament_extruder_variant")->size();
+            filament_self_indice.resize(index_size, 1);
+            int k = 0;
+            for (size_t i = 0; i < num_filaments; i++) {
+                for (size_t j = 0; j < filament_variant_count[i]; j++) { filament_self_indice[k++] = i + 1; }
+            }
+        }
+    }
+
+    // These value types clash between the print and filament profiles. They should be renamed.
+    out.erase("compatible_prints");
+    out.erase("compatible_prints_condition");
+    out.erase("compatible_printers");
+    out.erase("compatible_printers_condition");
+    out.erase("inherits");
+    // BBS: add logic for settings check between different system presets
+    out.erase("different_settings_to_system");
+
+    static const char *keys[] = {"support_filament", "support_interface_filament"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        std::string key = std::string(keys[i]);
+        auto       *opt = dynamic_cast<ConfigOptionInt *>(out.option(key, false));
+        assert(opt != nullptr);
+        opt->value = boost::algorithm::clamp<int>(opt->value, 0, int(num_filaments));
+    }
+
+    std::vector<std::string> filamnet_preset_names;
+    for (auto preset : in_filament_presets) {
+        filamnet_preset_names.emplace_back(preset.name);
+    }
+    out.option<ConfigOptionString>("print_settings_id", true)->value      = in_print_preset.name;
+    out.option<ConfigOptionStrings>("filament_settings_id", true)->values = filamnet_preset_names;
+    out.option<ConfigOptionString>("printer_settings_id", true)->value    = in_printer_preset.name;
+    out.option<ConfigOptionStrings>("filament_ids", true)->values         = filament_ids;
+    out.option<ConfigOptionInts>("filament_map", true)->values            = filament_maps;
+    out.option<ConfigOptionInts>("filament_volume_map", true)->values     = filament_volume_maps;
+
+    auto add_if_some_non_empty = [&out](std::vector<std::string> &&values, const std::string &key) {
+        bool nonempty = false;
+        for (const std::string &v : values)
+            if (!v.empty()) {
+                nonempty = true;
+                break;
+            }
+        if (nonempty) out.set_key_value(key, new ConfigOptionStrings(std::move(values)));
+    };
+    add_if_some_non_empty(std::move(compatible_printers_condition), "compatible_machine_expression_group");
+    add_if_some_non_empty(std::move(compatible_prints_condition), "compatible_process_expression_group");
+    add_if_some_non_empty(std::move(inherits), "inherits_group");
+    // BBS: add logic for settings check between different system presets
+    //add_if_some_non_empty(std::move(different_settings), "different_settings_to_system");
+    add_if_some_non_empty(std::move(print_compatible_printers), "print_compatible_printers");
+
+    out.option<ConfigOptionEnumGeneric>("printer_technology", true)->value = ptFFF;
+    return out;
+}
+
+int ExtruderNozzleStat::get_extruder_nozzle_count(int extruder_id, std::optional<NozzleVolumeType> volume_type) const
+{
+    if(extruder_id<0 || extruder_id >= extruder_nozzle_counts.size())
+        return 0;
+    if (!volume_type.has_value() || volume_type == NozzleVolumeType::nvtHybrid)
+        return std::accumulate(extruder_nozzle_counts[extruder_id].begin(), extruder_nozzle_counts[extruder_id].end(), 0,
+            [](int sum, const std::pair<NozzleVolumeType, int>& p) { return sum + p.second; });
+
+    auto iter = extruder_nozzle_counts[extruder_id].find(*volume_type);
+    if(iter == extruder_nozzle_counts[extruder_id].end())
+        return 0;
+    return iter->second;
+}
+
+void ExtruderNozzleStat::on_printer_model_change(PresetBundle* preset_bundle)
+{
+    if (force_keep_stat)
+        return;
+    BOOST_LOG_TRIVIAL(info)<< __FUNCTION__ << boost::format(": reset extruder nozzle stat by printer model change : %1%") % preset_bundle->printers.get_selected_preset().name;
+    auto nozzle_volume_type = preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+    auto max_nozzle_count = preset_bundle->printers.get_selected_preset().config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
+    extruder_nozzle_counts.resize(max_nozzle_count->size());
+    for (size_t eid = 0; eid < extruder_nozzle_counts.size(); ++eid) {
+        NozzleVolumeType type = nvtStandard;
+        if (eid >= nozzle_volume_type->size())
+            BOOST_LOG_TRIVIAL(error)<< __FUNCTION__ << boost::format(": eid out of bounds, use standard flow");
+        else
+            type = NozzleVolumeType(nozzle_volume_type->values[eid]);
+        set_extruder_nozzle_count(eid, type, max_nozzle_count->values[eid], true);
+    }
+}
+
+void ExtruderNozzleStat::on_printer_model_change_cli(const std::vector<int>& nozzle_volume_type, const std::vector<int>& max_nozzle_count)
+{
+    if (force_keep_stat) return;
+    extruder_nozzle_counts.resize(max_nozzle_count.size());
+    for (size_t eid = 0; eid < extruder_nozzle_counts.size(); ++eid) {
+        NozzleVolumeType type = nvtStandard;
+        if (eid >= nozzle_volume_type.size())
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": eid out of bounds, use standard flow");
+        else
+            type = NozzleVolumeType(nozzle_volume_type[eid]);
+        set_extruder_nozzle_count(eid, type, max_nozzle_count[eid], true);
+    }
+}
+
+
+void ExtruderNozzleStat::on_volume_type_switch(int extruder_id, NozzleVolumeType type)
+{
+
+    if (data_flag == NozzleDataFlag::ndfMachine) {
+        // do nothing here
+    }
+    else if (type != nvtHybrid) {
+        int current_count = get_extruder_nozzle_count(extruder_id, std::nullopt);
+        if (extruder_id >= extruder_nozzle_counts.size()) {
+            extruder_nozzle_counts.resize(extruder_id + 1);
+        }
+        extruder_nozzle_counts[extruder_id].clear();
+        extruder_nozzle_counts[extruder_id][type] = current_count;
+    }
+}
+
+void ExtruderNozzleStat::set_extruder_nozzle_count(int extruder_id, NozzleVolumeType type, int count, bool clear)
+{
+    if (extruder_id >= extruder_nozzle_counts.size())
+        extruder_nozzle_counts.resize(extruder_id + 1);
+    if(clear)
+        extruder_nozzle_counts[extruder_id].clear();
+    extruder_nozzle_counts[extruder_id][type] = count;
+}
+
 
 PresetBundle::PresetBundle()
     : prints(Preset::TYPE_PRINT, Preset::print_options(), static_cast<const PrintRegionConfig &>(FullPrintConfig::defaults()))
@@ -85,7 +384,7 @@ PresetBundle::PresetBundle()
         for(const std::string& opt_key : default_config.keys()){
             ConfigOption* opt = default_config.optptr(opt_key, false);
             bool is_override_key = std::find(filament_extruder_override_keys.begin(),filament_extruder_override_keys.end(), opt_key) != filament_extruder_override_keys.end();
-            if(!is_override_key || !opt->nullable()) 
+            if(!is_override_key || !opt->nullable())
                 continue;
             opt->deserialize("nil",ForwardCompatibilitySubstitutionRule::Disable);
         }
@@ -274,6 +573,9 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_presets(Ap
 
     set_calibrate_printer("");
 
+    // Load support recommended params from JSON
+    this->load_support_recommended_params();
+
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" finished, returned substitutions %1%")%substitutions.size();
 
@@ -339,7 +641,7 @@ Semver PresetBundle::get_vendor_profile_version(std::string vendor_name)
     return result_ver;
 }
 
-std::optional<FilamentBaseInfo> PresetBundle::get_filament_by_filament_id(const std::string& filament_id, const std::string& printer_name) const
+std::optional<FilamentBaseInfo> PresetBundle::get_filament_by_filament_id(const std::string& filament_id, const std::string& printer_name, bool only_system) const
 {
     if (filament_id.empty())
         return std::nullopt;
@@ -351,6 +653,8 @@ std::optional<FilamentBaseInfo> PresetBundle::get_filament_by_filament_id(const 
         const Preset& filament_preset = *iter;
         const auto& config = filament_preset.config;
         if (filament_preset.filament_id == filament_id) {
+            if (only_system && !filament_preset.is_system)
+                continue;
             FilamentBaseInfo info;
             info.filament_id = filament_id;
             info.is_system = filament_preset.is_system;
@@ -368,11 +672,14 @@ std::optional<FilamentBaseInfo> PresetBundle::get_filament_by_filament_id(const 
             if(config.has("temperature_vitrification"))
                 info.temperature_vitrification = config.option<ConfigOptionInts>("temperature_vitrification")->values[0];
 
+            info.setting_id = filament_preset.setting_id;
             if (!printer_name.empty()) {
                 std::vector<std::string> compatible_printers = config.option<ConfigOptionStrings>("compatible_printers")->values;
                 auto iter = std::find(compatible_printers.begin(), compatible_printers.end(), printer_name);
                 if (iter != compatible_printers.end() && config.has("filament_printable")) {
                     info.filament_printable = config.option<ConfigOptionInts>("filament_printable")->values[0];
+                    if (config.has("filament_extruder_compatibility"))
+                        info.set_filament_extruder_compatibility(config.option<ConfigOptionInts>("filament_extruder_compatibility")->values[0]);
                     return info;
                 }
             }
@@ -861,7 +1168,7 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
             const Preset &default_preset = collection->default_preset_for(config);
             new_config                   = default_preset.config;
             new_config.apply(std::move(config));
-            extend_default_config_length(new_config, true, default_preset.config);
+            extend_default_config_length(new_config, {}, true, default_preset.config);
         }
 
         Preset &preset     = collection->load_preset(collection->path_from_name(name, inherit_preset == nullptr), name, std::move(new_config), false);
@@ -881,7 +1188,7 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
                                      << ", which were removed";
         if (!config_substitutions.empty())
             substitutions.push_back({name, collection->type(), PresetConfigSubstitutions::Source::UserFile, file, std::move(config_substitutions)});
-
+        collection->set_custom_preset_alias(preset);
         preset.save(inherit_preset ? &inherit_preset->config : nullptr);
         result.push_back(file);
     } catch (const std::ifstream::failure &err) {
@@ -901,7 +1208,7 @@ void PresetBundle::save_user_presets(AppConfig& config, std::vector<std::string>
     //BBS: change directory by design
     const std::string dir_user_presets = data_dir() + "/" + PRESET_USER_DIR + "/"+ user_sub_folder;
 
-    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, save to %1%")%dir_user_presets;
+    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, save to %1%") % PathSanitizer::sanitize(dir_user_presets);
 
     fs::path user_folder(data_dir() + "/" + PRESET_USER_DIR);
     if (!fs::exists(user_folder))
@@ -923,7 +1230,7 @@ void PresetBundle::update_user_presets_directory(const std::string preset_folder
     //BBS: change directory by design
     const std::string dir_user_presets = data_dir() + "/" + PRESET_USER_DIR + "/"+ preset_folder;
 
-    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, update directory to %1%")%dir_user_presets;
+    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, update directory to %1%") % PathSanitizer::sanitize(dir_user_presets);
 
     fs::path user_folder(data_dir() + "/" + PRESET_USER_DIR);
     if (!fs::exists(user_folder))
@@ -1004,9 +1311,41 @@ void PresetBundle::update_system_preset_setting_ids(std::map<std::string, std::m
     return;
 }
 
+
+std::vector<std::vector<std::vector<float>>> PresetBundle::get_full_flush_matrix(bool with_multiplier) const
+{
+    auto full_config = this->full_config();
+    int extruder_nums = full_config.option<ConfigOptionFloatsNullable>("nozzle_diameter")->values.size();
+    std::vector<double> flush_volume_value = full_config.option<ConfigOptionFloatsNullable>("flush_volumes_matrix")->values;
+    int filament_nums = full_config.option<ConfigOptionStrings>("filament_type")->values.size();
+
+    std::vector<std::vector<std::vector<float>>> matrix;
+    for(size_t extruder_id = 0; extruder_id < extruder_nums; ++ extruder_id){
+        std::vector<float>              flush_matrix(cast<float>(get_flush_volumes_matrix(flush_volume_value, extruder_id, extruder_nums)));
+        std::vector<std::vector<float>> wipe_volumes;
+        for (unsigned int i = 0; i < filament_nums; ++i)
+            wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * filament_nums, flush_matrix.begin() + (i + 1) * filament_nums));
+
+        matrix.emplace_back(wipe_volumes);
+    }
+
+    if(with_multiplier){
+        auto flush_multiplies = project_config.option<ConfigOptionFloats>("flush_multiplier")->values;
+        flush_multiplies.resize(extruder_nums, 1);
+        for (size_t extruder_id = 0; extruder_id < extruder_nums; ++extruder_id) {
+            for (auto& vec : matrix[extruder_id]) {
+                for (auto& v : vec)
+                    v *= flush_multiplies[extruder_id];
+            }
+        }
+    }
+
+    return matrix;
+}
+
 //BBS: validate printers from previous project
 static std::set<std::string> gcodes_key_set =  {"filament_end_gcode", "filament_start_gcode", "change_filament_gcode", "layer_change_gcode", "machine_end_gcode", "machine_pause_gcode", "machine_start_gcode",
-            "template_custom_gcode", "printing_by_object_gcode", "before_layer_change_gcode", "time_lapse_gcode"};
+            "template_custom_gcode", "printing_by_object_gcode", "before_layer_change_gcode", "time_lapse_gcode", "wrapping_detection_gcode"};
 int PresetBundle::validate_presets(const std::string &file_name, DynamicPrintConfig& config, std::set<std::string>& different_gcodes)
 {
     bool    validated = false;
@@ -1484,25 +1823,13 @@ const std::string& PresetBundle::get_preset_name_by_alias( const Preset::Type& p
 }
 
 //BBS: get filament required hrc by filament type
-const int PresetBundle::get_required_hrc_by_filament_type(const std::string& filament_type) const
+const int PresetBundle::get_required_hrc_by_filament_id(const std::string& filament_id) const
 {
-    static std::unordered_map<std::string, int>filament_type_to_hrc;
-    if (filament_type_to_hrc.empty()) {
-        for (auto iter = filaments.m_presets.begin(); iter != filaments.m_presets.end(); iter++) {
-            if (iter->vendor && iter->vendor->id == "BBL") {
-                if (iter->config.has("filament_type") && iter->config.has("required_nozzle_HRC")) {
-                    auto type = iter->config.opt_string("filament_type", 0);
-                    auto hrc = iter->config.opt_int("required_nozzle_HRC", 0);
-                    filament_type_to_hrc[type] = hrc;
-                }
-            }
-        }
+    for (auto iter = filaments.m_presets.begin(); iter != filaments.m_presets.end(); iter++) {
+        if (!iter->filament_id.empty() && iter->filament_id == filament_id && iter->config.has("required_nozzle_HRC")) { return iter->config.opt_int("required_nozzle_HRC", 0); }
     }
-    auto iter = filament_type_to_hrc.find(filament_type);
-    if (iter != filament_type_to_hrc.end())
-        return iter->second;
-    else
-        return 0;
+
+    return 0;
 }
 
 //BBS: add project embedded preset logic
@@ -1591,7 +1918,53 @@ void PresetBundle::load_installed_filaments(AppConfig &config)
 
     for (auto &preset : filaments)
         preset.set_visible_from_appconfig(config);
+
+    quick_fix_for_filaments_due_to_upgrade(config);
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": exit.");
+}
+
+void PresetBundle::quick_fix_for_filaments_due_to_upgrade(AppConfig &config)
+{
+    // for a visible/selected filament recorded in BambuStudio.conf fialments section
+    // make all filaments of the same series(vendor+type) visible no matter the corresponding machine is selected or not
+    // this is also the behaviour of the configure guide at fist startup of a clean install
+    // filaments are always selected as a group by type, which is filament.alias in code
+    static bool upgraded = false;
+    if (upgraded) return;
+    upgraded = true;
+
+    if (!config.has_section(AppConfig::SECTION_FILAMENTS)) return;
+
+    const auto &old_version = config.orig_version();
+    const auto &cur_version = Semver(config.get("version"));
+    if (old_version == cur_version) return;
+
+    const std::map<std::string, std::string> &installed_filament = config.get_section(AppConfig::SECTION_FILAMENTS);
+
+    std::unordered_set<std::string> visible_aliases;
+    for (const auto &[name, _] : installed_filament) {
+        Preset *filament = filaments.find_preset(name, false, true);
+        if (!filament || !filament->is_visible || filament->alias.empty()) continue;
+        visible_aliases.insert(filament->alias);
+    }
+
+    std::vector<PresetWithVendorProfile> printer_profiles;
+    for (const Preset &printer : printers) {
+        if (printer.printer_technology() != ptFFF) continue;
+        printer_profiles.emplace_back(printers.get_preset_with_vendor_profile(printer));
+    }
+
+    // For each invisible filament, check if it should become visible
+    for (auto &filament : filaments) {
+        if (filament.is_visible || filament.alias.empty() || !filament.is_system) continue;
+
+        for (const auto &printer_profile : printer_profiles) {
+            if (!is_compatible_with_printer(filaments.get_preset_with_vendor_profile(filament), printer_profile)) continue;
+            if (std::find(visible_aliases.cbegin(), visible_aliases.cend(), filament.alias) == visible_aliases.cend()) continue;
+            filament.is_visible = true;
+            config.set(AppConfig::SECTION_FILAMENTS, filament.name, "true");
+        }
+    }
 }
 
 void PresetBundle::load_installed_sla_materials(AppConfig &config)
@@ -1678,6 +2051,8 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
             break;
         this->filament_presets.emplace_back(remove_ini_suffix(config.get("presets", name)));
     }
+
+    // Load data from AppConfig to ProjectConfig when Studio is initialized.
     std::vector<std::string> filament_colors;
     if (config.has("presets", "filament_colors")) {
         boost::algorithm::split(filament_colors, config.get("presets", "filament_colors"), boost::algorithm::is_any_of(","));
@@ -1685,8 +2060,28 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     filament_colors.resize(filament_presets.size(), "#00AE42");
     project_config.option<ConfigOptionStrings>("filament_colour")->values = filament_colors;
 
+    std::vector<std::string> multi_filament_colors;
+    if (config.has("presets", "filament_multi_colors")) {
+        boost::algorithm::split(multi_filament_colors, config.get("presets", "filament_multi_colors"), boost::algorithm::is_any_of(","));
+    }
+    if (multi_filament_colors.size() == 0) project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = filament_colors;
+    else project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = multi_filament_colors;
+
+    std::vector<std::string> filament_color_types;
+    if (config.has("presets", "filament_color_types")) {
+        boost::algorithm::split(filament_color_types, config.get("presets", "filament_color_types"), boost::algorithm::is_any_of(","));
+    }
+    filament_color_types.resize(filament_presets.size(), "1");
+    project_config.option<ConfigOptionStrings>("filament_colour_type")->values = filament_color_types;
+
     std::vector<int> filament_maps(filament_colors.size(), 1);
     project_config.option<ConfigOptionInts>("filament_map")->values = filament_maps;
+
+    std::vector<int> filament_nozzle_maps(filament_colors.size(),0);
+    project_config.option<ConfigOptionInts>("filament_nozzle_map")->values = filament_nozzle_maps;
+
+    std::vector<int> filament_volume_maps(filament_colors.size(), static_cast<int>(NozzleVolumeType::nvtStandard));
+    project_config.option<ConfigOptionInts>("filament_volume_map")->values = filament_volume_maps;
 
     std::vector<std::string> extruder_ams_count_str;
     if (config.has("presets", "extruder_ams_count")) {
@@ -1709,6 +2104,43 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
         boost::algorithm::split(matrix, config.get("app", "flush_multiplier"), boost::algorithm::is_any_of("|"));
         auto flush_multipliers = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
         project_config.option<ConfigOptionFloats>("flush_multiplier")->values = std::vector<double>(flush_multipliers.begin(), flush_multipliers.end());
+    }
+
+    // Mixed filament metadata
+    size_t n_filaments = filament_presets.size();
+    if (config.has("presets", "filament_is_mixed")) {
+        std::vector<std::string> parts;
+        boost::algorithm::split(parts, config.get("presets", "filament_is_mixed"), boost::algorithm::is_any_of(","));
+        auto& vals = project_config.option<ConfigOptionBools>("filament_is_mixed")->values;
+        vals.clear();
+        for (auto& p : parts) vals.push_back(p == "1");
+        vals.resize(n_filaments, false);
+    }
+    if (config.has("presets", "filament_mixed_components")) {
+        std::vector<std::string> parts;
+        boost::algorithm::split(parts, config.get("presets", "filament_mixed_components"), boost::algorithm::is_any_of("|"));
+        parts.resize(n_filaments);
+        project_config.option<ConfigOptionStrings>("filament_mixed_components")->values = parts;
+    }
+    if (config.has("presets", "filament_mixed_sublayer_ratios")) {
+        std::vector<std::string> parts;
+        boost::algorithm::split(parts, config.get("presets", "filament_mixed_sublayer_ratios"), boost::algorithm::is_any_of("|"));
+        parts.resize(n_filaments);
+        project_config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios")->values = parts;
+    }
+    if (config.has("presets", "filament_mixed_gradient")) {
+        std::vector<std::string> parts;
+        boost::algorithm::split(parts, config.get("presets", "filament_mixed_gradient"), boost::algorithm::is_any_of(","));
+        auto& vals = project_config.option<ConfigOptionBools>("filament_mixed_gradient")->values;
+        vals.clear();
+        for (auto& p : parts) vals.push_back(p == "1");
+        vals.resize(n_filaments, false);
+    }
+    if (config.has("presets", "filament_mixed_gradient_range")) {
+        std::vector<std::string> parts;
+        boost::algorithm::split(parts, config.get("presets", "filament_mixed_gradient_range"), boost::algorithm::is_any_of("|"));
+        parts.resize(n_filaments);
+        project_config.option<ConfigOptionStrings>("filament_mixed_gradient_range")->values = parts;
     }
 
     // Update visibility of presets based on their compatibility with the active printer.
@@ -1754,13 +2186,20 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
         if (!prev_nozzle_volume_type.empty()) {
             ConfigOptionEnumsGeneric* nozzle_volume_type_option = project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
             if (nozzle_volume_type_option->deserialize(prev_nozzle_volume_type)) {
+                for (size_t eid = 0; eid < nozzle_volume_type_option->size(); ++eid) {
+                    extruder_nozzle_stat.on_volume_type_switch(eid, NozzleVolumeType(nozzle_volume_type_option->values[eid]));
+                }
                 use_default_nozzle_volume_type = false;
             }
         }
     }
 
     if (use_default_nozzle_volume_type) {
-        project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values = current_printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type")->values;
+        auto nozzle_volume_type_option = project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+        nozzle_volume_type_option->values = current_printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type")->values;
+        for (size_t eid = 0; eid < nozzle_volume_type_option->size(); ++eid) {
+            extruder_nozzle_stat.on_volume_type_switch(eid, NozzleVolumeType(nozzle_volume_type_option->values[eid]));
+        }
     }
 
     // Parse the initial physical printer name.
@@ -1774,7 +2213,7 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
 }
 
 // Export selections (current print, current filaments, current printer) into config.ini
-//BBS: change directories by design
+// BBS: change directories by design
 void PresetBundle::export_selections(AppConfig &config)
 {
 	assert(this->printers.get_edited_preset().printer_technology() != ptFFF || filament_presets.size() >= 1);
@@ -1788,9 +2227,18 @@ void PresetBundle::export_selections(AppConfig &config)
         sprintf(name, "filament_%02u", i);
         config.set("presets", name, filament_presets[i]);
     }
+    // Load project config data into app config
     CNumericLocalesSetter locales_setter;
     std::string           filament_colors = boost::algorithm::join(project_config.option<ConfigOptionStrings>("filament_colour")->values, ",");
     config.set("presets", "filament_colors", filament_colors);
+
+    // Load filament multi color data into app config
+    std::string           filament_multi_colors = boost::algorithm::join(project_config.option<ConfigOptionStrings>("filament_multi_colour")->values, ",");
+    config.set("presets", "filament_multi_colors", filament_multi_colors);
+
+    // Load filament color type data into app config
+    std::string           filament_color_types = boost::algorithm::join(project_config.option<ConfigOptionStrings>("filament_colour_type")->values, ",");
+    config.set("presets", "filament_color_types", filament_color_types);
 
     std::string flush_volumes_matrix = boost::algorithm::join(project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values |
                                                              boost::adaptors::transformed(static_cast<std::string (*)(double)>(std::to_string)),
@@ -1808,6 +2256,30 @@ void PresetBundle::export_selections(AppConfig &config)
                                                               "|");
     config.set("flush_multiplier", flush_multiplier_str);
 
+    // Mixed filament metadata
+    if (auto* opt = project_config.option<ConfigOptionBools>("filament_is_mixed")) {
+        std::string s;
+        for (size_t i = 0; i < opt->values.size(); ++i) {
+            if (i > 0) s += ",";
+            s += (opt->values[i] ? "1" : "0");
+        }
+        config.set("presets", "filament_is_mixed", s);
+    }
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_components"))
+        config.set("presets", "filament_mixed_components", boost::algorithm::join(opt->values, "|"));
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios"))
+        config.set("presets", "filament_mixed_sublayer_ratios", boost::algorithm::join(opt->values, "|"));
+    if (auto* opt = project_config.option<ConfigOptionBools>("filament_mixed_gradient")) {
+        std::string s;
+        for (size_t i = 0; i < opt->values.size(); ++i) {
+            if (i > 0) s += ",";
+            s += (opt->values[i] ? "1" : "0");
+        }
+        config.set("presets", "filament_mixed_gradient", s);
+    }
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_gradient_range"))
+        config.set("presets", "filament_mixed_gradient_range", boost::algorithm::join(opt->values, "|"));
+
     // BBS
     //config.set("presets", "sla_print",    sla_prints.get_selected_preset_name());
     //config.set("presets", "sla_material", sla_materials.get_selected_preset_name());
@@ -1819,24 +2291,46 @@ void PresetBundle::export_selections(AppConfig &config)
 // BBS
 void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
 {
+    if (n > (unsigned int)(EnforcerBlockerType::ExtruderMax))
+        n = (unsigned int)(EnforcerBlockerType::ExtruderMax);
     unsigned old_filament_count = this->filament_presets.size();
     if (n > old_filament_count && old_filament_count != 0)
         filament_presets.resize(n, filament_presets.back());
     else {
         filament_presets.resize(n);
     }
-
     ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
+    ConfigOptionStrings *filament_multi_color = project_config.option<ConfigOptionStrings>("filament_multi_colour");
+    ConfigOptionStrings* filament_color_type = project_config.option<ConfigOptionStrings>("filament_colour_type");
     ConfigOptionInts* filament_map = project_config.option<ConfigOptionInts>("filament_map");
+    ConfigOptionInts* filament_nozzle_map = project_config.option<ConfigOptionInts>("filament_nozzle_map");
+    ConfigOptionInts* filament_volume_map = project_config.option<ConfigOptionInts>("filament_volume_map");
     filament_color->resize(n);
+    filament_multi_color->resize(n);
+    filament_color_type->resize(n);
     filament_map->values.resize(n, 1);
     ams_multi_color_filment.resize(n);
+    filament_nozzle_map->values.resize(n, 0);
+    filament_volume_map->values.resize(n, static_cast<int>(NozzleVolumeType::nvtStandard));
+
+    if (auto* opt = project_config.option<ConfigOptionBools>("filament_is_mixed"))
+        opt->values.resize(n, false);
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_components"))
+        opt->resize(n);
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios"))
+        opt->resize(n);
+    if (auto* opt = project_config.option<ConfigOptionBools>("filament_mixed_gradient"))
+        opt->values.resize(n, false);
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_gradient_range"))
+        opt->resize(n);
 
     //BBS set new filament color to new_color
     if (old_filament_count < n) {
         if (!new_color.empty()) {
             for (unsigned i = old_filament_count; i < n; i++) {
                 filament_color->values[i] = new_color;
+                filament_multi_color->values[i] = new_color;
+                filament_color_type->values[i]  = "1";  // default color type
             }
         }
     }
@@ -1850,9 +2344,24 @@ void PresetBundle::update_num_filaments(unsigned int to_del_flament_id)
     assert(to_del_flament_id < old_filament_count);
     filament_presets.erase(filament_presets.begin() + to_del_flament_id);
 
-    ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    ConfigOptionInts* filament_map = project_config.option<ConfigOptionInts>("filament_map");
+    // update edited_preset
+    {
+        Preset& edited_preset = filaments.get_edited_preset();
+        bool    edited_preset_deleted = true;
+        for (std::string filament_preset_name : filament_presets) {
+            if (filament_preset_name == edited_preset.name) {
+                edited_preset_deleted = false;
+            }
+        }
+        if (edited_preset_deleted) {
+            filaments.select_preset_by_name(filament_presets.front(), false);
+        }
+    }
 
+    ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
+    ConfigOptionStrings *filament_multi_color = project_config.option<ConfigOptionStrings>("filament_multi_colour");
+    ConfigOptionStrings *filament_color_type  = project_config.option<ConfigOptionStrings>("filament_colour_type");
+    ConfigOptionInts* filament_map = project_config.option<ConfigOptionInts>("filament_map");
     if (filament_color->values.size() > to_del_flament_id) {
         filament_color->values.erase(filament_color->values.begin() + to_del_flament_id);
         if (filament_map->values.size() > to_del_flament_id) {
@@ -1864,27 +2373,80 @@ void PresetBundle::update_num_filaments(unsigned int to_del_flament_id)
         filament_map->values.resize(to_del_flament_id, 1);
     }
 
-    if (ams_multi_color_filment.size() > to_del_flament_id){
-        ams_multi_color_filment.erase(ams_multi_color_filment.begin() + to_del_flament_id);
+    // lambda function to erase or resize the container
+    auto erase_or_resize = [to_del_flament_id](auto& container) {
+        if (container.size() > to_del_flament_id) {
+            container.erase(container.begin() + to_del_flament_id);
+        } else {
+            container.resize(to_del_flament_id);
+        }
+    };
+
+    erase_or_resize(filament_multi_color->values);
+    erase_or_resize(filament_color_type->values);
+    erase_or_resize(ams_multi_color_filment);
+
+    {
+        auto* is_mixed_opt = project_config.option<ConfigOptionBools>("filament_is_mixed");
+        auto* comp_opt     = project_config.option<ConfigOptionStrings>("filament_mixed_components");
+        if (is_mixed_opt && comp_opt) {
+            bool del_is_physical = (to_del_flament_id >= is_mixed_opt->values.size()
+                                    || !is_mixed_opt->values[to_del_flament_id]);
+            if (del_is_physical)
+                remap_mixed_components_on_delete(is_mixed_opt->values, comp_opt->values,
+                                                 to_del_flament_id + 1);
+        }
+        if (is_mixed_opt)
+            erase_or_resize(is_mixed_opt->values);
+        if (comp_opt)
+            erase_or_resize(comp_opt->values);
     }
-    else {
-        ams_multi_color_filment.resize(to_del_flament_id);
-    }
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios"))
+        erase_or_resize(opt->values);
+    if (auto* opt = project_config.option<ConfigOptionBools>("filament_mixed_gradient"))
+        erase_or_resize(opt->values);
+    if (auto* opt = project_config.option<ConfigOptionStrings>("filament_mixed_gradient_range"))
+        erase_or_resize(opt->values);
 
     update_multi_material_filament_presets(to_del_flament_id);
 }
 
+bool PresetBundle::is_mixed_filament(size_t idx) const
+{
+    auto* opt = project_config.option<ConfigOptionBools>("filament_is_mixed");
+    return opt && idx < opt->values.size() && opt->values[idx];
+}
 
-void PresetBundle::get_ams_cobox_infos(AMSComboInfo& combox_info)
+std::vector<size_t> PresetBundle::physical_filament_config_indices() const
+{
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < filament_presets.size(); ++i)
+        if (!is_mixed_filament(i))
+            indices.push_back(i);
+    return indices;
+}
+
+void PresetBundle::get_ams_cobox_infos(AMSComboInfo &combox_info, bool skip_ext)
 {
     combox_info.clear();
+    std::set<std::pair<std::string, std::string>> added_filaments;
     for (auto &entry : filament_ams_list) {
         auto &ams                  = entry.second;
         auto  filament_id          = ams.opt_string("filament_id", 0u);
         auto  filament_color       = ams.opt_string("filament_colour", 0u);
         auto  ams_name             = ams.opt_string("tray_name", 0u);
+        if (ams_name == "Ext" && skip_ext) {
+            continue;
+        }
+        if (skip_ext) {
+            auto filament_pair = std::make_pair(ams_name, filament_id);
+            if (added_filaments.find(filament_pair) != added_filaments.end()) {
+                continue;
+            }
+            added_filaments.insert(filament_pair);
+        }
         auto  filament_changed     = !ams.has("filament_changed") || ams.opt_bool("filament_changed");
-        auto  filament_multi_color = ams.opt<ConfigOptionStrings>("filament_multi_colors")->values;
+        auto  filament_multi_color = ams.opt<ConfigOptionStrings>("filament_multi_colour")->values;
         if (filament_id.empty()) {
             continue;
         }
@@ -1927,11 +2489,17 @@ void PresetBundle::get_ams_cobox_infos(AMSComboInfo& combox_info)
     }
 }
 
-unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfig *,std::string>> &unknowns, bool use_map, std::map<int, AMSMapInfo> &maps,bool enable_append, MergeFilamentInfo &merge_info)
+unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfig *, std::string>> &unknowns,
+                                         bool                                                       use_map,
+                                         std::map<int, AMSMapInfo> &                                maps,
+                                         bool                                                       enable_append,
+                                         MergeFilamentInfo &                                        merge_info,
+                                         bool                                                       skip_ext)
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "use_map:" << use_map << " enable_append:" << enable_append;
     std::vector<std::string> ams_filament_presets;
     std::vector<std::string> ams_filament_colors;
+    std::vector<std::string> ams_filament_color_types;
     std::vector<AMSMapInfo>  ams_array_maps;
     ams_multi_color_filment.clear();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": filament_ams_list size: %1%") % filament_ams_list.size();
@@ -1940,18 +2508,32 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         bool valid{false};
         bool is_map{false};
         std::string filament_color  = "";
+        std::string filament_color_type = "";
         std::string filament_preset = "";
         std::vector<std::string> mutli_filament_color;
     };
     auto is_double_extruder = get_printer_extruder_count() == 2;
     std::vector<AmsInfo> ams_infos;
     int                  index = 0;
+    std::set<std::pair<std::string, std::string>> added_filaments;
     for (auto &entry : filament_ams_list) {
         auto & ams = entry.second;
         auto filament_id = ams.opt_string("filament_id", 0u);
+        auto tray_name = ams.opt_string("tray_name", 0u);
+        if (tray_name == "Ext" && skip_ext) {
+            continue;
+        }
+        if (skip_ext) {
+            auto filament_pair = std::make_pair(tray_name, filament_id);
+            if (added_filaments.find(filament_pair) != added_filaments.end()) {
+                continue;
+            }
+            added_filaments.insert(filament_pair);
+        }
         auto filament_color = ams.opt_string("filament_colour", 0u);
+        auto filament_color_type = ams.opt_string("filament_colour_type", 0u);
         auto filament_changed = !ams.has("filament_changed") || ams.opt_bool("filament_changed");
-        auto filament_multi_color = ams.opt<ConfigOptionStrings>("filament_multi_colors")->values;
+        auto filament_multi_color = ams.opt<ConfigOptionStrings>("filament_multi_colour")->values;
         auto ams_id     = ams.opt_string("ams_id", 0u);
         auto slot_id    = ams.opt_string("slot_id", 0u);
         ams_infos.push_back({filament_id.empty() ? false : true,false, filament_color});
@@ -1968,6 +2550,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 ams_filament_presets.push_back("Generic PLA");//for unknow matieral
                 auto default_unknown_color = "#CECECE";
                 ams_filament_colors.push_back(default_unknown_color);
+                ams_filament_color_types.push_back("1");
                 if (filament_multi_color.size() == 0) {
                     filament_multi_color.push_back(default_unknown_color);
                 }
@@ -1978,6 +2561,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         if (!filament_changed && this->filament_presets.size() > ams_filament_presets.size()) {
             ams_filament_presets.push_back(this->filament_presets[ams_filament_presets.size()]);
             ams_filament_colors.push_back(filament_color);
+            ams_filament_color_types.push_back(filament_color_type);
             ams_multi_color_filment.push_back(filament_multi_color);
             continue;
         }
@@ -2000,6 +2584,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 if (ams_filament_presets.size() < this->filament_presets.size()) {
                     ams_filament_presets.push_back(this->filament_presets[ams_filament_presets.size()]);
                     ams_filament_colors.push_back(filament_color);
+                    ams_filament_color_types.push_back(filament_color_type);
                     ams_multi_color_filment.push_back(filament_multi_color);
                     unknowns.emplace_back(&ams, has_type ? L("The filament may not be compatible with the current machine settings. Generic filament presets will be used.") :
                                                            L("The filament model is unknown. Still using the previous filament preset."));
@@ -2020,29 +2605,78 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         }
         ams_filament_presets.push_back(iter->name);
         ams_filament_colors.push_back(filament_color);
+        ams_filament_color_types.push_back(filament_color_type);
         ams_multi_color_filment.push_back(filament_multi_color);
     }
     if (ams_filament_presets.empty())
         return 0;
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "get filament_colour and from config";
     ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
+    ConfigOptionStrings *filament_color_type = project_config.option<ConfigOptionStrings>("filament_colour_type");
     ConfigOptionInts *   filament_map = project_config.option<ConfigOptionInts>("filament_map");
+
+    // Snapshot and temporarily strip mixed filament slots so AMS sync
+    // operates on physical filaments only, preserving "physical-first" ordering.
+    struct MixedSlotSnapshot {
+        std::string preset;
+        std::string color;
+        std::string color_type;
+        std::string mixed_components;
+        std::string mixed_sublayer_ratios;
+        bool        mixed_gradient = false;
+        std::string mixed_gradient_range;
+    };
+    std::vector<MixedSlotSnapshot> mixed_snapshots;
+    auto* is_mixed_opt         = project_config.option<ConfigOptionBools>("filament_is_mixed");
+    auto* mixed_comp_opt       = project_config.option<ConfigOptionStrings>("filament_mixed_components");
+    auto* mixed_ratios_opt     = project_config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios");
+    auto* mixed_gradient_opt   = project_config.option<ConfigOptionBools>("filament_mixed_gradient");
+    auto* mixed_grad_range_opt = project_config.option<ConfigOptionStrings>("filament_mixed_gradient_range");
+    if (is_mixed_opt) {
+        for (size_t i = 0; i < is_mixed_opt->values.size() && i < this->filament_presets.size(); ++i) {
+            if (!is_mixed_opt->values[i])
+                continue;
+            MixedSlotSnapshot snap;
+            snap.preset     = this->filament_presets[i];
+            snap.color      = (i < filament_color->values.size())      ? filament_color->values[i]      : "";
+            snap.color_type = (i < filament_color_type->values.size()) ? filament_color_type->values[i] : "";
+            if (mixed_comp_opt     && i < mixed_comp_opt->values.size())     snap.mixed_components      = mixed_comp_opt->values[i];
+            if (mixed_ratios_opt   && i < mixed_ratios_opt->values.size())   snap.mixed_sublayer_ratios = mixed_ratios_opt->values[i];
+            if (mixed_gradient_opt && i < mixed_gradient_opt->values.size()) snap.mixed_gradient        = mixed_gradient_opt->values[i];
+            if (mixed_grad_range_opt && i < mixed_grad_range_opt->values.size()) snap.mixed_gradient_range = mixed_grad_range_opt->values[i];
+            mixed_snapshots.push_back(snap);
+        }
+        if (!mixed_snapshots.empty()) {
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": stripping " << mixed_snapshots.size() << " mixed filament slot(s) before AMS sync";
+            size_t phys_count = this->filament_presets.size() - mixed_snapshots.size();
+            this->filament_presets.resize(phys_count);
+            filament_color->values.resize(phys_count);
+            filament_color_type->values.resize(phys_count);
+            filament_map->values.resize(phys_count, 1);
+            is_mixed_opt->values.resize(phys_count);
+            if (mixed_comp_opt)       mixed_comp_opt->values.resize(phys_count);
+            if (mixed_ratios_opt)     mixed_ratios_opt->values.resize(phys_count);
+            if (mixed_gradient_opt)   mixed_gradient_opt->values.resize(phys_count);
+            if (mixed_grad_range_opt) mixed_grad_range_opt->values.resize(phys_count);
+        }
+    }
+
     if (use_map) {
         auto check_has_merge_info = [](std::map<int, AMSMapInfo> &maps, MergeFilamentInfo &merge_info, int exist_colors_size) {
-            std::map<int, bool> done;
-            for (int i = 0; i < maps.size(); i++) {
+            std::set<int> done;
+            for (auto it_i = maps.begin(); it_i != maps.end(); ++it_i) {
                 std::vector<int> same_ams;
-                same_ams.emplace_back(i);
-                for (size_t j = i + 1; j < maps.size(); j++) {
-                    if (done.find(j) != done.end()) {
+                same_ams.emplace_back(it_i->first);
+                for (auto it_j = std::next(it_i); it_j != maps.end(); ++it_j) {
+                    if (done.find(it_j->first) != done.end()) {
                         continue;
                     }
-                    if (maps[i].slot_id == "" || maps[i].ams_id == ""){//reserve
+                    if (it_i->second.slot_id == "" || it_i->second.ams_id == ""){
                         continue;
                     }
-                    if (maps[i].slot_id == maps[j].slot_id && maps[i].ams_id == maps[j].ams_id) {
-                        same_ams.emplace_back(j);
-                        done[j] =true;
+                    if (it_i->second.slot_id == it_j->second.slot_id && it_i->second.ams_id == it_j->second.ams_id) {
+                        same_ams.emplace_back(it_j->first);
+                        done.insert(it_j->first);
                     }
                 }
                 if (same_ams.size() > 1) {
@@ -2062,6 +2696,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         };
         std::vector<AmsInfo> need_append_colors;
         auto exist_colors = filament_color->values;
+        auto exist_color_types = filament_color_type->values;
         auto exist_filament_presets = this->filament_presets;
         std::vector<std::vector<std::string>> exist_multi_color_filment;
         exist_multi_color_filment.resize(exist_colors.size());
@@ -2073,6 +2708,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 auto valid_index = get_map_index(ams_array_maps, maps[i]);
                 if (valid_index >= 0 && valid_index < ams_filament_presets.size()) {
                     exist_colors[i]           = ams_filament_colors[valid_index];
+                    exist_color_types[i]      = ams_filament_color_types[valid_index];
                     exist_filament_presets[i] = ams_filament_presets[valid_index];
                     exist_multi_color_filment[i] = ams_multi_color_filment[valid_index];
                 } else {
@@ -2091,12 +2727,14 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 if (!ams_infos[i].is_map) {
                     need_append_colors.emplace_back(ams_infos[i]);
                     ams_filament_colors[i]     = "";
+                    ams_filament_color_types[i] = "";
                     ams_filament_presets[i]    = "";
                     ams_multi_color_filment[i] = std::vector<std::string>();
                 }
             }
             else {
                 ams_filament_colors[i]     = "";
+                ams_filament_color_types[i] = "";
                 ams_filament_presets[i]    = "";
                 ams_multi_color_filment[i] = std::vector<std::string>();
             }
@@ -2104,6 +2742,8 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         //delete redundant color
         ams_filament_colors.erase(std::remove_if(ams_filament_colors.begin(), ams_filament_colors.end(), [](std::string &value) { return value.empty(); }),
                                   ams_filament_colors.end());
+        ams_filament_color_types.erase(std::remove_if(ams_filament_color_types.begin(), ams_filament_color_types.end(), [](std::string &value) { return value.empty(); }),
+                                       ams_filament_color_types.end());
         ams_filament_presets.erase(std::remove_if(ams_filament_presets.begin(), ams_filament_presets.end(), [](std::string &value) { return value.empty(); }),
                                    ams_filament_presets.end());
         ams_multi_color_filment.erase(std::remove_if(ams_multi_color_filment.begin(), ams_multi_color_filment.end(),
@@ -2129,25 +2769,82 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 }
                 exist_filament_presets.push_back(need_append_colors[i].filament_preset);
                 exist_colors.push_back(need_append_colors[i].filament_color);
+                exist_color_types.push_back(need_append_colors[i].filament_color_type);
                 exist_multi_color_filment.push_back(need_append_colors[i].mutli_filament_color);
             }
         }
-        filament_color->resize(exist_colors.size());
         filament_color->values = exist_colors;
+        filament_color_type->values = exist_color_types;
         ams_multi_color_filment = exist_multi_color_filment;
         this->filament_presets = exist_filament_presets;
         filament_map->values.resize(exist_filament_presets.size(), 1);
     }
-    else {//overwrite
-        filament_color->resize(ams_filament_presets.size());
+    else {//overwrite;
         filament_color->values = ams_filament_colors;
+        filament_color_type->values = ams_filament_color_types;
         this->filament_presets = ams_filament_presets;
         filament_map->values.resize(ams_filament_colors.size(), 1);
+
+        auto& print_config = this->prints.get_edited_preset().config;
+        auto  support_filament_opt = print_config.option<ConfigOptionInt>("support_filament");
+        auto support_interface_filament_opt = print_config.option<ConfigOptionInt>("support_interface_filament");
+        if (support_filament_opt->value > ams_filament_color_types.size())
+            support_filament_opt->value = 0;
+
+        if (support_interface_filament_opt->value > ams_filament_color_types.size())
+            support_interface_filament_opt->value = 0;
     }
 
+    // Re-append mixed filament slots that were stripped before AMS sync
+    if (!mixed_snapshots.empty()) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": re-appending " << mixed_snapshots.size() << " mixed filament slot(s) after AMS sync";
+        size_t new_phys_count = this->filament_presets.size();
+        if (is_mixed_opt)         is_mixed_opt->values.resize(new_phys_count, (unsigned char)false);
+        if (mixed_comp_opt)       mixed_comp_opt->values.resize(new_phys_count);
+        if (mixed_ratios_opt)     mixed_ratios_opt->values.resize(new_phys_count);
+        if (mixed_gradient_opt)   mixed_gradient_opt->values.resize(new_phys_count, (unsigned char)false);
+        if (mixed_grad_range_opt) mixed_grad_range_opt->values.resize(new_phys_count);
+
+        for (auto& snap : mixed_snapshots) {
+            this->filament_presets.push_back(snap.preset);
+            filament_color->values.push_back(snap.color);
+            filament_color_type->values.push_back(snap.color_type);
+            ams_multi_color_filment.push_back({snap.color});
+            filament_map->values.push_back(1);
+            if (is_mixed_opt)         is_mixed_opt->values.push_back((unsigned char)true);
+            if (mixed_comp_opt)       mixed_comp_opt->values.push_back(snap.mixed_components);
+            if (mixed_ratios_opt)     mixed_ratios_opt->values.push_back(snap.mixed_sublayer_ratios);
+            if (mixed_gradient_opt)   mixed_gradient_opt->values.push_back((unsigned char)snap.mixed_gradient);
+            if (mixed_grad_range_opt) mixed_grad_range_opt->values.push_back(snap.mixed_gradient_range);
+        }
+    }
+
+    // Update ams_multi_color_filment
+    update_filament_multi_color();
     update_multi_material_filament_presets();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "finish sync ams list";
     return this->filament_presets.size();
+}
+
+void PresetBundle::update_filament_multi_color()
+{
+    std::vector<std::string> exsit_multi_colors;
+    for (auto &fil_item : ams_multi_color_filment){
+        if (fil_item.empty()) break;
+        if (fil_item.size() == 1)
+            exsit_multi_colors.push_back(fil_item[0]);
+        else {
+            std::string colors = "";
+            for (auto &color : fil_item){
+                   colors += color + " ";
+            }
+            colors.erase(colors.size() - 1); // remove last space
+            exsit_multi_colors.push_back(colors);
+        }
+    }
+    ConfigOptionStrings *filament_multi_colour = project_config.option<ConfigOptionStrings>("filament_multi_colour");
+    filament_multi_colour->resize(exsit_multi_colors.size());
+    filament_multi_colour->values = exsit_multi_colors;
 }
 
 std::vector<int> PresetBundle::get_used_tpu_filaments(const std::vector<int> &used_filaments)
@@ -2332,7 +3029,9 @@ Preset *PresetBundle::get_similar_printer_preset(std::string printer_model, std:
     else if (auto n = prefer_printer.find(printer_variant_old); n != std::string::npos)
         prefer_printer = printer_model + " " + printer_variant_old + prefer_printer.substr(n + printer_variant_old.length());
     if (auto iter = printer_presets.find(prefer_printer); iter != printer_presets.end()) {
-        return iter->second;
+        if (printer_variant.empty() || iter->second->config.opt_string("printer_variant") == printer_variant) {
+            return iter->second;
+        }
     }
     if (printer_variant.empty())
         printer_variant = printer_variant_old;
@@ -2374,7 +3073,10 @@ bool PresetBundle::is_the_only_edited_filament(unsigned int filament_index)
 void PresetBundle::reset_default_nozzle_volume_type()
 {
     Preset& current_printer = this->printers.get_edited_preset();
-    this->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values = current_printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type")->values;
+    auto nozzle_volume_type_option = this->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+    nozzle_volume_type_option->values = current_printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type")->values;
+    for(size_t eid = 0; eid < nozzle_volume_type_option->size(); ++eid)
+        extruder_nozzle_stat.on_volume_type_switch(eid, NozzleVolumeType(nozzle_volume_type_option->values[eid]));
 }
 
 int PresetBundle::get_printer_extruder_count() const
@@ -2395,10 +3097,42 @@ bool PresetBundle::support_different_extruders()
     return supported;
 }
 
-DynamicPrintConfig PresetBundle::full_config(bool apply_extruder, std::optional<std::vector<int>>filament_maps) const
+std::vector<NozzleVolumeType> PresetBundle::get_printer_nozzle_volume_list()
+{
+    const Preset& printer_preset = this->printers.get_edited_preset();
+    auto variants = printer_preset.config.option<ConfigOptionStrings>("printer_extruder_variant");
+
+    std::set<NozzleVolumeType> unique_types;
+    if (variants) {
+        for (const std::string& variant : variants->values) {
+            NozzleVolumeType nvt = convert_to_nvt_type(variant);
+            unique_types.insert(nvt);
+        }
+    }
+
+    return std::vector<NozzleVolumeType>(unique_types.begin(), unique_types.end());
+}
+
+std::vector<int> PresetBundle::get_default_nozzle_volume_types_for_filaments(std::vector<int>& f_maps)
+{
+    std::vector<int> result;
+    int filament_count = f_maps.size();
+    result.resize(filament_count, static_cast<int>(NozzleVolumeType::nvtStandard));
+
+    auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(this->project_config.option("nozzle_volume_type"));
+    for (int index = 0; index < filament_count; index++)
+    {
+        if (opt_nozzle_volume_type && opt_nozzle_volume_type->values.size() > (f_maps[index] - 1))
+            result[index] = opt_nozzle_volume_type->values[f_maps[index] - 1];
+    }
+
+    return result;
+}
+
+DynamicPrintConfig PresetBundle::full_config(bool apply_extruder, std::optional<std::vector<int>>filament_maps, std::optional<std::vector<int>> filament_volume_maps) const
 {
     return (this->printers.get_edited_preset().printer_technology() == ptFFF) ?
-        this->full_fff_config(apply_extruder, filament_maps) :
+        this->full_fff_config(apply_extruder, filament_maps, filament_volume_maps) :
         this->full_sla_config();
 }
 
@@ -2420,7 +3154,7 @@ const std::set<std::string> ignore_settings_list ={
     "print_settings_id", "filament_settings_id", "printer_settings_id"
 };
 
-DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optional<std::vector<int>> filament_maps_new) const
+DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optional<std::vector<int>> filament_maps_new, std::optional<std::vector<int>> filament_volume_maps_new) const
 {
     DynamicPrintConfig out;
     out.apply(FullPrintConfig::defaults());
@@ -2434,11 +3168,23 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     size_t  num_filaments = this->filament_presets.size();
 
     std::vector<int> filament_maps = out.option<ConfigOptionInts>("filament_map")->values;
+    std::vector<int> filament_volume_maps(num_filaments, (int)nvtStandard);
+
+    ConfigOptionInts* filament_volume_map_opt = out.option<ConfigOptionInts>("filament_volume_map");
     if (filament_maps_new.has_value())
         filament_maps = *filament_maps_new;
+    if (filament_volume_maps_new.has_value()) {
+        filament_volume_maps = *filament_volume_maps_new;
+        out.option<ConfigOptionInts>("filament_volume_map", true)->values = filament_volume_maps;
+    }
+    else if (filament_volume_map_opt && filament_volume_map_opt->values.size() == num_filaments)
+        filament_volume_maps = filament_volume_map_opt->values;
     //in some middle state, they may be different
     if (filament_maps.size() != num_filaments) {
         filament_maps.resize(num_filaments, 1);
+    }
+    if (filament_volume_maps.size() != num_filaments) {
+        filament_volume_maps.resize(num_filaments, nvtStandard);
     }
 
     auto* extruder_diameter = dynamic_cast<const ConfigOptionFloatsNullable*>(out.option("nozzle_diameter"));
@@ -2469,18 +3215,26 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     different_settings.emplace_back(different_print_settings);
 
     //BBS: update printer config related with variants
+    std::vector<std::vector<NozzleVolumeType>> nozzle_volume_types;
+    int extruder_count = 1, extruder_volume_type_count = 1;
+    bool different_extruder = false;
     if (apply_extruder) {
-        out.update_values_to_printer_extruders(out, printer_options_with_variant_1, "printer_extruder_id", "printer_extruder_variant");
-        out.update_values_to_printer_extruders(out, printer_options_with_variant_2, "printer_extruder_id", "printer_extruder_variant", 2);
-        //update print config related with variants
-        out.update_values_to_printer_extruders(out, print_options_with_variant, "print_extruder_id", "print_extruder_variant");
+        different_extruder = out.support_different_extruders(extruder_count);
+        extruder_volume_type_count = out.get_extruder_nozzle_volume_count(extruder_count, nozzle_volume_types);
+
+        if ((extruder_count > 1) || different_extruder) {
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, printer_options_with_variant_2, "printer_extruder_id", "printer_extruder_variant", 2);
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, printer_options_with_variant_1, "printer_extruder_id", "printer_extruder_variant");
+            //update print config related with variants
+            out.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, print_options_with_variant, "print_extruder_id", "print_extruder_variant");
+        }
     }
 
     if (num_filaments <= 1) {
         //BBS: update filament config related with variants
         DynamicPrintConfig filament_config = this->filaments.get_edited_preset().config;
-        if (apply_extruder)
-            filament_config.update_values_to_printer_extruders(out, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[0]);
+        if (apply_extruder && ((extruder_count > 1) || different_extruder))
+            filament_config.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[0],(NozzleVolumeType)filament_volume_maps[0]);
         out.apply(filament_config);
         compatible_printers_condition.emplace_back(this->filaments.get_edited_preset().compatible_printers_condition());
         compatible_prints_condition  .emplace_back(this->filaments.get_edited_preset().compatible_prints_condition());
@@ -2573,8 +3327,8 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
         filament_temp_configs.resize(num_filaments);
         for (size_t i = 0; i < num_filaments; ++i) {
             filament_temp_configs[i] = *(filament_configs[i]);
-            if (apply_extruder)
-                filament_temp_configs[i].update_values_to_printer_extruders(out, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[i]);
+            if (apply_extruder && ((extruder_count > 1) || different_extruder))
+                filament_temp_configs[i].update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[i],(NozzleVolumeType)filament_volume_maps[i]);
         }
 
         // loop through options and apply them to the resulting config.
@@ -2616,7 +3370,14 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
             }
         }
 
-        if (!apply_extruder) {
+        if (apply_extruder) {
+            std::vector<int>& filament_self_indice = out.option<ConfigOptionInts>("filament_self_index", true)->values;
+            int index_size = out.option<ConfigOptionStrings>("filament_extruder_variant")->size();
+            filament_self_indice.resize(index_size, 1);
+            for (size_t i = 0; i < num_filaments && i < filament_self_indice.size(); i++) {
+                filament_self_indice[i] = int(i + 1);
+            }
+        } else {
             //append filament_self_index
             std::vector<int>& filament_self_indice = out.option<ConfigOptionInts>("filament_self_index", true)->values;
             int index_size = out.option<ConfigOptionStrings>("filament_extruder_variant")->size();
@@ -2651,6 +3412,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     out.erase("inherits");
     //BBS: add logic for settings check between different system presets
     out.erase("different_settings_to_system");
+    out.erase("filament_map_2");
 
     static const char *keys[] = { "support_filament", "support_interface_filament" };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++ i) {
@@ -2685,6 +3447,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     add_if_some_non_empty(std::move(different_settings),            "different_settings_to_system");
     add_if_some_non_empty(std::move(print_compatible_printers),     "print_compatible_printers");
     out.option<ConfigOptionStrings>("extruder_ams_count", true)->values   = save_extruder_ams_count_to_string(this->extruder_ams_counts);
+    out.option<ConfigOptionStrings>("extruder_nozzle_stats", true)->values = save_extruder_nozzle_stats_to_string(this->extruder_nozzle_stat.get_raw_stat());
 
 	out.option<ConfigOptionEnumGeneric>("printer_technology", true)->value = ptFFF;
     return out;
@@ -2812,6 +3575,57 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path, Forw
     return ConfigSubstitutions{};
 }
 
+
+// some filament presets split from one to sperate ones
+// following map recording these filament presets
+// for example: previously ''Bambu PLA Basic @BBL H2D 0.6 nozzle' was saved in ''Bambu PLA Basic @BBL H2D' with 0.4
+bool find_filament_preset_map_name(std::string machine_name, std::string filament_old_name, std::string &filament_new_name)
+{
+    static std::map<std::string, std::map<std::string, std::string>> filament_preset_convert;
+
+    if (filament_preset_convert.empty()) {
+        namespace fs  = boost::filesystem;
+        fs::path path = fs::path(Slic3r::resources_dir()) / "profiles" / "BBL" / "filament" / "filament_name_map.json";
+
+        std::ifstream file(path.string());
+        if (!file.is_open()) {
+            BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format("Failed to open filament preset map: %1%") % path.string();
+            return false;
+        }
+
+        json j;
+        try {
+            file >> j;
+        } catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format("JSON parse error: %1%") % e.what();
+            return false;
+        }
+
+        for (auto &[printer_name, filament_json] : j.items()) {
+            std::map<std::string, std::string> inner_map;
+            for (auto &[old_name, new_name] : filament_json.items()) inner_map[old_name] = new_name;
+            filament_preset_convert[printer_name] = std::move(inner_map);
+        }
+    }
+
+    auto machine_iter = filament_preset_convert.find(machine_name);
+    if (machine_iter != filament_preset_convert.end()) {
+        std::map<std::string, std::string> &filament_maps = machine_iter->second;
+        auto                                filament_iter = filament_maps.find(filament_old_name);
+        if (filament_iter != filament_maps.end()) {
+            filament_new_name = filament_iter->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+// convert the old filament preset to new one after split
+void convert_filament_preset_name(std::string &machine_name, std::string &filament_name)
+{
+    std::string filament_new_name;
+    if (find_filament_preset_map_name(machine_name, filament_name, filament_new_name)) filament_name = filament_new_name;
+}
 // Load a config file from a boost property_tree. This is a private method called from load_config_file.
 // is_external == false on if called from ConfigWizard
 void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, bool selected)
@@ -2914,6 +3728,7 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
     //no need to parse extruder_ams_count
     std::vector<std::string> extruder_ams_count = std::move(config.option<ConfigOptionStrings>("extruder_ams_count", true)->values);
     config.erase("extruder_ams_count");
+    config.erase("enable_filament_dynamic_map");
     if (this->extruder_ams_counts.empty())
         this->extruder_ams_counts = get_extruder_ams_count(extruder_ams_count);
 
@@ -2985,6 +3800,9 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
         auto old_filament_profile_names = config.option<ConfigOptionStrings>("filament_settings_id", true);
         old_filament_profile_names->values.resize(num_filaments, std::string());
 
+        auto old_machine_profile_name = config.option<ConfigOptionString>("printer_settings_id", true);
+        auto machine_inherit          = config.option<ConfigOptionString>("inherits", true);
+
         if (num_filaments <= 1) {
             // Split the "compatible_printers_condition" and "inherits" from the cummulative vectors to separate filament presets.
             inherits                      = inherits_values[1];
@@ -3006,8 +3824,14 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
             std::string filament_id = filament_ids[0];
             //BBS: add config related logs
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": load single filament preset from filament_settings_id");
-            if (is_external)
+            if (is_external) {
+                auto machine_name = machine_inherit->empty() ? old_machine_profile_name->value : machine_inherit->value;
+                if (inherits.empty())
+                    convert_filament_preset_name(machine_name, old_filament_profile_names->values.front());
+                else
+                    convert_filament_preset_name(machine_name, inherits);
                 loaded = this->filaments.load_external_preset(name_or_path, name, old_filament_profile_names->values.front(), config, filament_different_keys_set, PresetCollection::LoadAndSelect::Always, file_version, filament_id).first;
+            }
             else {
                 // called from Config Wizard.
 				loaded= &this->filaments.load_preset(this->filaments.path_from_name(name, inherits.empty()), name, config, true, file_version);
@@ -3072,6 +3896,12 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
                 std::string filament_id = filament_ids[i];
 
                 // Load all filament presets, but only select the first one in the preset dialog.
+                std::string& filament_inherit = cfg.opt_string("inherits", true);
+                auto machine_name = machine_inherit->empty() ? old_machine_profile_name->value : machine_inherit->value;
+                if (filament_inherit.empty() && (i < int(old_filament_profile_names->values.size())))
+                    convert_filament_preset_name(machine_name, old_filament_profile_names->values[i]);
+                else
+                    convert_filament_preset_name(machine_name, filament_inherit);
                 auto [loaded, modified] = this->filaments.load_external_preset(name_or_path, name,
                     (i < int(old_filament_profile_names->values.size())) ? old_filament_profile_names->values[i] : "",
                     std::move(cfg),
@@ -3697,7 +4527,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
     PresetsConfigSubstitutions substitutions;
 
     //BBS: add config related logs
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" enter, path %1%, compatibility_rule %2%")%path.c_str()%compatibility_rule;
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" enter, path %1%, compatibility_rule %2%") % PathSanitizer::sanitize(path) % compatibility_rule;
     if (flags.has(LoadConfigBundleAttribute::ResetUserProfile) || flags.has(LoadConfigBundleAttribute::LoadSystem))
         // Reset this bundle, delete user profile files if SaveImported.
         this->reset(flags.has(LoadConfigBundleAttribute::SaveImported));
@@ -3747,7 +4577,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                 std::string version_str = it.value();
                 auto config_version = Semver::parse(version_str);
                 if (! config_version) {
-                    throw ConfigurationError((boost::format("vendor %1%'s config version: %2% invalid\nSuggest cleaning the directory %3% firstly")
+                    throw ConfigurationError((boost::format("vendor %1%'s config version: %2% invalid\nSuggest closing studio, deleting all files in %3%, and restarting studio")
                         % vendor_name % version_str % path).str());
                 } else {
                     vendor_profile.config_version = std::move(*config_version);
@@ -3759,7 +4589,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             }
             else if (boost::iequals(it.key(), BBL_JSON_KEY_DESCRIPTION)) {
                 //get description
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< ": parse "<<root_file<<", got description:  " << it.value();
+                //BOOST_LOG_TRIVIAL(trace) << __FUNCTION__<< ": parse "<<root_file<<", got description:  " << it.value();
             }
             else if (boost::iequals(it.key(), BBL_JSON_KEY_NAME)) {
                 //get name
@@ -3785,7 +4615,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
     }
     catch(nlohmann::detail::parse_error &err) {
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse "<<root_file<<" got a nlohmann::detail::parse_error, reason = " << err.what();
-        throw ConfigurationError((boost::format("Failed loading configuration file %1%: %2%\nSuggest cleaning the directory %3% firstly")
+        throw ConfigurationError((boost::format("Failed loading configuration file %1%: %2%\nSuggest closing studio, deleting all files in %3%, and restarting studio")
                 %root_file %err.what() % path).str());
         //goto __error_process;
     }
@@ -3797,6 +4627,28 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
     }
 
     //2) paste the machine model
+#if PARALLEL_LOAD_PRESET
+
+    std::mutex mutex;
+    tbb::parallel_for(tbb::blocked_range<int>(0, machine_model_subfiles.size()),
+                      [this, &mutex, &vendor_profile, &machine_model_subfiles, &path, &vendor_name](const tbb::blocked_range<int> &range) {
+                          for (int i = range.begin(); i < range.end(); ++i) {
+                              auto& machine_model = machine_model_subfiles[i];
+                              std::string subfile = path + "/" + vendor_name + "/" + machine_model.second;
+                              if (!boost::filesystem::exists(subfile)) {
+                                  BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format("%1% file not exist.") % subfile;
+                                  continue;
+                              }
+                              VendorProfile::PrinterModel model = load_vendor_configs_from_json(subfile);
+                              model.id = machine_model.first;
+                              std::lock_guard<std::mutex> lock(mutex);
+                              if (!model.id.empty() && !model.variants.empty())
+                                  vendor_profile.models.push_back(std::move(model));
+                          }
+                      });
+
+#else
+
     for (auto& machine_model : machine_model_subfiles)
     {
         std::string subfile = path + "/" + vendor_name + "/" + machine_model.second;
@@ -3804,103 +4656,14 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format("%1% file not exist.") % subfile;
             continue;
         }
-        VendorProfile::PrinterModel model;
-        model.id = machine_model.first;
-        try {
-            boost::nowide::ifstream ifs(subfile);
-            json j;
-            ifs >> j;
-            //parse the json elements
-            for (auto it = j.begin(); it != j.end(); it++) {
-                if (boost::iequals(it.key(), BBL_JSON_KEY_VERSION)) {
-                    //get version
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_URL)) {
-                    //get url
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_NAME)) {
-                    //get name
-                    model.name = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_MODEL_ID)) {
-                    //get model_id
-                    model.model_id = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_NOZZLE_DIAMETER)) {
-                    //get nozzle diameter
-                    std::string nozzle_diameters = it.value();
-                    std::vector<std::string> variants;
-                    if (Slic3r::unescape_strings_cstyle(nozzle_diameters, variants)) {
-                        for (const std::string &variant_name : variants) {
-                            if (model.variant(variant_name) == nullptr)
-                                model.variants.emplace_back(VendorProfile::PrinterVariant(variant_name));
-                        }
-                    } else {
-                        BOOST_LOG_TRIVIAL(error)<< __FUNCTION__ << boost::format(": invalid nozzle_diameters %1% for Vendor %1%") % nozzle_diameters % vendor_name;
-                    }
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_PRINTER_TECH)) {
-                    //get printer tech
-                    if (boost::algorithm::starts_with(it.value(), "SL"))
-                        model.technology = ptSLA;
-                    else
-                        model.technology = ptFFF;
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_FAMILY)) {
-                    //get family
-                    model.family = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_BED_MODEL)) {
-                    //get bed model
-                    model.bed_model = it.value();
-                } else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_BED_TYPE)) {
-                    // get bed type
-                    model.default_bed_type = it.value();
-                } else if (boost::iequals(it.key(), BBL_JSON_KEY_IMAGE_BED_TYPE)) {
-                    model.image_bed_type = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_BED_TEXTURE)) {
-                    //get bed texture
-                    model.bed_texture = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_HOTEND_MODEL)) {
-                    model.hotend_model = it.value();
-                }
-                else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_MATERIALS)) {
-                    //get machine list
-                    std::string default_materials_field = it.value();
-                    if (Slic3r::unescape_strings_cstyle(default_materials_field, model.default_materials)) {
-                    	Slic3r::sort_remove_duplicates(model.default_materials);
-                        if (! model.default_materials.empty() && model.default_materials.front().empty())
-                            // An empty material was inserted into the list of default materials. Remove it.
-                            model.default_materials.erase(model.default_materials.begin());
-                    } else {
-                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": invalid default_materials %1% for Vendor %1%") % default_materials_field % vendor_name;
-                    }
-                } else if (boost::iequals(it.key(), BBL_JSON_KEY_NOT_SUPPORT_BED_TYPE)) {
-                    // get machine list
-                    std::string not_support_bed_type_field = it.value();
-                    if (Slic3r::unescape_strings_cstyle(not_support_bed_type_field, model.not_support_bed_types)) {
-                        Slic3r::sort_remove_duplicates(model.not_support_bed_types);
-                        if (!model.not_support_bed_types.empty() && model.not_support_bed_types.front().empty())
-                            // An empty material was inserted into the list of default materials. Remove it.
-                            model.not_support_bed_types.erase(model.not_support_bed_types.begin());
-                    } else {
-                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__
-                                                 << boost::format(": invalid not_support_bed_types %1% for Vendor %1%") % not_support_bed_type_field % vendor_name;
-                    }
-                }
-            }
-        }
-        catch(nlohmann::detail::parse_error &err) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse "<< subfile <<" got a nlohmann::detail::parse_error, reason = " << err.what();
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%: %2%\nSuggest cleaning the directory %3% firstly")
-                %subfile %err.what() % path).str());
-        }
+        VendorProfile::PrinterModel model = load_vendor_configs_from_json(subfile);
+        model.id                          = machine_model.first;
 
         if (! model.id.empty() && ! model.variants.empty())
             vendor_profile.models.push_back(std::move(model));
     }
+
+#endif
 
     //insert the vendor profile
     this->vendors.emplace(vendor_name, vendor_profile);
@@ -3914,35 +4677,48 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
     // 3) paste the process/filament/print configs
     PresetCollection         *presets = nullptr;
     size_t                   presets_loaded = 0;
+#if PARALLEL_LOAD_PRESET
+    struct ParallelPresetLoadData
+    {
+        std::pair<std::string, std::string>        subfile;
+        DynamicPrintConfig                         config_src;
+        std::string                                reason;
+        std::map<std::string, std::string>         key_values;
+        std::shared_ptr<ConfigSubstitutionContext> context;
+    };
+    std::vector<std::shared_ptr<ParallelPresetLoadData>> parallelLoadData;
 
-    auto parse_subfile = [this, path, vendor_name, presets_loaded, current_vendor_profile](\
-        ConfigSubstitutionContext& substitution_context,
-        PresetsConfigSubstitutions& substitutions,
-        LoadConfigBundleAttributes& flags,
-        std::pair<std::string, std::string>& subfile_iter,
-        std::map<std::string, DynamicPrintConfig>& config_maps,
-        std::map<std::string, std::string>& filament_id_maps,
-        PresetCollection* presets_collection,
-        size_t& count,
-        std::map<std::string, std::string>&description_maps) -> std::string {
-
+    auto parse_config = [this, path, vendor_name, presets_loaded,
+                         current_vendor_profile](std::shared_ptr<ParallelPresetLoadData> presetLoadData, ConfigSubstitutionContext &substitution_context,
+                                                 PresetsConfigSubstitutions &substitutions, LoadConfigBundleAttributes &flags, std::pair<std::string, std::string> &subfile_iter,
+                                                 std::map<std::string, DynamicPrintConfig> &config_maps, std::map<std::string, std::string> &filament_id_maps,
+                                                 PresetCollection *presets_collection, size_t &count, std::map<std::string, std::string> &description_maps) -> std::string {
         std::string subfile = path + "/" + vendor_name + "/" + subfile_iter.second;
         // Load the print, filament or printer preset.
         std::string               preset_name;
         DynamicPrintConfig        config;
-        std::string 			  alias_name, inherits, description, instantiation, setting_id, filament_id;
+        std::string               alias_name, inherits, description, instantiation, setting_id, filament_id;
         std::vector<std::string>  renamed_from;
-        const DynamicPrintConfig* default_config = nullptr;
+        std::vector<std::string>  includes;
+        const DynamicPrintConfig *default_config = nullptr;
         std::string               reason;
         try {
-            std::map<std::string, std::string> key_values;
+            std::map<std::string, std::string> &key_values = presetLoadData->key_values;
             substitution_context.substitutions.clear();
 
-            //parse the json elements
-            DynamicPrintConfig config_src;
-            config_src.load_from_json(subfile, substitution_context, false, key_values, reason);
+            // parse the json elements
+            DynamicPrintConfig &config_src     = presetLoadData->config_src;
+            reason                             = presetLoadData->reason;
+            substitution_context.substitutions = std::move(presetLoadData->context->substitutions);
+            for (auto &item : presetLoadData->context->unrecogized_keys) {
+                auto iter = std::find(substitution_context.unrecogized_keys.begin(), substitution_context.unrecogized_keys.end(), item);
+                if (iter == substitution_context.unrecogized_keys.end()) {
+                    // emplace back
+                    substitution_context.unrecogized_keys.emplace_back(item);
+                }
+            }
             if (!reason.empty()) {
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": load config file "<<subfile<<" Failed!";
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": load config file " << subfile << " Failed!";
                 return reason;
             }
             preset_name = key_values[BBL_JSON_KEY_NAME];
@@ -3984,6 +4760,47 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             }
             config = *default_config;
 
+            auto includes_it = key_values.find(BBL_JSON_KEY_INCLUDES);
+            if (includes_it != key_values.end() && !includes_it->second.empty()) {
+                std::string include = includes_it->second;
+                if (include.front() == '"' && include.back() == '"') {
+                    includes.push_back(include.substr(1, include.length() - 2));
+                }
+                else if (include.front() == '[' && include.back() == ']') {
+                    try {
+                        nlohmann::json includes_json = nlohmann::json::parse(include);
+                        if (includes_json.is_array()) {
+                            for (const auto &include_item : includes_json) {
+                                if (include_item.is_string()) { includes.push_back(include_item.get<std::string>()); }
+                            }
+                        }
+                    } catch (const std::exception &e) {
+                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": Failed to parse includes array: " << include;
+                    }
+                }
+                else
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": invalid includes format: " << include;
+            }
+            for (const auto &name : includes) {
+                auto it = config_maps.find(name);
+                if (it != config_maps.end()) {
+                    const DynamicPrintConfig &include_config = it->second;
+
+                    const DynamicPrintConfig *include_default_config = nullptr;
+                    if (presets_collection->type() == Preset::TYPE_PRINTER)
+                        include_default_config = &presets_collection->default_preset_for(include_config).config;
+                    else
+                        include_default_config = &presets_collection->default_preset().config;
+                    std::vector<std::string> keys = include_config.diff(*include_default_config);
+
+                    config.apply_only(include_config, keys);
+
+                    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": Applied include " << name << " to " << preset_name;
+                }
+                else
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": can not find include " << name << " for " << preset_name;
+            }
+
             if ( auto ds_iter=key_values.find(BBL_JSON_KEY_DESCRIPTION); ds_iter != key_values.end())
                 description = ds_iter->second;
 
@@ -3992,9 +4809,20 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
 
             config.apply(config_src);
             if (instantiation == "false" && "Template" != vendor_name) {
-                config_maps.emplace(preset_name, std::move(config));
+                if (preset_name.empty() || preset_name.find("gcode") != std::string::npos) {
+                    //pure included gcode file
+                    config_maps.emplace(subfile_iter.first, std::move(config_src));
+                    return reason;
+                }
+                else
+                    config_maps.emplace(preset_name, std::move(config));
                 if ((presets_collection->type() == Preset::TYPE_FILAMENT) && (!filament_id.empty()))
                     filament_id_maps.emplace(preset_name, filament_id);
+                return reason;
+            }
+            else if (instantiation.empty() && (preset_name.empty() || preset_name.find("gcode") != std::string::npos)) {
+                //pure included config
+                config_maps.emplace(subfile_iter.first, std::move(config_src));
                 return reason;
             }
             if (config.has("alias"))
@@ -4069,7 +4897,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             loaded.description = description;
             loaded.setting_id = setting_id;
             loaded.filament_id = filament_id;
-            BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << " " << __LINE__ << ", " << loaded.name << " load filament_id: " << filament_id;
+            BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << " " << __LINE__ << ", " << loaded.name << " load filament_id: " << filament_id;
             if (presets_collection->type() == Preset::TYPE_FILAMENT) {
                 if (filament_id.empty() && "Template" != vendor_name) {
                     BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": can not find filament_id for " << preset_name;
@@ -4108,17 +4936,296 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
         config_maps.emplace(preset_name, loaded.config);
         ++count;
         //BBS: add config related logs
-        BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(", got preset %1%, from %2%")%loaded.name %subfile;
+        BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << boost::format(", got preset %1%")%loaded.name;
         return reason;
     };
+#else
+    auto parse_subfile = [this, path, vendor_name, presets_loaded, current_vendor_profile](\
+        ConfigSubstitutionContext& substitution_context,
+        PresetsConfigSubstitutions& substitutions,
+        LoadConfigBundleAttributes& flags,
+        std::pair<std::string, std::string>& subfile_iter,
+        std::map<std::string, DynamicPrintConfig>& config_maps,
+        std::map<std::string, std::string>& filament_id_maps,
+        PresetCollection* presets_collection,
+        size_t& count,
+        std::map<std::string, std::string>&description_maps) -> std::string {
 
+        std::string subfile = path + "/" + vendor_name + "/" + subfile_iter.second;
+        // Load the print, filament or printer preset.
+        std::string               preset_name;
+        DynamicPrintConfig        config;
+        std::string 			  alias_name, inherits, description, instantiation, setting_id, filament_id;
+        std::vector<std::string>  renamed_from;
+        std::vector<std::string>  includes;
+        const DynamicPrintConfig* default_config = nullptr;
+        std::string               reason;
+        try {
+            std::map<std::string, std::string> key_values;
+            substitution_context.substitutions.clear();
+
+            //parse the json elements
+            DynamicPrintConfig config_src;
+            config_src.load_from_json(subfile, substitution_context, false, key_values, reason);
+            if (!reason.empty()) {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": load config file "<<subfile<<" Failed!";
+                return reason;
+            }
+            preset_name = key_values[BBL_JSON_KEY_NAME];
+            instantiation   = key_values[BBL_JSON_KEY_INSTANTIATION];
+            auto setting_it = key_values.find(BBL_JSON_KEY_SETTING_ID);
+            if (setting_it != key_values.end())
+                setting_id = setting_it->second;
+            auto filament_it = key_values.find(BBL_JSON_KEY_FILAMENT_ID);
+            if (filament_it != key_values.end())
+                filament_id = filament_it->second;
+            //check whether it inherits other preset or not
+            auto it1 = key_values.find(BBL_JSON_KEY_INHERITS);
+            if (it1 != key_values.end()) {
+                inherits = it1->second;
+                auto it2 = config_maps.find(inherits);
+                if (it2 != config_maps.end()) {
+                    default_config = &(it2->second);
+                    if (filament_id.empty() && (presets_collection->type() == Preset::TYPE_FILAMENT)) {
+                        auto filament_id_map_iter = filament_id_maps.find(inherits);
+                        if (filament_id_map_iter != filament_id_maps.end()) {
+                            filament_id = filament_id_map_iter->second;
+                        }
+                    }
+                }
+                else {
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": can not find inherits "<<inherits<<" for " << preset_name;
+                    //throw ConfigurationError(format("can not find inherits %1% for %2%", inherits, preset_name));
+                    reason = "Can not find inherits: " + inherits;
+                    return reason;
+                }
+                if (auto ds_iter = description_maps.find(inherits); ds_iter != description_maps.end())
+                    description = ds_iter->second;
+            }
+            else {
+                if (presets_collection->type() == Preset::TYPE_PRINTER)
+                    default_config = &presets_collection->default_preset_for(config_src).config;
+                else
+                    default_config = &presets_collection->default_preset().config;
+            }
+            config = *default_config;
+
+            auto includes_it = key_values.find(BBL_JSON_KEY_INCLUDES);
+            if (includes_it != key_values.end() && !includes_it->second.empty()) {
+                std::string include = includes_it->second;
+                if (include.front() == '"' && include.back() == '"') {
+                    includes.push_back(include.substr(1, include.length() - 2));
+                }
+                else if (include.front() == '[' && include.back() == ']') {
+                    try {
+                        nlohmann::json includes_json = nlohmann::json::parse(include);
+                        if (includes_json.is_array()) {
+                            for (const auto &include_item : includes_json) {
+                                if (include_item.is_string()) { includes.push_back(include_item.get<std::string>()); }
+                            }
+                        }
+                    } catch (const std::exception &e) {
+                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": Failed to parse includes array: " << include;
+                    }
+                }
+                else
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": invalid includes format: " << include;
+            }
+            for (const auto &name : includes) {
+                auto it = config_maps.find(name);
+                if (it != config_maps.end()) {
+                    const DynamicPrintConfig &include_config = it->second;
+
+                    const DynamicPrintConfig *include_default_config = nullptr;
+                    if (presets_collection->type() == Preset::TYPE_PRINTER)
+                        include_default_config = &presets_collection->default_preset_for(include_config).config;
+                    else
+                        include_default_config = &presets_collection->default_preset().config;
+                    std::vector<std::string> keys = include_config.diff(*include_default_config);
+
+                    config.apply_only(include_config, keys);
+
+                    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": Applied include " << name << " to " << preset_name;
+                }
+                else
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": can not find include " << name << " for " << preset_name;
+            }
+
+            if ( auto ds_iter=key_values.find(BBL_JSON_KEY_DESCRIPTION); ds_iter != key_values.end())
+                description = ds_iter->second;
+
+            if (!description.empty())
+                description_maps.emplace(preset_name, description);
+
+            config.apply(config_src);
+            if (instantiation == "false" && "Template" != vendor_name) {
+                if (preset_name.empty() || preset_name.find("gcode") != std::string::npos) {
+                    //pure included gcode file
+                    config_maps.emplace(subfile_iter.first, std::move(config_src));
+                    return reason;
+                }
+                else
+                    config_maps.emplace(preset_name, std::move(config));
+                if ((presets_collection->type() == Preset::TYPE_FILAMENT) && (!filament_id.empty()))
+                    filament_id_maps.emplace(preset_name, filament_id);
+                return reason;
+            }
+            else if (instantiation.empty() && (preset_name.empty() || preset_name.find("gcode") != std::string::npos)) {
+                //pure included config
+                config_maps.emplace(subfile_iter.first, std::move(config_src));
+                return reason;
+            }
+            if (config.has("alias"))
+                alias_name = (dynamic_cast<const ConfigOptionString *>(config.option("alias")))->value;
+            if (config.has("renamed_from")) {
+                const ConfigOptionVectorBase *vec = static_cast<const ConfigOptionVectorBase*>(config.option("renamed_from"));
+                renamed_from = vec->vserialize();
+            }
+            Preset::normalize(config);
+        }
+        catch(nlohmann::detail::parse_error &err) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse "<< subfile <<" got a nlohmann::detail::parse_error, reason = " << err.what();
+            reason = std::string("json parse error") + err.what();
+            return reason;
+        }
+
+        // Report configuration fields, which are misplaced into a wrong group.
+        std::string incorrect_keys = Preset::remove_invalid_keys(config, *default_config);
+        if (! incorrect_keys.empty())
+            BOOST_LOG_TRIVIAL(error)<< __FUNCTION__  << ": The config " <<
+                subfile << " contains incorrect keys: " << incorrect_keys << ", which were removed";
+
+        if (presets_collection->type() == Preset::TYPE_PRINTER) {
+            // Filter out printer presets, which are not mentioned in the vendor profile.
+            // These presets are considered not installed.
+            auto printer_model   = config.opt_string("printer_model");
+            if (printer_model.empty()) {
+                BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" <<
+                    preset_name << "\" defines no printer model, it will be ignored.";
+                reason = std::string("can not find printer_model");
+                return reason;
+            }
+            auto printer_variant = config.opt_string("printer_variant");
+            if (printer_variant.empty()) {
+                BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" <<
+                    preset_name << "\" defines no printer variant, it will be ignored.";
+                reason = std::string("can not find printer_variant");
+                return reason;
+            }
+            auto it_model = std::find_if(current_vendor_profile->models.cbegin(), current_vendor_profile->models.cend(),
+                [&](const VendorProfile::PrinterModel &m) { return m.id == printer_model; }
+            );
+            if (it_model == current_vendor_profile->models.end()) {
+                BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" <<
+                    preset_name << "\" defines invalid printer model \"" << printer_model << "\", it will be ignored.";
+                reason = std::string("can not find printer model in vendor profile");
+                return reason;
+            }
+            auto it_variant = it_model->variant(printer_variant);
+            if (it_variant == nullptr) {
+                BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" <<
+                    preset_name << "\" defines invalid printer variant \"" << printer_variant << "\", it will be ignored.";
+                reason = std::string("can not find printer_variant in vendor profile");
+                return reason;
+            }
+        }
+        const Preset *preset_existing = presets_collection->find_preset(preset_name, false);
+        if (preset_existing != nullptr) {
+            BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" <<
+                preset_name << "\" has already been loaded from another Confing Bundle.";
+            reason = std::string("duplicated defines");
+            return reason;
+        }
+
+        auto file_path = (boost::filesystem::path(data_dir())  /PRESET_SYSTEM_DIR/ vendor_name / subfile_iter.second).make_preferred();
+        // Load the preset into the list of presets, save it to disk.
+        Preset &loaded = presets_collection->load_preset(file_path.string(), preset_name, std::move(config), false);
+        if (flags.has(LoadConfigBundleAttribute::LoadSystem)) {
+            loaded.is_system = true;
+            loaded.vendor = current_vendor_profile;
+            loaded.version = current_vendor_profile->config_version;
+            loaded.description = description;
+            loaded.setting_id = setting_id;
+            loaded.filament_id = filament_id;
+            BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << " " << __LINE__ << ", " << loaded.name << " load filament_id: " << filament_id;
+            if (presets_collection->type() == Preset::TYPE_FILAMENT) {
+                if (filament_id.empty() && "Template" != vendor_name) {
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": can not find filament_id for " << preset_name;
+                    //throw ConfigurationError(format("can not find inherits %1% for %2%", inherits, preset_name));
+                    reason = "Can not find filament_id for " + preset_name;
+                    return reason;
+                }
+                else {
+                    filament_id_maps.emplace(preset_name, filament_id);
+                }
+            }
+        }
+
+        // Derive the profile logical name aka alias from the preset name if the alias was not stated explicitely.
+        if (alias_name.empty()) {
+            size_t end_pos = preset_name.find_first_of("@");
+            if (end_pos != std::string::npos) {
+                alias_name = preset_name.substr(0, end_pos);
+                if (renamed_from.empty())
+                    // Add the preset name with the '@' character removed into the "renamed_from" list.
+                    renamed_from.emplace_back(alias_name + preset_name.substr(end_pos + 1));
+                boost::trim_right(alias_name);
+            }
+        }
+        if (alias_name.empty())
+            loaded.alias = preset_name;
+        else {
+            loaded.alias = std::move(alias_name);
+            filaments.set_printer_hold_alias(loaded.alias, loaded);
+        }
+        loaded.renamed_from = std::move(renamed_from);
+        if (! substitution_context.empty())
+            substitutions.push_back({
+                preset_name, presets_collection->type(), PresetConfigSubstitutions::Source::ConfigBundle,
+                std::string(), std::move(substitution_context.substitutions) });
+        config_maps.emplace(preset_name, loaded.config);
+        ++count;
+        //BBS: add config related logs
+        BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << boost::format(", got preset %1%")%loaded.name;
+        return reason;
+    };
+#endif
     std::map<std::string, DynamicPrintConfig> configs;
     std::map<std::string, std::string> filament_id_maps;
     std::map<std::string, std::string> description_maps;
+
     //3.1) paste the process
     presets = &this->prints;
     configs.clear();
     filament_id_maps.clear();
+
+#if PARALLEL_LOAD_PRESET
+    for (auto &subfile : process_subfiles) {
+        std::shared_ptr<ParallelPresetLoadData> configData(new ParallelPresetLoadData());
+        configData->context = std::make_shared<ConfigSubstitutionContext>(substitution_context.rule);
+        configData->subfile = std::move(subfile);
+        parallelLoadData.emplace_back(configData);
+    }
+    tbb::parallel_for(tbb::blocked_range<int>(0, parallelLoadData.size()), [this, &parallelLoadData, &vendor_name, &path](const tbb::blocked_range<int> &range) {
+        for (int i = range.begin(); i < range.end(); ++i) {
+            auto        configData = parallelLoadData[i];
+            std::string subfile    = path + "/" + vendor_name + "/" + configData->subfile.second;
+            configData->config_src.load_from_json(subfile, *configData->context.get(), false, configData->key_values, configData->reason);
+        }
+    });
+    for (auto i = 0; i < parallelLoadData.size(); i++) {
+        auto        loadData = parallelLoadData[i];
+        std::string reason   = parse_config(loadData, substitution_context, substitutions, flags, loadData->subfile, configs, filament_id_maps, presets, presets_loaded,
+                                            description_maps);
+        if (!reason.empty()) {
+            // parse error
+            std::string subfile_path = path + "/" + vendor_name + "/" + loadData->subfile.second;
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse process setting from %1%") % subfile_path;
+            throw ConfigurationError(
+                (boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
+        }
+    }
+#else
     for (auto& subfile : process_subfiles)
     {
         std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded, description_maps);
@@ -4126,14 +5233,43 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             //parse error
             std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse process setting from %1%") % subfile_path;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
+            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
         }
     }
+#endif
 
     //3.2) paste the filaments
     presets = &this->filaments;
     configs.clear();
     filament_id_maps.clear();
+#if PARALLEL_LOAD_PRESET
+    parallelLoadData.clear();
+    for (auto &subfile : filament_subfiles) {
+        std::shared_ptr<ParallelPresetLoadData> configData(new ParallelPresetLoadData());
+        configData->context = std::make_shared<ConfigSubstitutionContext>(substitution_context.rule);
+        configData->subfile = std::move(subfile);
+        parallelLoadData.emplace_back(configData);
+    }
+    tbb::parallel_for(tbb::blocked_range<int>(0, parallelLoadData.size()), [this, &parallelLoadData, &vendor_name, &path](const tbb::blocked_range<int> &range) {
+        for (int i = range.begin(); i < range.end(); ++i) {
+            auto        configData = parallelLoadData[i];
+            std::string subfile    = path + "/" + vendor_name + "/" + configData->subfile.second;
+            configData->config_src.load_from_json(subfile, *configData->context.get(), false, configData->key_values, configData->reason);
+        }
+    });
+    for (auto i = 0; i < parallelLoadData.size(); i++) {
+        auto        loadData = parallelLoadData[i];
+        std::string reason   = parse_config(loadData, substitution_context, substitutions, flags, loadData->subfile, configs, filament_id_maps, presets, presets_loaded,
+                                            description_maps);
+        if (!reason.empty()) {
+            // parse error
+            std::string subfile_path = path + "/" + vendor_name + "/" + loadData->subfile.second;
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse filament setting from %1%") % subfile_path;
+            throw ConfigurationError(
+                (boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
+        }
+    }
+#else
     for (auto& subfile : filament_subfiles)
     {
         std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded, description_maps);
@@ -4141,14 +5277,45 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             //parse error
             std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse filament setting from %1%") % subfile_path;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
+            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
         }
     }
-
+#endif
     //3.3) paste the printers
     presets = &this->printers;
     configs.clear();
     filament_id_maps.clear();
+
+#if PARALLEL_LOAD_PRESET
+
+    parallelLoadData.clear();
+    for (auto &subfile : machine_subfiles) {
+        std::shared_ptr<ParallelPresetLoadData> configData(new ParallelPresetLoadData());
+        configData->context = std::make_shared<ConfigSubstitutionContext>(substitution_context.rule);
+        configData->subfile = std::move(subfile);
+        parallelLoadData.emplace_back(configData);
+    }
+    tbb::parallel_for(tbb::blocked_range<int>(0, parallelLoadData.size()), [this, &parallelLoadData, &vendor_name, &path](const tbb::blocked_range<int> &range) {
+        for (int i = range.begin(); i < range.end(); ++i) {
+            auto        configData = parallelLoadData[i];
+            std::string subfile    = path + "/" + vendor_name + "/" + configData->subfile.second;
+            configData->config_src.load_from_json(subfile, *configData->context.get(), false, configData->key_values, configData->reason);
+        }
+    });
+    for (auto i = 0; i < parallelLoadData.size(); i++) {
+        auto        loadData = parallelLoadData[i];
+        std::string reason   = parse_config(loadData, substitution_context, substitutions, flags, loadData->subfile, configs, filament_id_maps, presets, presets_loaded,
+                                            description_maps);
+        if (!reason.empty()) {
+            // parse error
+            std::string subfile_path = path + "/" + vendor_name + "/" + loadData->subfile.second;
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse printer setting from %1%") % subfile_path;
+            throw ConfigurationError(
+                (boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
+        }
+    }
+
+#else
     for (auto& subfile : machine_subfiles)
     {
         std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded, description_maps);
@@ -4156,20 +5323,122 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
             //parse error
             std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse printer setting from %1%") % subfile_path;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
+            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % subfile_path % path).str());
         }
     }
-
+#endif
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(", finished, presets_loaded %1%")%presets_loaded;
     return std::make_pair(std::move(substitutions), presets_loaded);
 }
 
-void PresetBundle::on_extruders_count_changed(int extruders_count)
+VendorProfile::PrinterModel PresetBundle::load_vendor_configs_from_json(const std::string &path)
+{
+    VendorProfile::PrinterModel model;
+    if (!boost::filesystem::exists(path)) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format("%1% file not exist.") % path;
+        throw ConfigurationError((boost::format("Failed loading configuration file, please check %1% firstly") % path).str());
+        return model;
+    }
+    try {
+        boost::nowide::ifstream ifs(path);
+        json                    j;
+        ifs >> j;
+        // parse the json elements
+        for (auto it = j.begin(); it != j.end(); it++) {
+            if (boost::iequals(it.key(), BBL_JSON_KEY_VERSION)) {
+                // get version
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_URL)) {
+                // get url
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_NAME)) {
+                // get name
+                model.name = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_MODEL_ID)) {
+                // get model_id
+                model.model_id = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_NOZZLE_DIAMETER)) {
+                // get nozzle diameter
+                std::string              nozzle_diameters = it.value();
+                std::vector<std::string> variants;
+                if (Slic3r::unescape_strings_cstyle(nozzle_diameters, variants)) {
+                    for (const std::string &variant_name : variants) {
+                        if (model.variant(variant_name) == nullptr) model.variants.emplace_back(VendorProfile::PrinterVariant(variant_name));
+                    }
+                }
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_PRINTER_TECH)) {
+                // get printer tech
+                if (boost::algorithm::starts_with(it.value(), "SL"))
+                    model.technology = ptSLA;
+                else
+                    model.technology = ptFFF;
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_FAMILY)) {
+                // get family
+                model.family = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_BED_MODEL)) {
+                // get bed model
+                model.bed_model = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_BED_TYPE)) {
+                // get bed type
+                model.default_bed_type = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_RIGHT_ICON_OFFSET_BED)) {
+                model.right_icon_offset_bed = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_BOTTOM_TEXTURE_END_NAME)) {
+                model.bottom_texture_end_name = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_USE_DOUBLE_EXTRUDER_DEFAULT_TEXTURE)) {
+                model.use_double_extruder_default_texture = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_BOTTOM_TEXTURE_RECT)) {
+                model.bottom_texture_rect = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_BOTTOM_TEXTURE_RECT_LONGER)) {
+                model.bottom_texture_rect_longer = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_MIDDLE_TEXTURE_RECT)) {
+                model.middle_texture_rect = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_USE_RECT_GRID)) {
+                model.use_rect_grid = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_IMAGE_BED_TYPE)) {
+                model.image_bed_type = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_BED_TEXTURE)) {
+                // get bed texture
+                model.bed_texture = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_HOTEND_MODEL)) {
+                model.hotend_model = it.value();
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_MATERIALS)) {
+                // get machine list
+                std::string default_materials_field = it.value();
+                if (Slic3r::unescape_strings_cstyle(default_materials_field, model.default_materials)) {
+                    Slic3r::sort_remove_duplicates(model.default_materials);
+                    if (!model.default_materials.empty() && model.default_materials.front().empty())
+                        // An empty material was inserted into the list of default materials. Remove it.
+                        model.default_materials.erase(model.default_materials.begin());
+                }
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_NOT_SUPPORT_BED_TYPE)) {
+                // get machine list
+                std::string not_support_bed_type_field = it.value();
+                if (Slic3r::unescape_strings_cstyle(not_support_bed_type_field, model.not_support_bed_types)) {
+                    Slic3r::sort_remove_duplicates(model.not_support_bed_types);
+                    if (!model.not_support_bed_types.empty() && model.not_support_bed_types.front().empty())
+                        // An empty material was inserted into the list of default materials. Remove it.
+                        model.not_support_bed_types.erase(model.not_support_bed_types.begin());
+                } else {
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": invalid not_support_bed_types %1% for Vendor") % not_support_bed_type_field;
+                }
+            } else if (boost::iequals(it.key(), BBL_JSON_KEY_SUPPORT_SIDE_PANEL_FAN)) {
+                model.support_side_panel_fan = it.value();
+            }
+        }
+    } catch (nlohmann::detail::parse_error &err) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse "
+                                 << " got a nlohmann::detail::parse_error, reason = " << err.what();
+        throw ConfigurationError((boost::format("Failed loading configuration file  %1%\nSuggest closing studio, deleting all files in %2%, and restarting studio") % err.what() % path).str());
+    }
+    return model;
+}
+
+void PresetBundle::on_extruders_count_changed(int extruders_count, bool reset_volume_type)
 {
     printers.get_edited_preset().set_num_extruders(extruders_count);
     update_multi_material_filament_presets();
-    reset_default_nozzle_volume_type();
+    if (reset_volume_type)
+        reset_default_nozzle_volume_type();
     extruder_ams_counts.resize(extruders_count);
 }
 
@@ -4204,7 +5473,7 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
         f_multiplier.resize(nozzle_nums, 1.f);
     }
 
-    if (num_filaments != old_number_of_filaments) {
+    if ( (num_filaments * num_filaments) != size_t(old_matrix.size() / old_nozzle_nums) ) {
         // First verify if purging volumes presets for each extruder matches number of extruders
         std::vector<double>& filaments = this->project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values;
         while (filaments.size() < 2* num_filaments) {
@@ -4639,6 +5908,126 @@ void PresetBundle::set_default_suppressed(bool default_suppressed)
     sla_prints.set_default_suppressed(default_suppressed);
     sla_materials.set_default_suppressed(default_suppressed);
     printers.set_default_suppressed(default_suppressed);
+}
+
+void PresetBundle::load_support_recommended_params()
+{
+    support_recommended_params_map.clear();
+    boost::filesystem::path json_path = (boost::filesystem::path(resources_dir()) / "profiles" / "BBL" / "filament" / "support_recommended_params.json").make_preferred();
+
+    if (!boost::filesystem::exists(json_path)) {
+        BOOST_LOG_TRIVIAL(warning) << "Support recommended params JSON file not found: " << json_path.string();
+        return;
+    }
+
+    try {
+        boost::nowide::ifstream ifs(json_path.string());
+        if (!ifs.is_open()) {
+            BOOST_LOG_TRIVIAL(error) << "Failed to open support recommended params JSON file";
+            return;
+        }
+
+        nlohmann::json j;
+        ifs >> j;
+
+        if (j.contains("combinations") && j["combinations"].is_array()) {
+            for (const auto &combo : j["combinations"]) {
+                SupportRecommendedParams rec_params;
+
+                // Load model_material (single string)
+                if (combo.contains("model_material") && combo["model_material"].is_string()) {
+                    rec_params.model_material = combo["model_material"].get<std::string>();
+                }
+
+                // Load model_material_type (default to "type")
+                if (combo.contains("model_material_type") && combo["model_material_type"].is_string()) {
+                    rec_params.model_material_type = combo["model_material_type"].get<std::string>();
+                } else {
+                    rec_params.model_material_type = "type";
+                }
+
+                // Load support_material_list (array)
+                if (combo.contains("support_material_list") && combo["support_material_list"].is_array()) {
+                    for (const auto &mat : combo["support_material_list"]) {
+                        if (mat.is_string()) {
+                            rec_params.support_material_list.push_back(mat.get<std::string>());
+                        }
+                    }
+                }
+
+                // Load support_material_type (default to "type")
+                if (combo.contains("support_material_type") && combo["support_material_type"].is_string()) {
+                    rec_params.support_material_type = combo["support_material_type"].get<std::string>();
+                } else {
+                    rec_params.support_material_type = "type";
+                }
+
+                // Load priority (default to 0)
+                if (combo.contains("priority") && combo["priority"].is_number_integer()) {
+                    rec_params.priority = combo["priority"].get<int>();
+                }
+
+                if (rec_params.model_material.empty() || rec_params.support_material_list.empty()) {
+                    continue;
+                }
+
+                // Load recommended params
+                if (combo.contains("recommended_params") && combo["recommended_params"].is_object()) {
+                    const auto &params = combo["recommended_params"];
+
+                    for (auto it = params.begin(); it != params.end(); ++it) {
+                        const std::string &key = it.key();
+                        const auto &value = it.value();
+
+                        if (value.is_number_float() || value.is_number_integer()) {
+                            rec_params.params.params[key] = value.get<double>();
+                        } else if (value.is_boolean()) {
+                            rec_params.params.params[key] = value.get<bool>();
+                        } else if (value.is_string()) {
+                            rec_params.params.params[key] = value.get<std::string>();
+                        } else if (value.is_array()) {
+                            std::vector<double> vec;
+                            for (const auto& elem : value) {
+                                if (elem.is_number()) {
+                                    vec.push_back(elem.get<double>());
+                                } else if (elem.is_string()) {
+                                    try {
+                                        vec.push_back(std::stod(elem.get<std::string>()));
+                                    } catch (...) {
+                                        BOOST_LOG_TRIVIAL(warning) << "Failed to parse array element as double for " << key;
+                                    }
+                                }
+                            }
+                            if (!vec.empty()) {
+                                rec_params.params.params[key] = vec;
+                            }
+                        }
+                    }
+                }
+
+                // Create key for each support_material: "support_material|model_material"
+                for (const auto &support_mat : rec_params.support_material_list) {
+                    std::string map_key = support_mat + "|" + rec_params.model_material;
+                    support_recommended_params_map[map_key] = rec_params;
+                }
+            }
+        }
+
+        BOOST_LOG_TRIVIAL(info) << "Loaded " << support_recommended_params_map.size() << " support recommended params from JSON";
+    }
+    catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "Error loading support recommended params JSON: " << e.what();
+    }
+}
+
+std::optional<SupportRecommendedParams> PresetBundle::get_support_recommended_params(const std::string& support_material, const std::string& model_material) const
+{
+    std::string key = support_material + "|" + model_material;
+    auto it = support_recommended_params_map.find(key);
+    if (it != support_recommended_params_map.end()) {
+        return it->second;
+    }
+    return std::nullopt;
 }
 
 } // namespace Slic3r

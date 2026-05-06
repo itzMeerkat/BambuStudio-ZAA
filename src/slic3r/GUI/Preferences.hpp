@@ -13,7 +13,9 @@
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/TextInput.hpp"
-
+#include "Widgets/Button.hpp"
+#include "Widgets/RadioBox.hpp"
+#include "Widgets/LinkLabel.hpp"
 namespace Slic3r { namespace GUI {
 
 
@@ -67,10 +69,13 @@ protected:
     // bool								m_settings_layout_changed {false};
     bool m_seq_top_layer_only_changed{false};
     bool m_recreate_GUI{false};
+    bool m_use_12h_time_format_changed{false};
+    std::string m_original_use_12h_time_format;
 
 public:
     bool seq_top_layer_only_changed() const { return m_seq_top_layer_only_changed; }
     bool recreate_GUI() const { return m_recreate_GUI; }
+    bool use_12h_time_format_changed() const { return m_use_12h_time_format_changed; }
     void on_dpi_changed(const wxRect &suggested_rect) override;
 
 public:
@@ -86,7 +91,6 @@ public:
     wxString m_backup_interval_time;
 
     void      create();
-    wxWindow *create_tab_button(int id, wxString text);
 
     // debug mode
     ::CheckBox * m_developer_mode_ckeckbox   = {nullptr};
@@ -104,7 +108,7 @@ public:
     // ComboBoxSelectorList    m_comxbo_group;
 
     wxBoxSizer *create_item_title(wxString title, wxWindow *parent, wxString tooltip);
-    wxBoxSizer *create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param,const std::vector<wxString>& label_list, const std::vector<std::string>& value_list);
+    wxBoxSizer *create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param,const std::vector<wxString>& label_list, const std::vector<std::string>& value_list, std::function<void(int)> callback = nullptr, int title_width = 0, int combox_width = 0);
     wxBoxSizer *create_item_region_combobox(wxString title, wxWindow *parent, wxString tooltip, std::vector<wxString> vlist);
     wxBoxSizer *create_item_language_combobox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param, std::vector<const wxLanguageInfo *> vlist);
     wxBoxSizer *create_item_loglevel_combobox(wxString title, wxWindow *parent, wxString tooltip, std::vector<wxString> vlist);
@@ -116,6 +120,16 @@ public:
     wxBoxSizer *create_item_input(wxString title, wxString title2, wxWindow *parent, wxString tooltip, std::string param, std::function<void(wxString)> onchange = {});
     wxBoxSizer *create_item_range_input(
         wxString title, wxWindow *parent, wxString tooltip, std::string param, float range_min, float range_max, int keep_digital,std::function<void(wxString)> onchange = {});
+    wxBoxSizer *create_item_range_two_input(wxString                      title,
+                                            wxWindow *                    parent,
+                                            wxString                      tooltip,
+                                            std::string                   param,
+                                            std::string                   param1,
+                                            float                         range_min,
+                                            float                         range_max,
+                                            int                           keep_digital,
+                                            std::function<void(wxString)> onchange = {},
+                                            std::function<void(wxString)> onchange1 = {});
     wxBoxSizer *create_item_backup_input(wxString title, wxWindow *parent, wxString tooltip, std::string param);
     wxBoxSizer *create_item_multiple_combobox(
         wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string parama, std::vector<wxString> vlista, std::vector<wxString> vlistb);
@@ -135,6 +149,12 @@ public:
 
     void Split(const std::string &src, const std::string &separator, std::vector<wxString> &dest);
     int m_current_language_selected = {0};
+
+    std::unordered_map<int, Button *> m_button_list;
+    std::unordered_map<int, ::CheckBox *> m_checkbox_list;
+    std::unordered_map<int, RadioBox *>   m_radiobox_list;
+    std::unordered_map<int, ::ComboBox *> m_combobox_list;
+    int                                   m_screen_height;
 
 protected:
     void OnSelectTabel(wxCommandEvent &event);

@@ -123,6 +123,8 @@ private:
     mutable Grabber m_move_x_grabber;
 
     bool m_connectors_editing{false};
+    bool m_localized_cut_editing = true;
+    Vec3d m_localized_cut_pos = Vec3d::Zero();
     bool m_add_connector_ok{false};
     std::vector<size_t> m_invalid_connectors_idxs;
     bool m_show_shortcuts{false};
@@ -156,6 +158,7 @@ private:
     bool               m_was_cut_plane_dragged{false};
     bool               m_was_contour_selected{false};
     bool               m_is_dragging{false};
+    bool               m_auto_center_connector{false};
     std::shared_ptr<PartSelection>    m_part_selection{nullptr};
     // dragging angel in hovered axes
     double             m_rotate_angle{0.0};
@@ -208,9 +211,9 @@ private:
     //GLSelectionRectangle m_selection_rectangle;
 
 public:
-    GLGizmoAdvancedCut(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id);
+    GLGizmoAdvancedCut(GLCanvas3D& parent, unsigned int sprite_id);
 
-    bool gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_position, bool shift_down, bool alt_down, bool control_down);
+    bool gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_position, bool shift_down, bool alt_down, bool control_down) override;
     bool on_key(const wxKeyEvent &evt) override;
 
     double get_movement() const { return m_movement; }
@@ -228,6 +231,9 @@ public:
 
     BoundingBoxf3 get_bounding_box() const override;
 
+    std::string get_icon_filename(bool b_dark_mode) const override;
+    bool        wants_enter_leave_snapshots() const override { return true; }
+
 protected:
     virtual bool on_init();
     virtual void on_load(cereal::BinaryInputArchive &ar) override;
@@ -235,6 +241,7 @@ protected:
     virtual void data_changed(bool is_serializing) override;
     virtual std::string on_get_name() const;
     virtual std::string on_get_name_str() override { return "Cut"; }
+    void    apply_color_clip_plane_colors();
     virtual void on_set_state();
     void         close();
     virtual bool on_is_activable() const;
@@ -244,6 +251,7 @@ protected:
     virtual void update_plate_center(Axis axis_type, double projection, bool is_abs_move); // old name:dragging_grabber_move
     virtual void update_plate_normal_boundingbox_clipper(const Transform3d &rotation_tmp); // old name:dragging_grabber_rotation
     virtual void on_update(const UpdateData& data);
+    virtual bool on_mouse(const wxMouseEvent &mouse_event) override;
     virtual void on_render();
     virtual void on_render_for_picking();
     virtual void on_render_input_window(float x, float y, float bottom_limit);
@@ -296,6 +304,7 @@ private:
     void render_cut_plane_and_grabbers();
     void on_render_rotate_gizmos();
     void render_connectors();
+    void render_localized_cut_shadow();
     void render_clipper_cut();
     void render_cut_line();
 

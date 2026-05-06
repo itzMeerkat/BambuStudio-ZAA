@@ -11,7 +11,6 @@
 
 #include <string>
 #include "libslic3r/GCode/GCodeProcessor.hpp"
-#include <slic3r/GUI/GCodeViewer.hpp>
 #include <memory>
 
 class wxGLCanvas;
@@ -38,6 +37,9 @@ class Plater;
 #ifdef _WIN32
 class BitmapComboBox;
 #endif
+namespace gcode {
+    class Layers;
+}
 
 class BaseView : public wxPanel
 {
@@ -162,7 +164,7 @@ public:
     //BBS: add m_loaded_print logic
     bool is_loaded() const { return (m_loaded_print != nullptr); }
     //BBS
-    void on_tick_changed(Type type);
+    void on_tick_changed(CustomGCode::Type type);
 
     void show_sliders(bool show = true);
     void show_moves_sliders(bool show = true);
@@ -177,8 +179,6 @@ private:
     void unbind_event_handlers();
     void on_size(wxSizeEvent& evt);
     // Create/Update/Reset double slider on 3dPreview
-    void check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_from_model,
-        const std::vector<double>& layers_z);
 
     void update_layers_slider(const std::vector<double>& layers_z, bool keep_z_range = false);
     void update_layers_slider_mode();

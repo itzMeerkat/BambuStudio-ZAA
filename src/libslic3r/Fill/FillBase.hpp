@@ -39,6 +39,10 @@ struct LockRegionParam
 {
     LockRegionParam() {}
     std::map<float, ExPolygons> skin_density_params;
+    std::map<float, ExPolygons> skin_depths_params;
+    std::map<float, ExPolygons> locked_depths_params;
+
+    ExPolygons outlook;
     std::map<float, ExPolygons> skeleton_density_params;
     std::map<Flow, ExPolygons>  skin_flow_params;
     std::map<Flow, ExPolygons>  skeleton_flow_params;
@@ -52,6 +56,7 @@ struct FillParams
     double      filter_out_gap_fill { 0.0 };
     // Fill density, fraction in <0, 1>
     float       density 		{ 0.f };
+    int         multiline       { 1 };
 
     // Length of an infill anchor along the perimeter.
     // 1000mm is roughly the maximum length line that fits into a 32bit coord_t.
@@ -77,6 +82,8 @@ struct FillParams
     // Layer height for Concentric infill with Arachne.
     coordf_t    layer_height    { 0.f };
 
+    InfillPattern pattern{ ipRectilinear };
+
     // BBS
     Flow            flow;
     ExtrusionRole   extrusion_role{ ExtrusionRole(0) };
@@ -90,8 +97,10 @@ struct FillParams
     bool            symmetric_infill_y_axis{false};
     coord_t         symmetric_y_axis{0};
     bool            locked_zag{false};
-    float           infill_lock_depth{0.0};
-    float           skin_infill_depth{0.0};
+
+    // For 2D lattice
+    coordf_t        lattice_angle_1{0.f};
+    coordf_t        lattice_angle_2{0.f};
 };
 static_assert(IsTriviallyCopyable<FillParams>::value, "FillParams class is not POD (and it should be - see constructor).");
 
@@ -149,9 +158,22 @@ public:
     virtual Polylines fill_surface(const Surface *surface, const FillParams &params);
     virtual ThickPolylines fill_surface_arachne(const Surface* surface, const FillParams& params);
     virtual void set_lock_region_param(const LockRegionParam &lock_param){};
+    virtual void set_skin_and_skeleton_pattern(const InfillPattern &skin_pattern, const InfillPattern &skeleton_pattern){};
     // BBS: this method is used to fill the ExtrusionEntityCollection.
     // It call fill_surface by default
     virtual void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out);
+    virtual void copy_fill_data(const Fill *f){
+        layer_id              = f->layer_id;
+        z                     = f->z;
+        spacing               = f->spacing;
+        overlap               = f->overlap;
+        angle                 = f->angle;
+        link_max_length       = f->link_max_length;
+        loop_clipping         = f->loop_clipping;
+        bounding_box          = f->bounding_box;
+        adapt_fill_octree     = f->adapt_fill_octree;
+        no_overlap_expolygons = f->no_overlap_expolygons;
+    };
 
 protected:
     Fill() :
@@ -197,6 +219,9 @@ public:
 
     static coord_t  _adjust_solid_spacing(const coord_t width, const coord_t distance);
 };
+
+//Fill  Multiline 
+void multiline_fill(Polylines& polylines, const FillParams& params, float spacing);
 
 } // namespace Slic3r
 

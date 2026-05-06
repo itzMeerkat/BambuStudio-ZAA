@@ -20,17 +20,18 @@
 #include <cstdio>
 #include <string>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <math.h>
+#include <regex>
+#include "nlohmann/json.hpp"
+
+using namespace nlohmann;
 
 #if defined(__linux__) || defined(__LINUX__)
 #include <condition_variable>
 #include <mutex>
 #include <boost/thread.hpp>
-//add json logic
-#include "nlohmann/json.hpp"
-
-using namespace nlohmann;
 #endif
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -69,12 +70,13 @@ using namespace nlohmann;
 #include "libslic3r/Orient.hpp"
 #include "libslic3r/PNGReadWrite.hpp"
 #include "libslic3r/ObjColorUtils.hpp"
+#include "libslic3r/FilamentMixer.hpp"
 
 #include "BambuStudio.hpp"
 //BBS: add exception handler for win32
 #include <wx/stdpaths.h>
 #ifdef WIN32
-#include "BaseException.h"
+//#include "BaseException.h"
 #endif
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/BitmapCache.hpp"
@@ -128,6 +130,7 @@ std::map<int, std::string> cli_errors = {
     {CLI_OBJECT_ORIENT_FAILED, "An error occurred when auto-orienting object(s)."},
     {CLI_MODIFIED_PARAMS_TO_PRINTER, "You cannot change the Printable Area, Printable Height, and Exclude Area in Printer Settings."},
     {CLI_FILE_VERSION_NOT_SUPPORTED, "Unsupported 3MF version. Please make sure the 3MF file was created with the official version of Bambu Studio, not a beta version."},
+    {CLI_3MF_FEATURE_NOT_SUPPORTED, "Unsupported features were found in this 3MF file. These features are still in an experimental stage. Please wait until MakerWorld supports them before uploading."},
     {CLI_NO_SUITABLE_OBJECTS, "One of the plate is empty or has no object fully inside it. Please check that the 3mf contains no empty plate in Bambu Studio before uploading."},
     {CLI_VALIDATE_ERROR, "There are some incorrect slicing parameters in the 3mf. Please verify the slicing of all plates in Bambu Studio before uploading."},
     {CLI_OBJECTS_PARTLY_INSIDE, "Some objects are located over the boundary of the heated bed."},
@@ -148,9 +151,11 @@ std::map<int, std::string> cli_errors = {
     {CLI_ONLY_ONE_TPU_SUPPORTED, "Not support printing 2 or more TPU filaments."},
     {CLI_FILAMENTS_NOT_SUPPORTED_BY_EXTRUDER, "Some filaments cannot be printed on the extruder mapped to."},
     {CLI_SLICING_ERROR, "Failed slicing the model. Please verify the slicing of all plates on Bambu Studio before uploading."},
-    {CLI_GCODE_PATH_CONFLICTS, " G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Bambu Studio."},
+    {CLI_GCODE_PATH_CONFLICTS, " G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Bambu Studio. If the file slices normally in Bambu Studio, try moving the wipe tower further from other models, as we use more conservative parameters for it during upload."},
     {CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, "Found G-code in unprintable area of multi-extruder printers after slicing. Please make sure the 3mf file can be successfully sliced in the latest Bambu Studio."},
-    {CLI_FILAMENT_UNPRINTABLE_ON_FIRST_LAYER, "Found some filament unprintable at first layer on current Plate. Please make sure the 3mf file can be successfully sliced with the same Plate type in the latest Bambu Studio."}
+    {CLI_FILAMENT_UNPRINTABLE_ON_FIRST_LAYER, "Found some filament unprintable at first layer on current Plate. Please make sure the 3mf file can be successfully sliced with the same Plate type in the latest Bambu Studio."},
+    {CLI_GCODE_PATH_OUTSIDE, "Found G-code outside of the printable area. The issue may be caused by support, wipe tower, brim, or skirt. If the file slices normally in Bambu Studio, try moving the wipe tower further inside the build plate, as we use more conservative parameters for it during upload."},
+    {CLI_GCODE_IN_WRAPPING_DETECT_AREA, "Found G-code in the wrapping detect area. Please make sure the 3mf file can be successfully sliced in the latest Bambu Studio."}
 };
 
 typedef struct  _object_info{
@@ -172,6 +177,11 @@ typedef struct  _filament_info{
     float main_used_g {0.f};
 }filament_info_t;
 
+typedef struct _feature_type_time {
+    std::string name;
+    float time {0.f};
+} feature_type_time_t;
+
 typedef struct  _sliced_plate_info{
     int plate_id{0};
     size_t sliced_time {0};
@@ -186,6 +196,8 @@ typedef struct  _sliced_plate_info{
     float main_predication{0.f};
     int filament_change_times {0};
     int layer_filament_change {0};
+    int obj_cached_cnt {0};
+    std::vector<feature_type_time_t> feature_type_times;
 
     std::vector<object_info_t> objects;
     std::vector<filament_info_t> filaments;
@@ -198,11 +210,22 @@ typedef struct _sliced_info {
     std::vector<sliced_plate_info_t> sliced_plates;
     size_t prepare_time;
     size_t export_time;
+    float  layer_height{0.f};
+    float  sparse_infill_density{0.f};
+    int    wall_loops{0};
     std::vector<std::string> upward_machines;
     std::vector<std::string> downward_machines;
     std::vector<std::string> upward_compatibility_taint;
 }sliced_info_t;
 std::vector<PrintBase::SlicingStatus> g_slicing_warnings;
+
+static void append_feature_type_time(std::vector<feature_type_time_t>& feature_type_times, const std::string& name, float time)
+{
+    if (time <= 0.f)
+        return;
+
+    feature_type_times.push_back(feature_type_time_t{name, time});
+}
 
 #if defined(__linux__) || defined(__LINUX__)
 #define PIPE_BUFFER_SIZE 512
@@ -459,6 +482,9 @@ void record_exit_reson(std::string outputdir, int code, int plate_id, std::strin
         j["error_string"] = error_message;
         j["prepare_time"] = sliced_info.prepare_time;
         j["export_time"] = sliced_info.export_time;
+        j["layer_height"] = sliced_info.layer_height;
+        j["wall_loops"] = sliced_info.wall_loops;
+        j["sparse_infill_density"] = sliced_info.sparse_infill_density;
 
         if (code != 0)
         {
@@ -484,6 +510,14 @@ void record_exit_reson(std::string outputdir, int code, int plate_id, std::strin
             plate_json["main_predication"] = sliced_plate_info.main_predication;
             plate_json["filament_change_times"] = sliced_plate_info.filament_change_times;
             plate_json["layer_filament_change"] = sliced_plate_info.layer_filament_change;
+            plate_json["obj_cached_cnt"] = sliced_plate_info.obj_cached_cnt;
+
+            if (!sliced_plate_info.feature_type_times.empty()) {
+                json feature_type_times_json = json::object();
+                for (const feature_type_time_t& feature_type_time : sliced_plate_info.feature_type_times)
+                    feature_type_times_json[feature_type_time.name] = feature_type_time.time;
+                plate_json["feature_type_times"] = std::move(feature_type_times_json);
+            }
 
             //object info
             if (!sliced_plate_info.objects.empty())
@@ -539,7 +573,6 @@ void record_exit_reson(std::string outputdir, int code, int plate_id, std::strin
             j["sliced_plates"].push_back(std::move(plate_json));
         }
 
- #if defined(__linux__) || defined(__LINUX__)
         for (auto& iter: key_values)
             j[iter.first] = iter.second;
 
@@ -548,7 +581,6 @@ void record_exit_reson(std::string outputdir, int code, int plate_id, std::strin
         c << std::setw(4) << j << std::endl;
         c.close();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" <<__LINE__ << boost::format(", saved config to %1%\n")%result_file;
- #endif
     }
     catch (...) {}
 }
@@ -634,7 +666,7 @@ static int load_key_values_from_json(const std::string &file, std::map<std::stri
 }
 
 static std::set<std::string> gcodes_key_set =  {"filament_end_gcode", "filament_start_gcode", "change_filament_gcode", "layer_change_gcode", "machine_end_gcode", "machine_pause_gcode", "machine_start_gcode",
-            "template_custom_gcode", "printing_by_object_gcode", "before_layer_change_gcode", "time_lapse_gcode"};
+            "template_custom_gcode", "printing_by_object_gcode", "before_layer_change_gcode", "time_lapse_gcode", "wrapping_detection_gcode"};
 
 static void load_default_gcodes_to_config(DynamicPrintConfig& config, Preset::Type type)
 {
@@ -671,6 +703,9 @@ static void load_default_gcodes_to_config(DynamicPrintConfig& config, Preset::Ty
 
         ConfigOptionString* timeplase_gcode_opt = config.option<ConfigOptionString>("time_lapse_gcode", true);
         BOOST_LOG_TRIVIAL(trace) << __FUNCTION__<< ", time_lapse_gcode: "<<timeplase_gcode_opt->value;
+
+        ConfigOptionString *wrapping_detection_gcode_opt = config.option<ConfigOptionString>("wrapping_detection_gcode", true);
+        BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ", wrapping_detection_gcode: " << wrapping_detection_gcode_opt->value;
     }
     else if (type == Preset::TYPE_FILAMENT)
     {
@@ -889,7 +924,13 @@ void merge_or_add_object(assemble_plate_info_t& assemble_plate_info, Model &mode
     }
 }
 
-bool convert_obj_cluster_colors(std::vector<Slic3r::RGBA>& input_colors, std::vector<RGBA>& all_colours, int max_filament_count, std::vector<unsigned char>& output_filament_ids, int& first_filament_id)
+bool convert_obj_cluster_colors(std::vector<Slic3r::RGBA> & input_colors,
+                                std::vector<RGBA> &         all_colours,
+                                int                         max_filament_count,
+                                std::vector<unsigned char> &output_filament_ids,
+                                int &                       first_filament_id,
+                                bool                        first_time_using_makerlab = false,
+                                std::vector<Slic3r::RGBA>   mtl_colors                = {})
 {
     using namespace Slic3r::GUI;
 
@@ -898,8 +939,33 @@ bool convert_obj_cluster_colors(std::vector<Slic3r::RGBA>& input_colors, std::ve
         std::vector<Slic3r::RGBA> cluster_colors;
         std::vector<int>          cluster_labels;
         char                      cluster_number = -1;
-
-        obj_color_deal_algo(input_colors, cluster_colors, cluster_labels, cluster_number, (int)EnforcerBlockerType::ExtruderMax);
+        if (first_time_using_makerlab && mtl_colors.size() < (int) EnforcerBlockerType::ExtruderMax) {
+            first_time_using_makerlab = false;
+            cluster_colors            = mtl_colors;
+            cluster_labels.clear();
+            cluster_labels.reserve(input_colors.size());
+            std::set<int> cluster_number_set;
+            for (int i = 0; i < input_colors.size(); i++) {
+                bool can_find = false;
+                for (int j = 0; j < cluster_colors.size(); j++) {
+                    if (Slic3r::color_is_equal(input_colors[i],cluster_colors[j])) {
+                        cluster_labels.emplace_back(j);
+                        can_find = true;
+                        if (cluster_number_set.find(j) == cluster_number_set.end()) {
+                            cluster_number_set.insert(j);
+                        }
+                        break;
+                    }
+                }
+                if (!can_find) {
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " error,not matched: " << i;
+                    cluster_labels.emplace_back(0);
+                }
+            }
+            cluster_number = cluster_number_set.size();
+        } else {
+            obj_color_deal_algo(input_colors, cluster_colors, cluster_labels, cluster_number, (int) EnforcerBlockerType::ExtruderMax);
+        }
         std::vector<int> cluster_color_maps;
 
         BOOST_LOG_TRIVIAL(info) << boost::format("%1%:%2%, after obj_color_deal_algo, cluster_colors size %3%, all_colours size %4%, max_filament_count=%5%")%__FUNCTION__ %__LINE__%cluster_colors.size() %all_colours.size() %max_filament_count;
@@ -1074,15 +1140,14 @@ static int construct_assemble_list(std::vector<assemble_plate_info_t> &assemble_
                 if (obj_info.vertex_colors.size() > 0) {
                     convert_obj_cluster_colors(obj_info.vertex_colors, all_colours, max_filament_count, output_filament_ids, first_filament_id);
                     if (output_filament_ids.size() > 0) {
-                        unsigned char first_eid = (unsigned char)first_filament_id;
-                        result = Model::obj_import_vertex_color_deal(output_filament_ids, first_eid, & obj_temp_model);
+                        result = Model::obj_import_color_deal(output_filament_ids, std::optional<unsigned char>(first_filament_id), &obj_temp_model, [](int) { return true; });
                     }
                     skip_filament = true;
                 } else if (obj_info.face_colors.size() > 0 && obj_info.has_uv_png == false) { // mtl file
-                    convert_obj_cluster_colors(obj_info.face_colors, all_colours, max_filament_count, output_filament_ids, first_filament_id);
+                    convert_obj_cluster_colors(obj_info.face_colors, all_colours, max_filament_count, output_filament_ids, first_filament_id, obj_info.first_time_using_makerlab,
+                                               obj_info.mtl_colors);
                     if (output_filament_ids.size() > 0) {
-                        unsigned char first_eid = (unsigned char)first_filament_id;
-                        result = Model::obj_import_face_color_deal(output_filament_ids, first_eid, & obj_temp_model);
+                        result = Model::obj_import_color_deal(output_filament_ids, std::optional<unsigned char>(first_filament_id), &obj_temp_model, [](int) { return false; });
                     }
                     skip_filament = true;
                 }
@@ -1264,6 +1329,83 @@ static int construct_assemble_list(std::vector<assemble_plate_info_t> &assemble_
     return ret;
 }
 
+// For estimate_mode: given a source filament preset name (e.g. "Bambu PLA Basic @BBL P1S 0.4 nozzle")
+// and the new machine's BBL tag (e.g. "X2D 0.4 nozzle"), construct the target filament preset name
+// (e.g. "Bambu PLA Basic @BBL X2D 0.4 nozzle") and verify it exists in filament_full_dir.
+// Returns the resolved filament preset name, or empty string if not found.
+// Resolution order:
+//   1. Exact name match: "<base> @BBL <new_machine_bbl_tag>"
+//   2. Scan filament_full_dir for any file starting with "<base> @" whose compatible_printers contains new_printer_system_name
+//   3. Fall back to the machine's default_filament_preset
+static std::string estimate_filament_preset_name(
+    const std::string& src_filament_name,
+    const std::string& new_machine_bbl_tag,
+    const std::string& filament_full_dir,
+    const std::string& new_printer_system_name,
+    const std::string& default_filament_preset)
+{
+    // Extract base filament name by stripping "@BBL ..." or "@base" suffix
+    std::string base_name = src_filament_name;
+    auto at_pos = base_name.find(" @");
+    if (at_pos != std::string::npos)
+        base_name = base_name.substr(0, at_pos);
+
+    BOOST_LOG_TRIVIAL(info) << boost::format(
+            "estimate_filament_preset_name: src_filament_name %1%, base %2%, new_machine_bbl_tag %3%, new_printer_system_name %4%, default_filament_preset %5%") % src_filament_name %base_name %new_machine_bbl_tag %new_printer_system_name %default_filament_preset;
+
+    // Lambda: check whether a filament json file's compatible_printers contains new_printer_system_name
+    auto is_compatible_with_printer = [&](const std::string& file_path) -> bool {
+        boost::nowide::ifstream ifs(file_path);
+        if (!ifs.is_open()) return false;
+        try {
+            nlohmann::json j;
+            ifs >> j;
+            if (j.contains("compatible_printers") && j["compatible_printers"].is_array()) {
+                for (const auto& cp : j["compatible_printers"]) {
+                    if (cp.is_string() && cp.get<std::string>() == new_printer_system_name)
+                        return true;
+                }
+            }
+        } catch (...) {}
+        return false;
+    };
+
+    // 1. Try exact name match: "<base> @BBL <new_machine_bbl_tag>", and verify compatible_printers
+    std::string target_name = base_name + " @BBL " + new_machine_bbl_tag;
+    std::string target_path = filament_full_dir + target_name + ".json";
+    if (boost::filesystem::exists(target_path) && is_compatible_with_printer(target_path))
+        return target_name;
+
+    // 2. Scan filament_full_dir for files starting with "<base> @" and check compatible_printers
+    std::string prefix = base_name + " @";
+    try {
+        for (const auto& entry : boost::filesystem::directory_iterator(filament_full_dir)) {
+            if (!boost::filesystem::is_regular_file(entry)) continue;
+            std::string fname = entry.path().stem().string(); // filename without .json
+            if (fname.size() < prefix.size() || fname.compare(0, prefix.size(), prefix) != 0) continue;
+            if (is_compatible_with_printer(entry.path().string())) {
+                BOOST_LOG_TRIVIAL(info) << boost::format(
+                    "estimate_filament_preset_name: '%1%' compatible with '%2%', using it")
+                    % fname % new_printer_system_name;
+                return fname;
+            }
+        }
+    } catch (const boost::filesystem::filesystem_error& e) {
+        BOOST_LOG_TRIVIAL(warning) << boost::format(
+            "estimate_filament_preset_name: error scanning filament_full_dir: %1%") % e.what();
+    }
+
+    // 3. Fallback: use the machine's default filament preset directly
+    if (!default_filament_preset.empty() &&
+        boost::filesystem::exists(filament_full_dir + default_filament_preset + ".json"))
+        return default_filament_preset;
+
+    BOOST_LOG_TRIVIAL(warning) << boost::format(
+        "estimate_filament_preset_name: no match for '%1%' with machine '%2%', skipping")
+        % base_name % new_printer_system_name;
+    return "";
+}
+
 static void load_downward_settings_list_from_config(std::string config_file, std::string printer_name, std::string printer_model, std::vector<std::string>& downward_settings)
 {
     std::map<std::string, std::string> printer_params;
@@ -1350,32 +1492,35 @@ int CLI::run(int argc, char **argv)
         return CLI_ENVIRONMENT_ERROR;
     }
 
-    /*BOOST_LOG_TRIVIAL(info) << "begin to setup params, argc=" << argc << std::endl;
-    for (int index = 0; index < argc; index++)
-        BOOST_LOG_TRIVIAL(info) << "index=" << index << ", arg is " << argv[index] << std::endl;
-    int debug_argc = 18;
-    char* debug_argv[] = {
-        "F:\work\projects\bambu_debug\bamboo_slicer\build_debug\src\Debug\bambu-studio.exe",
-        "--debug=2",
-        "--uptodate",
-        "--load-settings",
-        "machine_H2D.json",
-        "--load-defaultfila",
-        "--load-filaments",
-        ";filament_pla_basic_H2D.json;filament_pla_basic_H2D.json;filament_pla_basic_H2D.json;;",
-        "--export-3mf=output.3mf",
-        "--filament-colour",
-        "#FF00FFFF;#F4EE2AFF;#FFFFFFFF;#F99963FF;#F99963FF;#FF0000FF",
-        "--nozzle-volume-type",
-        "Standard,Standard",
-        "--filament-map-mode",
-        "Auto For Flush",
-        "--slice=1",
-        "--min-save",
-        "h2d_filament_map_test.3mf"
+#if 0
+     BOOST_LOG_TRIVIAL(info) << "begin to setup params, argc=" << argc << std::endl;
+     for (int index = 0; index < argc; index++)
+         BOOST_LOG_TRIVIAL(info) << "index=" << index << ", arg is " << argv[index] << std::endl;
+     char* debug_argv[] = {
+         "F:\work\projects\bambu_debug\bamboo_slicer\build_debug\src\Debug\bambu-studio.exe",
+         "--debug=3",
+         "--nozzle-volume-type",
+         "Standard,High Flow",
+         "--filament-map-mode",
+         "Nozzle Manual",
+         "--extruder-nozzle-count",
+         "1,6",
+         "--extruder-nozzle-volume-type",
+         "Standard,High Flow,High Flow,High Flow,High Flow,High Flow,High Flow",
+         "--filament-map",
+         "1,1,2,2,2,2,2,2",
+         "--filament-nozzle-map",
+         "0,0,3,4,1,5,2,6",
+         "--filament-volume-map",
+         "0,0,1,1,1,1,1,1",
+         "--slice=1",
+         "F:/cube_h2d.3mf"
     };
-    if (!this->setup(debug_argc, debug_argv))*/
+    int debug_argc = sizeof(debug_argv) / sizeof(debug_argv[0]);
+    if (!this->setup(debug_argc, debug_argv))
+#else
     if (!this->setup(argc, argv))
+#endif
     {
         boost::nowide::cerr << "setup params error" << std::endl;
         return CLI_INVALID_PARAMS;
@@ -1398,11 +1543,11 @@ int CLI::run(int argc, char **argv)
             boost::algorithm::iends_with(boost::filesystem::path(argv[0]).filename().string(), "gcodeviewer");
 #endif // _WIN32*/
 
-    bool translate_old = false, regenerate_thumbnails = false, keep_old_params = false, filament_color_changed = false, downward_check = false;
+    bool translate_old = false, regenerate_thumbnails = false, keep_old_params = false, remove_wrapping_detect = false, filament_color_changed = false, downward_check = false;
     int current_printable_width, current_printable_depth, current_printable_height, shrink_to_new_bed = 0;
     int old_printable_height = 0, old_printable_width = 0, old_printable_depth = 0;
     Pointfs old_printable_area, old_exclude_area;
-    float old_max_radius = 0.f, old_height_to_rod = 0.f, old_height_to_lid = 0.f, old_filament_prime_volume = 0.f;
+    float old_max_radius = 0.f, old_height_to_rod = 0.f, old_height_to_lid = 0.f, old_filament_prime_volume = 0.f, old_distance_to_rod = 0.f;
     std::vector<double> old_max_layer_height, old_min_layer_height;
     std::string outfile_dir              =  m_config.opt_string("outputdir", true);
     const std::vector<std::string>              &load_configs               = m_config.option<ConfigOptionStrings>("load_settings", true)->values;
@@ -1498,16 +1643,17 @@ int CLI::run(int argc, char **argv)
     PlateDataPtrs plate_data_src;
     std::vector<plate_obj_size_info_t> plate_obj_size_infos;
     //int arrange_option;
-    int plate_to_slice = 0, filament_count = 0, duplicate_count = 0, real_duplicate_count = 0, current_extruder_count = 1, new_extruder_count = 1;
-    bool first_file = true, is_bbl_3mf = false, need_arrange = true, has_thumbnails = false, up_config_to_date = false, normative_check = true, duplicate_single_object = false, use_first_fila_as_default = false, minimum_save = false, enable_timelapse = false;
-    bool allow_rotations = true, skip_modified_gcodes = false, avoid_extrusion_cali_region = false, skip_useless_pick = false, allow_newer_file = false, current_is_multi_extruder = false, new_is_multi_extruder = false, allow_mix_temp = false;
+    int plate_to_slice = 0, filament_count = 0, duplicate_count = 0, real_duplicate_count = 0, current_extruder_count = 1, new_extruder_count = 1, current_printer_variant_count = 1, current_print_variant_count = 1, new_printer_variant_count = 1;
+    bool first_file = true, is_bbl_3mf = false, need_arrange = true, has_thumbnails = false, up_config_to_date = false, normative_check = true, duplicate_single_object = false, use_first_fila_as_default = false, minimum_save = false, enable_timelapse = false, has_support = false, estimate_mode = false;
+    bool allow_rotations = true, skip_modified_gcodes = false, avoid_extrusion_cali_region = false, skip_useless_pick = false, allow_newer_file = false, current_is_multi_extruder = false, new_is_multi_extruder = false, allow_mix_temp = false, enable_wrapping_detect = false;
     Semver file_version;
     Slic3r::GUI::Camera::ViewAngleType camera_view = Slic3r::GUI::Camera::ViewAngleType::Iso;
     std::map<size_t, bool> orients_requirement;
     std::vector<Preset*> project_presets;
+    std::vector<NozzleVolumeType> current_nozzle_volume_type, new_nozzle_volume_type;
     std::string new_printer_name, current_printer_name, new_process_name, current_process_name, current_printer_system_name, current_process_system_name, new_process_system_name, new_printer_system_name, printer_model_id, current_printer_model, printer_model, new_default_process_name;
     std::vector<std::string> upward_compatible_printers, new_print_compatible_printers, current_print_compatible_printers, current_different_settings;
-    std::vector<std::string> current_filaments_name, current_filaments_system_name, current_inherits_group, current_extruder_variants;
+    std::vector<std::string> current_filaments_name, current_filaments_system_name, converted_filaments_system_name, current_inherits_group, current_extruder_variants, new_extruder_variants, current_print_extruder_variants, new_printer_extruder_variants;
     DynamicPrintConfig load_process_config, load_machine_config;
     bool new_process_config_is_system = true, new_printer_config_is_system = true;
     std::string pipe_name, makerlab_name, makerlab_version, different_process_setting;
@@ -1566,6 +1712,10 @@ int CLI::run(int argc, char **argv)
     ConfigOptionBool* allow_mix_temp_option = m_config.option<ConfigOptionBool>("allow_mix_temp");
     if (allow_mix_temp_option)
         allow_mix_temp = allow_mix_temp_option->value;
+
+    ConfigOptionBool* estimate_mode_option = m_config.option<ConfigOptionBool>("estimate_mode");
+    if (estimate_mode_option)
+        estimate_mode = estimate_mode_option->value;
 
     ConfigOptionInt* camera_view_option = m_config.option<ConfigOptionInt>("camera_view");
     if (camera_view_option)
@@ -1728,7 +1878,7 @@ int CLI::run(int argc, char **argv)
                         record_exit_reson(outfile_dir, CLI_FILE_VERSION_NOT_SUPPORTED, 0, cli_errors[CLI_FILE_VERSION_NOT_SUPPORTED], sliced_info);
                         flush_and_exit(CLI_FILE_VERSION_NOT_SUPPORTED);
                     }
-                    Semver old_version(1, 5, 9), old_version2(1, 5, 9), old_version3(2, 0, 0);
+                    Semver old_version(1, 5, 9), old_version2(1, 5, 9), old_version3(2, 0, 0), old_version4(2, 2, 0);
                     if ((file_version < old_version) && !config.empty()) {
                         translate_old = true;
                         BOOST_LOG_TRIVIAL(info) << boost::format("old 3mf version %1%, need to translate")%file_version.to_string();
@@ -1737,6 +1887,7 @@ int CLI::run(int argc, char **argv)
                         regenerate_thumbnails = true;
                         BOOST_LOG_TRIVIAL(info) << boost::format("old 3mf version %1%, need to regenerate_thumbnails for all")%file_version.to_string();
                     }
+
                     if ((file_version < old_version3) && !config.empty()) {
                         keep_old_params = true;
                         ConfigOptionFloats *filament_prime_volume_option = config.option<ConfigOptionFloats>("filament_prime_volume");
@@ -1753,6 +1904,11 @@ int CLI::run(int argc, char **argv)
                         BOOST_LOG_TRIVIAL(info) << boost::format("old 3mf version %1%, need to keep old params")%file_version.to_string();
                     }
 
+                    if (file_version < old_version4) {
+                        remove_wrapping_detect = true;
+                        BOOST_LOG_TRIVIAL(info) << boost::format("old 3mf version %1%, need to set enable_wrapping_detection to false")%file_version.to_string();
+                    }
+
                     if (normative_check) {
                         ConfigOptionStrings* postprocess_scripts = config.option<ConfigOptionStrings>("post_process");
                         if (postprocess_scripts) {
@@ -1762,6 +1918,13 @@ int CLI::run(int argc, char **argv)
                                 record_exit_reson(outfile_dir, CLI_POSTPROCESS_NOT_SUPPORTED, 0, cli_errors[CLI_POSTPROCESS_NOT_SUPPORTED], sliced_info);
                                 flush_and_exit(CLI_POSTPROCESS_NOT_SUPPORTED);
                             }
+                        }
+
+                        ConfigOptionBools* filament_is_mixed = config.option<ConfigOptionBools>("filament_is_mixed");
+                        if (filament_is_mixed && has_any_mixed_filament(filament_is_mixed->values)) {
+                            BOOST_LOG_TRIVIAL(error) << "normative_check: mixed filament is not supported";
+                            record_exit_reson(outfile_dir, CLI_3MF_FEATURE_NOT_SUPPORTED, 0, cli_errors[CLI_3MF_FEATURE_NOT_SUPPORTED], sliced_info);
+                            flush_and_exit(CLI_3MF_FEATURE_NOT_SUPPORTED);
                         }
                     }
 
@@ -1776,18 +1939,29 @@ int CLI::run(int argc, char **argv)
                     current_printer_model = config.option<ConfigOptionString>("printer_model", true)->value;
                     current_filaments_name = config.option<ConfigOptionStrings>("filament_settings_id")->values;
                     current_extruder_count = config.option<ConfigOptionFloatsNullable>("nozzle_diameter")->values.size();
+                    current_printer_variant_count = config.option<ConfigOptionStrings>("printer_extruder_variant", true)->values.size();
+                    current_print_variant_count = config.option<ConfigOptionStrings>("print_extruder_variant", true)->values.size();
                     current_is_multi_extruder = current_extruder_count > 1;
-                    if (current_is_multi_extruder) {
+                    //if (current_is_multi_extruder || (current_printer_variant_count > 1)) {
                         auto opt_extruder_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(config.option("extruder_type"));
                         auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(config.option("nozzle_volume_type"));
+                        if (opt_nozzle_volume_type) {
+                            int nozzle_volume_type_size = opt_nozzle_volume_type->values.size();
+                            current_nozzle_volume_type.resize(nozzle_volume_type_size, nvtStandard);
+                            for (int i = 0; i < nozzle_volume_type_size; i++)
+                            {
+                                current_nozzle_volume_type[i] = (NozzleVolumeType)(opt_nozzle_volume_type->values[i]);
+                            }
+                        }
+
                         current_extruder_variants.resize(current_extruder_count, "");
                         for (int e_index = 0; e_index < current_extruder_count; e_index++)
                         {
-                            ExtruderType extruder_type = (ExtruderType)(opt_extruder_type->get_at(e_index));
-                            NozzleVolumeType nozzle_volume_type = (NozzleVolumeType)(opt_nozzle_volume_type->get_at(e_index));
+                            ExtruderType extruder_type = opt_extruder_type ? (ExtruderType)(opt_extruder_type->get_at(e_index)):etDirectDrive;
+                            NozzleVolumeType nozzle_volume_type = opt_nozzle_volume_type?(NozzleVolumeType)(opt_nozzle_volume_type->get_at(e_index)) : nvtStandard;
                             current_extruder_variants[e_index] = get_extruder_variant_string(extruder_type, nozzle_volume_type);
                         }
-                    }
+                    //}
 
                     BOOST_LOG_TRIVIAL(info) << boost::format("current_printer_name %1%, current_process_name %2%")%current_printer_name %current_process_name;
                     ConfigOptionStrings* option_strings = config.option<ConfigOptionStrings>("inherits_group");
@@ -1829,6 +2003,11 @@ int CLI::run(int argc, char **argv)
                         BOOST_LOG_TRIVIAL(info) << boost::format("no inherits_group: use system name the same as current name");
                     }
                     filament_count = current_filaments_name.size();
+                    converted_filaments_system_name = current_filaments_system_name;
+                    for (int f_index = 0; f_index < filament_count; f_index++) {
+                        convert_filament_preset_name(current_printer_system_name, converted_filaments_system_name[f_index]);
+                        used_filament_set.insert(f_index+1);
+                    }
                     upward_compatible_printers = config.option<ConfigOptionStrings>("upward_compatible_machine", true)->values;
                     current_print_compatible_printers  = config.option<ConfigOptionStrings>("print_compatible_printers", true)->values;
                     current_different_settings = config.option<ConfigOptionStrings>("different_settings_to_system", true)->values;
@@ -1848,12 +2027,14 @@ int CLI::run(int argc, char **argv)
                         old_height_to_lid = config.opt_float("extruder_clearance_height_to_lid");
                     if (config.option<ConfigOptionFloat>("extruder_clearance_max_radius"))
                         old_max_radius = config.opt_float("extruder_clearance_max_radius");
+                    if (config.option<ConfigOptionFloat>("extruder_clearance_dist_to_rod"))
+                        old_distance_to_rod = config.opt_float("extruder_clearance_dist_to_rod");
                     if (config.option<ConfigOptionFloatsNullable>("max_layer_height"))
                         old_max_layer_height = config.option<ConfigOptionFloatsNullable>("max_layer_height")->values;
                     if (config.option<ConfigOptionFloatsNullable>("min_layer_height"))
                         old_min_layer_height = config.option<ConfigOptionFloatsNullable>("min_layer_height")->values;
                     BOOST_LOG_TRIVIAL(info) << boost::format("old printable size from 3mf: {%1%, %2%, %3%}")%old_printable_width %old_printable_depth %old_printable_height;
-                    BOOST_LOG_TRIVIAL(info) << boost::format("old extruder_clearance_height_to_rod %1%, extruder_clearance_height_to_lid %2%, extruder_clearance_max_radius %3%}")%old_height_to_rod %old_height_to_lid %old_max_radius;
+                    BOOST_LOG_TRIVIAL(info) << boost::format("old extruder_clearance_height_to_rod %1%, extruder_clearance_height_to_lid %2%, extruder_clearance_max_radius %3% extruder_clearance_dist_to_rod %4%}")%old_height_to_rod %old_height_to_lid %old_max_radius %old_distance_to_rod;
                 }
                 else
                 {
@@ -1976,6 +2157,21 @@ int CLI::run(int argc, char **argv)
     {
         BOOST_LOG_TRIVIAL(warning) << boost::format("%1%: not support to slice plate %2%, reset to 0")%__LINE__ %plate_to_slice;
         plate_to_slice = 0;
+    }
+    if (is_bbl_3mf) {
+        //support params process
+        ConfigOptionBool *enable_support_option = m_print_config.option<ConfigOptionBool>("enable_support", true);
+        //traverse each object one by one
+        size_t num_objects = m_models[0].objects.size();
+        for (int i = 0; i < num_objects; ++i) {
+            ModelObject* object = m_models[0].objects[i];
+            DynamicPrintConfig object_config = object->config.get();
+            ConfigOptionBool *obj_enable_support_option = object_config.option<ConfigOptionBool>("enable_support");
+            if (enable_support_option->value || (obj_enable_support_option && obj_enable_support_option->value)) {
+                has_support = true;
+                break;
+            }
+        }
     }
 
     //load custom gcode file
@@ -2173,6 +2369,44 @@ int CLI::run(int argc, char **argv)
         }
     }
 
+    // estimate_mode: auto-fill load_filaments with resolved paths from filament_full/ for the new machine
+    if (estimate_mode && load_filaments.empty()) {
+        // Derive the new machine's BBL tag and default preset from its default_filament_profile
+        // e.g. "Bambu PLA Basic @BBL X2D 0.4 nozzle" -> tag is "X2D 0.4 nozzle"
+        std::string new_machine_bbl_tag;
+        std::string default_filament_preset;
+        auto default_fp_opt = load_machine_config.option<ConfigOptionStrings>("default_filament_profile");
+        if (default_fp_opt && !default_fp_opt->values.empty()) {
+            default_filament_preset = default_fp_opt->values[0];
+            auto tag_pos = default_filament_preset.find(" @BBL ");
+            if (tag_pos != std::string::npos)
+                new_machine_bbl_tag = default_filament_preset.substr(tag_pos + 6); // skip " @BBL "
+        }
+        if (new_machine_bbl_tag.empty()) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" %1%: estimate_mode: cannot determine BBL machine tag from default_filament_profile") % __LINE__;
+            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+            flush_and_exit(CLI_INVALID_PARAMS);
+        }
+
+        std::string filament_full_dir = resources_dir() + "/profiles/BBL/filament_full/";
+        auto& filaments_opt = m_config.option<ConfigOptionStrings>("load_filaments", true)->values;
+        for (int index = 0; index < (int)converted_filaments_system_name.size(); index++) {
+            std::string preset_name = estimate_filament_preset_name(
+                converted_filaments_system_name[index], new_machine_bbl_tag, filament_full_dir, new_printer_system_name, default_filament_preset);
+            if (preset_name.empty()) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":%1%, estimate_mode: no filament preset found for slot %2% (%3%), skipping")
+                    % __LINE__ % index % converted_filaments_system_name[index];
+                filaments_opt.push_back(""); // keep slot count aligned
+            } else {
+                filaments_opt.push_back(filament_full_dir + preset_name + ".json");
+                BOOST_LOG_TRIVIAL(info) << boost::format("estimate_mode: slot %1% -> %2%") % index % preset_name;
+            }
+        }
+        // ensure empty slots are filled with the first valid filament preset,
+        // so load_filaments_config/index stay aligned with slot indices
+        use_first_fila_as_default = true;
+    }
+
     //load filaments files
     int load_filament_count = load_filaments.size();
     std::vector<int> load_filaments_index;
@@ -2253,6 +2487,27 @@ int CLI::run(int argc, char **argv)
             std::string inherits;
             if ((config_from == "User")||(config_from == "user")) {
                 inherits = config.option<ConfigOptionString>("inherits", true)->value;
+                if (!inherits.empty()) {
+                    //process the default values for old configs
+                    std::string parent_filament_path = resources_dir() + "/profiles/BBL/filament_full/"+inherits+".json";
+                    if (boost::filesystem::exists(parent_filament_path)) {
+                        DynamicPrintConfig  parent_config;
+                        std::string config_type, config_name, filament_id, config_from;
+                        int ret = load_config_file(parent_filament_path, parent_config, config_type, config_name, filament_id, config_from);
+                        if (!ret && (config_type == "filament")) {
+                            for (auto& opt_key: filament_options_with_variant)
+                            {
+                                ConfigOption *opt = config.option(opt_key);
+                                ConfigOption *parent_opt = parent_config.option(opt_key);
+                                ConfigOptionVectorBase* opt_vec = static_cast<ConfigOptionVectorBase*>(opt);
+                                const ConfigOptionVectorBase* opt_vec_parent = static_cast<const ConfigOptionVectorBase*>(parent_opt);
+                                //set with default
+                                if (opt && parent_opt)
+                                    opt_vec->set_with_default(opt_vec_parent);
+                            }
+                        }
+                    }
+                }
             }
             load_filaments_inherit.push_back(inherits);
             load_filaments_id.push_back(filament_id);
@@ -2524,7 +2779,7 @@ int CLI::run(int argc, char **argv)
                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
                     }
 
-                    if (config_name != current_filaments_system_name[index]) {
+                    if ((config_name != current_filaments_system_name[index]) && (config_name != converted_filaments_system_name[index])) {
                         BOOST_LOG_TRIVIAL(error) << boost::format("wrong filament config file %1% loaded, current filament config name %2%, index %3%")%config_name %current_filaments_system_name[index] %index;
                         record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
                         flush_and_exit(CLI_CONFIG_FILE_ERROR);
@@ -2541,9 +2796,9 @@ int CLI::run(int argc, char **argv)
             else
             {
                 current_index = 0;
-                for (int index = 0; index < current_filaments_system_name.size(); index++)
+                for (int index = 0; index < converted_filaments_system_name.size(); index++)
                 {
-                    std::string system_filament_path = resources_dir() + "/profiles/BBL/filament_full/"+current_filaments_system_name[index]+".json";
+                    std::string system_filament_path = resources_dir() + "/profiles/BBL/filament_full/"+converted_filaments_system_name[index]+".json";
                     current_index++;
                     if (! boost::filesystem::exists(system_filament_path)) {
                         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__<< boost::format(":%1%, can not find system preset file: %2% ")%__LINE__ %system_filament_path;
@@ -2717,6 +2972,13 @@ int CLI::run(int argc, char **argv)
         record_exit_reson(outfile_dir, CLI_PROCESS_NOT_COMPATIBLE, 0, cli_errors[CLI_PROCESS_NOT_COMPATIBLE], sliced_info);
         flush_and_exit(CLI_PROCESS_NOT_COMPATIBLE);
     }
+
+    if (estimate_mode && (new_printer_name.empty() || current_printer_name.empty() || (new_printer_name == current_printer_name))) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" %1%: estimate_mode requires a machine switch via --load_settings") % __LINE__;
+        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+        flush_and_exit(CLI_INVALID_PARAMS);
+    }
+
     sliced_info.upward_machines = upward_compatible_printers;
 
     //create project embedded preset if needed
@@ -2767,8 +3029,51 @@ int CLI::run(int argc, char **argv)
         project_presets.push_back(new_preset);
     }
 
+    //compute extruder variant index
+    auto compute_variant_index = [](DynamicPrintConfig& full_config, const DynamicPrintConfig& new_config, std::string id_name, std::string variant_name, std::vector<int>& new_index, bool& count_changed) {
+        auto curr_variant_opt = dynamic_cast<const ConfigOptionStrings*>(full_config.option(variant_name));
+        auto new_variant_opt = dynamic_cast<const ConfigOptionStrings*>(new_config.option(variant_name));
+        auto curr_id_opt = dynamic_cast<const ConfigOptionInts*>(full_config.option(id_name));
+        auto new_id_opt = dynamic_cast<const ConfigOptionInts*>(new_config.option(id_name));
+        if (!new_variant_opt || !new_id_opt) {
+            BOOST_LOG_TRIVIAL(error) << boost::format("%1%:%2%, can not get %3% or %4% from new config")%__FUNCTION__ %__LINE__ % variant_name %id_name;
+            count_changed = false;
+            return;
+        }
+        int new_variant_count = new_variant_opt->size(), curr_variant_count = 0;
+        new_index.clear();
+        new_index.resize(new_variant_count, -1);
+        if (curr_variant_opt && curr_id_opt) {
+            if (curr_variant_opt->size() != curr_id_opt->size()) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%:%2%, %3%'s size %4% not equal to %5%'s size %6%")%__FUNCTION__ %__LINE__ % variant_name %curr_variant_opt->size() %id_name %curr_id_opt->size();
+                count_changed = false;
+                return;
+            }
+            curr_variant_count = curr_variant_opt->size();
+            count_changed = (curr_variant_count != new_variant_count);
+        }
+        else
+            count_changed = (new_variant_count != 1);
+
+
+        for (int i = 0; i < new_variant_count; i++)
+        {
+            if (curr_variant_count > 0) {
+                for (int j = 0; j < curr_variant_count; j++)
+                {
+                    if ((curr_variant_opt->values[j] == new_variant_opt->values[i]) && (curr_id_opt->values[j] == new_id_opt->values[i])) {
+                        new_index[i] = j;
+                        break;
+                    }
+                }
+            }
+            else if ((new_variant_opt->values[i] == "Direct Drive Standard") && (new_id_opt->values[i] == 1))
+                new_index[i] = 0;
+        }
+    };
+
     //update seperate configs into full config
-    auto update_full_config = [](DynamicPrintConfig& full_config, const DynamicPrintConfig& config, std::set<std::string>& diff_key_sets, bool update_all = false, bool skip_gcodes = false) {
+    auto update_full_config = [](DynamicPrintConfig& full_config, const DynamicPrintConfig& config, std::set<std::string>& diff_key_sets, bool variant_count_changed, std::set<std::string>& key_set_1, std::set<std::string>& key_set_2, std::vector<int> variant_index, bool update_all = false, bool skip_gcodes = false) {
         const t_config_option_keys& config_keys = config.keys();
         BOOST_LOG_TRIVIAL(info) << boost::format("update_full_config: config keys count %1%")%config_keys.size();
         for (const t_config_option_key &opt_key : config_keys) {
@@ -2783,7 +3088,32 @@ int CLI::run(int argc, char **argv)
                     else {
                         //uptodate, diff keys, continue
                         BOOST_LOG_TRIVIAL(info) << boost::format("%1%, keep key %2%")%__LINE__ %opt_key;
-                        continue;
+                        if (variant_count_changed) {
+                            //
+                            int stride = 0;
+                            if (key_set_1.count(opt_key) > 0)
+                            {
+                                stride = 1;
+                            }
+                            else if (key_set_2.count(opt_key) > 0)
+                            {
+                                stride = 2;
+                            }
+
+                            if (stride > 0) {
+                                const ConfigOption *source_opt = config.option(opt_key);
+                                ConfigOption *dest_opt = full_config.option(opt_key, true);
+                                const ConfigOptionVectorBase* opt_vec_src = static_cast<const ConfigOptionVectorBase*>(source_opt);
+                                ConfigOptionVectorBase* opt_vec_dest = static_cast<ConfigOptionVectorBase*>(dest_opt);
+
+                                opt_vec_dest->set_with_restore(opt_vec_src, variant_index, stride);
+                                continue;
+                            }
+                            else
+                                continue;
+                        }
+                        else
+                            continue;
                     }
                 }
             }
@@ -2816,6 +3146,9 @@ int CLI::run(int argc, char **argv)
     if (!is_bbl_3mf && !different_process_setting.empty()) {
         different_settings[0] = different_process_setting;
     }
+
+    std::vector<int> new_variant_index;
+    bool variant_count_changed = false;
     //set the machine settings into print config
     if (!new_printer_name.empty() || up_config_to_date) {
         std::vector<std::string> different_keys;
@@ -2844,7 +3177,8 @@ int CLI::run(int argc, char **argv)
         load_default_gcodes_to_config(load_machine_config, Preset::TYPE_PRINTER);
         if (new_printer_name.empty()) {
             int diff_keys_size = different_keys_set.size();
-            ret = update_full_config(m_print_config, load_machine_config, different_keys_set, false, skip_modified_gcodes);
+            compute_variant_index(m_print_config, load_machine_config, "printer_extruder_id", "printer_extruder_variant", new_variant_index, variant_count_changed);
+            ret = update_full_config(m_print_config, load_machine_config, different_keys_set, variant_count_changed, printer_options_with_variant_1, printer_options_with_variant_2, new_variant_index, false, skip_modified_gcodes);
             if (diff_keys_size != different_keys_set.size()) {
                 //changed
                 BOOST_LOG_TRIVIAL(info) << boost::format("new different key size %1%")%different_keys_set.size();
@@ -2857,7 +3191,7 @@ int CLI::run(int argc, char **argv)
             BOOST_LOG_TRIVIAL(info) << boost::format("no new printer, only update the different key, new different_settings: %1%")%different_settings[filament_count+1];
         }
         else {
-            ret = update_full_config(m_print_config, load_machine_config, different_keys_set, true);
+            ret = update_full_config(m_print_config, load_machine_config, different_keys_set, variant_count_changed, printer_options_with_variant_1, printer_options_with_variant_2, new_variant_index, true);
             BOOST_LOG_TRIVIAL(info) << boost::format("load a new printer, update all the keys, different_settings: %1%")%different_settings[filament_count+1];
             if (new_printer_name != current_printer_name)
             {
@@ -2937,10 +3271,6 @@ int CLI::run(int argc, char **argv)
             flush_and_exit(ret);
         }
     }
-    if (m_print_config.option<ConfigOptionFloatsNullable>("nozzle_diameter")) {
-        new_extruder_count = m_print_config.option<ConfigOptionFloatsNullable>("nozzle_diameter")->values.size();
-        new_is_multi_extruder = new_extruder_count > 1;
-    }
 
     //set the process settings into print config
     std::vector<std::string>& print_compatible_printers = m_print_config.option<ConfigOptionStrings>("print_compatible_printers", true)->values;
@@ -2985,7 +3315,8 @@ int CLI::run(int argc, char **argv)
         load_default_gcodes_to_config(load_process_config, Preset::TYPE_PRINT);
         if (new_process_name.empty()) {
             int diff_keys_size = different_keys_set.size();
-            ret = update_full_config(m_print_config, load_process_config, different_keys_set, false, skip_modified_gcodes);
+            compute_variant_index(m_print_config, load_process_config, "print_extruder_id", "print_extruder_variant", new_variant_index, variant_count_changed);
+            ret = update_full_config(m_print_config, load_process_config, different_keys_set, variant_count_changed, print_options_with_variant, empty_options, new_variant_index, false, skip_modified_gcodes);
             if (diff_keys_size != different_keys_set.size()) {
                 //changed
                 BOOST_LOG_TRIVIAL(info) << boost::format("new different key size %1%")%different_keys_set.size();
@@ -2998,15 +3329,68 @@ int CLI::run(int argc, char **argv)
             BOOST_LOG_TRIVIAL(info) << boost::format("no new process, only update the different key, new different_settings: %1%")%different_settings[0];
         }
         else {
-            ret = update_full_config(m_print_config, load_process_config, different_keys_set, true);
+            ret = update_full_config(m_print_config, load_process_config, different_keys_set, variant_count_changed, print_options_with_variant, empty_options, new_variant_index, true);
             BOOST_LOG_TRIVIAL(info) << boost::format("load a new process, update all the keys, different_settings: %1%")%different_settings[0];
         }
+        current_print_variant_count = m_print_config.option<ConfigOptionStrings>("print_extruder_variant", true)->values.size();
 
         if (ret) {
             record_exit_reson(outfile_dir, ret, 0, cli_errors[ret], sliced_info);
             flush_and_exit(ret);
         }
     }
+
+    sync_nozzle_volume_type_to_extruder_count(m_print_config, m_extra_config.has("nozzle_volume_type"));
+
+    //get nozzle_volume_type
+    bool different_extruder = m_print_config.support_different_extruders(new_extruder_count);
+    //new_extruder_count = m_print_config.option<ConfigOptionFloatsNullable>("nozzle_diameter")->values.size();
+    new_is_multi_extruder = new_extruder_count > 1;
+    new_printer_extruder_variants = m_print_config.option<ConfigOptionStrings>("printer_extruder_variant", true)->values;
+    new_printer_variant_count = new_printer_extruder_variants.size();
+    auto extruder_max_nozzle_count = m_print_config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count", true)->values;
+    bool support_multi_nozzle = std::any_of(extruder_max_nozzle_count.begin(),extruder_max_nozzle_count.end(),[](int val){return val>1;});
+
+    if(m_extra_config.has("nozzle_volume_type")) {
+        auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(m_extra_config.option("nozzle_volume_type"));
+        if (opt_nozzle_volume_type) {
+            int nozzle_volume_type_size = opt_nozzle_volume_type->values.size();
+            new_nozzle_volume_type.resize(nozzle_volume_type_size, nvtStandard);
+            for (int i = 0; i < nozzle_volume_type_size; i++)
+            {
+                new_nozzle_volume_type[i] = (NozzleVolumeType) (opt_nozzle_volume_type->values[i]);
+            }
+        }
+    }
+    else {
+        auto opt_print_nvt = dynamic_cast<const ConfigOptionEnumsGeneric *>(m_print_config.option("nozzle_volume_type"));
+        if (opt_print_nvt && opt_print_nvt->values.size() >= static_cast<size_t>(new_extruder_count)) {
+            new_nozzle_volume_type.resize(new_extruder_count);
+            for (int i = 0; i < new_extruder_count; i++)
+                new_nozzle_volume_type[i] = (NozzleVolumeType)opt_print_nvt->values[i];
+        } else {
+            if (!machine_switch && !current_nozzle_volume_type.empty())
+                new_nozzle_volume_type = current_nozzle_volume_type;
+            new_nozzle_volume_type.resize(new_extruder_count, nvtStandard);
+            if ((new_extruder_count > 1) || different_extruder) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: nozzle_volume_type not found, when different_extruder or multiple extruder, new_printer_name %2%, extruder_count %3%")%__LINE__ %new_printer_name %new_extruder_count;
+            }
+            else
+                BOOST_LOG_TRIVIAL(info) << boost::format("%1%: nozzle_volume_type not found, use standard by default, new_printer_name %2% extruder_count %3%")%__LINE__ %new_printer_name %new_extruder_count;
+        }
+    }
+    new_extruder_variants.resize(new_extruder_count, "");
+    const ConfigOptionEnumsGeneric *opt_extruder_type = dynamic_cast<const ConfigOptionEnumsGeneric *>(m_print_config.option("extruder_type"));
+    for (int e_index = 0; e_index < new_extruder_count; e_index++) {
+        ExtruderType extruder_type     = opt_extruder_type ? (ExtruderType) (opt_extruder_type->get_at(e_index)) : etDirectDrive;
+        new_extruder_variants[e_index] = get_extruder_variant_string(extruder_type, new_nozzle_volume_type[e_index]);
+    }
+
+    if (current_nozzle_volume_type.empty())
+    {
+        current_nozzle_volume_type.resize(current_extruder_count, nvtStandard);
+    }
+    current_print_extruder_variants = m_print_config.option<ConfigOptionStrings>("print_extruder_variant", true)->values;
 
     if (machine_switch) {
         print_compatible_printers.push_back(new_printer_system_name);
@@ -3029,7 +3413,7 @@ int CLI::run(int argc, char **argv)
         }
 
         //add multi-extruder related logic
-        if (new_process_name.empty() && (current_is_multi_extruder != new_is_multi_extruder)) {
+        if (new_process_name.empty() && ((current_extruder_count != new_extruder_count) || (current_print_variant_count != new_printer_variant_count))) {
             if (new_default_process_name.empty()) {
                 BOOST_LOG_TRIVIAL(error) << boost::format("machine_switch: default process configis null, should not happen, new_printer_name %1%")%new_printer_name;
                 record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
@@ -3050,15 +3434,17 @@ int CLI::run(int argc, char **argv)
                     record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
                     flush_and_exit(CLI_CONFIG_FILE_ERROR);
                 }
-                BOOST_LOG_TRIVIAL(info) << boost::format("machine_switch: loaded default process config %1%, from %2%")%config_name %file_path ;
+                BOOST_LOG_TRIVIAL(info) << boost::format("%1%, machine_switch: loaded default process config %2%, from %3%")%__LINE__ %config_name %file_path ;
+                BOOST_LOG_TRIVIAL(info) << boost::format("%1%, current_is_multi_extruder: %2%, new_is_multi_extruder: %3%, current_print_variant_count: %4%, new_printer_variant_count: %5%")
+                    %__LINE__ %current_is_multi_extruder %new_is_multi_extruder %current_print_variant_count %new_printer_variant_count;
 
-                if (!current_is_multi_extruder && new_is_multi_extruder) {
+                if (!current_is_multi_extruder && new_is_multi_extruder && (current_print_variant_count == 1)) {
                     //single -> multiple
                     ret = m_print_config.update_values_from_single_to_multi(config, print_options_with_variant, "print_extruder_id", "print_extruder_variant");
                 }
-                else if (current_is_multi_extruder && !new_is_multi_extruder) {
+                else {
                     //multiple -> single
-                    ret = m_print_config.update_values_from_multi_to_single(config, print_options_with_variant, "print_extruder_id", "print_extruder_variant", current_extruder_variants);
+                    ret = m_print_config.update_values_from_multi_to_multi(config, print_options_with_variant, "print_extruder_id", "print_extruder_variant", new_extruder_variants);
                 }
 
                 if (ret) {
@@ -3073,26 +3459,34 @@ int CLI::run(int argc, char **argv)
     //set the filament settings into print config
     if ((load_filament_count > 0) || (up_config_to_date))
     {
-        std::vector<int> filament_variant_count(filament_count, 1);
-        std::vector<int> old_start_index(filament_count, 0);
-        std::vector<int> old_variant_count(filament_count, 1);
-        if (current_is_multi_extruder) {
-            std::vector<int>& old_self_indice = m_print_config.option<ConfigOptionInts>("filament_self_index", true)->values;
-            int old_self_indice_size = old_self_indice.size();
-            int k = -1, current_filament = 0;
-            for (size_t i = 0; i < old_self_indice_size; i++) {
-                if (old_self_indice[i] > current_filament) {
-                    current_filament = old_self_indice[i];
-                    old_start_index[++k] = i;
-                    old_variant_count[k] = 1;
-                }
-                else {
-                    old_variant_count[k] = old_variant_count[k] + 1;
-                }
-            }
-            if (load_filament_count == 0)
-                filament_variant_count = old_variant_count;
+        //std::vector<int> filament_variant_count(filament_count, 1);
+        std::vector<int> old_start_indice(filament_count, 0);
+        std::vector<int> old_variant_counts(filament_count, 1), new_variant_counts;
+
+        ConfigOptionInts* filament_self_index_opt = m_print_config.option<ConfigOptionInts>("filament_self_index");
+        if (!filament_self_index_opt) {
+            filament_self_index_opt = m_print_config.option<ConfigOptionInts>("filament_self_index", true);
+            std::vector<int>& filament_self_indice = filament_self_index_opt->values;
+            filament_self_indice.resize(filament_count);
+            for (int index = 0; index < filament_count; index++)
+                filament_self_indice[index] = index + 1;
         }
+
+        std::vector<int> old_self_indice= filament_self_index_opt->values;
+        int old_self_indice_size = old_self_indice.size();
+        int k = -1, current_filament = 0;
+        for (size_t i = 0; i < old_self_indice_size; i++) {
+            if (old_self_indice[i] > current_filament) {
+                current_filament = old_self_indice[i];
+                old_start_indice[++k] = i;
+                old_variant_counts[k] = 1;
+            }
+            else {
+                old_variant_counts[k] = old_variant_counts[k] + 1;
+            }
+        }
+        new_variant_counts = old_variant_counts;
+        //filament_variant_count = old_variant_counts;
         for (int index = 0; index < load_filaments_config.size(); index++) {
             DynamicPrintConfig&  config = load_filaments_config[index];
             int filament_index = load_filaments_index[index];
@@ -3140,6 +3534,30 @@ int CLI::run(int argc, char **argv)
                 opt_filament_ids->resize(filament_count, filament_id_setting);
             opt_filament_ids->set_at(filament_id_setting,  filament_index-1, 0);
 
+            //compute the variant index logic
+            ConfigOptionStrings *curr_variant_opt = m_print_config.option<ConfigOptionStrings>("filament_extruder_variant");
+            if (!curr_variant_opt) {
+                curr_variant_opt = m_print_config.option<ConfigOptionStrings>("filament_extruder_variant", true);
+                std::vector<string>& filament_variants = curr_variant_opt->values;
+                filament_variants.resize(filament_count, get_extruder_variant_string(etDirectDrive, nvtStandard));
+            }
+            const ConfigOptionStrings *new_variant_opt = dynamic_cast<const ConfigOptionStrings*>(config.option("filament_extruder_variant", true));
+
+            std::vector<int> new_variant_indice;
+            int new_variant_count = new_variant_opt->size(), old_variant_count = old_variant_counts[filament_index - 1];
+            new_variant_indice.resize(new_variant_count, -1);
+
+            for (int i = 0; i < new_variant_count; i++)
+            {
+                for (int j = old_start_indice[filament_index - 1]; j < old_start_indice[filament_index - 1] + old_variant_count; j++)
+                {
+                    if (curr_variant_opt->values[j] == new_variant_opt->values[i]) {
+                        new_variant_indice[i] = j;
+                        break;
+                    }
+                }
+            }
+
             //parse the filament value to index th
             //loop through options and apply them
             std::set<std::string> different_keys_set(different_keys.begin(), different_keys.end());
@@ -3147,6 +3565,17 @@ int CLI::run(int argc, char **argv)
             BOOST_LOG_TRIVIAL(info) << boost::format("update filament %1%'s config to newest, different size %2%, name %3%, different_settings %4%")
                 %filament_index%different_keys_set.size()%load_filaments_name[index] % different_settings[filament_index];
             for (const t_config_option_key &opt_key : config.keys()) {
+                // Create a new option with default value for the key.
+                // If the key is not in the parameter definition, or this ConfigBase is a static type and it does not support the parameter,
+                // an exception is thrown if not ignore_nonexistent.
+                const ConfigOption *source_opt = config.option(opt_key);
+                if (source_opt == nullptr) {
+                    // The key was not found in the source config, therefore it will not be initialized!
+                    BOOST_LOG_TRIVIAL(error) << boost::format("can not find %1% from filament %2%: %3%")%opt_key%filament_index%load_filaments_name[index];
+                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
+                    flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                }
+
                 if ((load_filament_count == 0) && !different_keys_set.empty())
                 {
                     std::set<std::string>::iterator iter = different_keys_set.find(opt_key);
@@ -3159,21 +3588,27 @@ int CLI::run(int argc, char **argv)
                         else {
                             //uptodate, diff keys, continue
                             BOOST_LOG_TRIVIAL(info) << boost::format("%1%, keep key %2%")%__LINE__ %opt_key;
+                            if (filament_options_with_variant.find(opt_key) != filament_options_with_variant.end())
+                            {
+                                ConfigOption *opt = m_print_config.option(opt_key);
+                                if (opt == nullptr) {
+                                    // opt_key does not exist in this ConfigBase and it cannot be created, because it is not defined by this->def().
+                                    // This is only possible if other is of DynamicConfig type.
+                                    BOOST_LOG_TRIVIAL(error) << boost::format("can not find option %1% from config, but can find it in different settings")%opt_key;
+                                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
+                                    flush_and_exit(CLI_CONFIG_FILE_ERROR);
+                                }
+                                ConfigOptionVectorBase* opt_vec_dst = static_cast<ConfigOptionVectorBase*>(opt);
+                                const ConfigOptionVectorBase* opt_vec_src = static_cast<const ConfigOptionVectorBase*>(source_opt);
+                                //set with index
+                                opt_vec_dst->set_with_restore_2(opt_key, opt_vec_src, new_variant_indice, old_start_indice[filament_index - 1], old_variant_count);
+                            }
+
                             continue;
                         }
                     }
                 }
-                // Create a new option with default value for the key.
-                // If the key is not in the parameter definition, or this ConfigBase is a static type and it does not support the parameter,
-                // an exception is thrown if not ignore_nonexistent.
 
-                const ConfigOption *source_opt = config.option(opt_key);
-                if (source_opt == nullptr) {
-                    // The key was not found in the source config, therefore it will not be initialized!
-                    BOOST_LOG_TRIVIAL(error) << boost::format("can not find %1% from filament %2%: %3%")%opt_key%filament_index%load_filaments_name[index];
-                    record_exit_reson(outfile_dir, CLI_CONFIG_FILE_ERROR, 0, cli_errors[CLI_CONFIG_FILE_ERROR], sliced_info);
-                    flush_and_exit(CLI_CONFIG_FILE_ERROR);
-                }
                 if (source_opt->is_scalar()) {
                     if (opt_key == "compatible_printers_condition") {
                         ConfigOption *opt = m_print_config.option("compatible_machine_expression_group", true);
@@ -3209,30 +3644,26 @@ int CLI::run(int argc, char **argv)
                     }
                     ConfigOptionVectorBase* opt_vec_dst = static_cast<ConfigOptionVectorBase*>(opt);
                     const ConfigOptionVectorBase* opt_vec_src = static_cast<const ConfigOptionVectorBase*>(source_opt);
-                    if (new_is_multi_extruder && (filament_options_with_variant.find(opt_key) != filament_options_with_variant.end())) {
-                        if (load_filament_count > 0) {
-                            if (filament_index == 1)
-                                opt_vec_dst->set(opt_vec_src);
-                            else
-                                opt_vec_dst->append(opt_vec_src);
+                    if (filament_options_with_variant.find(opt_key) != filament_options_with_variant.end()) {
+                        std::vector<int> temp_variant_indice;
+                        temp_variant_indice.resize(new_variant_count, -1);
+                        opt_vec_dst->set_with_restore_2(opt_key, opt_vec_src, temp_variant_indice, old_start_indice[filament_index - 1], old_variant_count, true);
 
-                            if (opt_key == "filament_extruder_variant")
-                                filament_variant_count[filament_index - 1] = opt_vec_src->size();
-                        }
-                        else {
-                            //only update
-                            for (size_t i = 0; i < old_variant_count[filament_index-1]; i++) {
-                                opt_vec_dst->set_at(opt_vec_src, old_start_index[filament_index - 1] + i, i);
-                            }
-                        }
+                        if (opt_key == "filament_extruder_variant")
+                            new_variant_counts[filament_index - 1] = opt_vec_src->size();
                     }
                     else {
-                        if (current_is_multi_extruder && !new_is_multi_extruder && filament_options_with_variant.find(opt_key) != filament_options_with_variant.end()) {
-                            if (opt_vec_dst->size() > filament_count)
-                                opt_vec_dst->resize(filament_count);
-                        }
                         opt_vec_dst->set_at(opt_vec_src, filament_index - 1, 0);
                     }
+                }
+            }
+
+            //update the old index
+            if (old_variant_count != new_variant_count)
+            {
+                for (int i = index + 1; i < filament_count; i++ )
+                {
+                    old_start_indice[i] += new_variant_count - old_variant_count;
                 }
             }
 
@@ -3253,7 +3684,7 @@ int CLI::run(int argc, char **argv)
             filament_self_indice.resize(index_size, 1);
             int k = 0;
             for (size_t i = 0; i < filament_count; i++) {
-                for (size_t j = 0; j < filament_variant_count[i]; j++) {
+                for (size_t j = 0; j < new_variant_counts[i]; j++) {
                     filament_self_indice[k++] = i + 1;
                 }
             }
@@ -3270,7 +3701,9 @@ int CLI::run(int argc, char **argv)
         std::vector<std::string>& project_filament_colors = project_filament_colors_option->values;
         project_filament_colors.resize(filament_count, "#FFFFFF");
     }
-    if (project_filament_colors_option && (selected_filament_colors_option || !m_print_config.option<ConfigOptionFloats>("flush_volumes_matrix") || (new_extruder_count != current_extruder_count)))
+
+    if (project_filament_colors_option &&
+        (selected_filament_colors_option || !m_print_config.option<ConfigOptionFloats>("flush_volumes_matrix") || (current_extruder_count != new_extruder_count) || (new_nozzle_volume_type != current_nozzle_volume_type)))
     {
         std::vector<std::string>  selected_filament_colors;
         if (selected_filament_colors_option) {
@@ -3355,19 +3788,36 @@ int CLI::run(int argc, char **argv)
             std::vector<double>& flush_multipliers = m_print_config.option<ConfigOptionFloats>("flush_multiplier", true)->values;
             flush_multipliers.resize(new_extruder_count, 1.f);
 
-            ConfigOptionEnumsGeneric* nozzle_volume_opt = nullptr;
-            if (m_print_config.has("nozzle_volume_type"))
-                nozzle_volume_opt = m_print_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
-            if (m_extra_config.has("nozzle_volume_type"))
-                nozzle_volume_opt = m_extra_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+            std::vector<int> nozzle_flush_dataset(new_extruder_count, 0);
+            {
+                std::vector<int> nozzle_flush_dataset_full = m_print_config.option<ConfigOptionIntsNullable>("nozzle_flush_dataset",true)->values;
+                if (m_print_config.has("printer_extruder_variant"))
+                    nozzle_flush_dataset_full.resize(new_printer_variant_count, 0);
+                else
+                    nozzle_flush_dataset_full.resize(1, 0);
 
-            std::vector<NozzleVolumeType> volume_type_list;
-            if (nozzle_volume_opt) {
-                for (size_t idx = 0; idx < nozzle_volume_opt->values.size(); ++idx) {
-                    volume_type_list.emplace_back(NozzleVolumeType(nozzle_volume_opt->values[idx]));
+                std::vector<int> extruders;
+                if (m_print_config.has("extruder_type"))
+                    extruders = m_print_config.option<ConfigOptionEnumsGeneric>("extruder_type")->values;
+                else
+                    extruders.resize(1,int(ExtruderType::etDirectDrive));
+
+                std::vector<int> volume_types;
+                if (m_print_config.has("nozzle_volume_type"))
+                    volume_types = m_print_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values; // get volume type from 3mf
+                else
+                    volume_types.resize(1, int(NozzleVolumeType::nvtStandard));
+
+                if(m_extra_config.has("nozzle_volume_type")) // get volume type from input
+                    volume_types = m_extra_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values;
+
+                for (int eidx = 0; eidx < new_extruder_count; ++eidx) {
+                    int index = 0;
+                    if (m_print_config.has("printer_extruder_id") && m_print_config.has("printer_extruder_variant"))
+                        index = m_print_config.get_index_for_extruder(eidx + 1, "printer_extruder_id", ExtruderType(extruders[eidx]), NozzleVolumeType(volume_types[eidx]), "printer_extruder_variant");
+                    nozzle_flush_dataset[eidx] = nozzle_flush_dataset_full[index];
                 }
             }
-            volume_type_list.resize(new_extruder_count, NozzleVolumeType::nvtStandard);
 
             for (size_t nozzle_id = 0; nozzle_id < new_extruder_count; ++nozzle_id) {
             std::vector<double> flush_vol_mtx = get_flush_volumes_matrix(flush_vol_matrix, nozzle_id, new_extruder_count);
@@ -3389,7 +3839,7 @@ int CLI::run(int argc, char **argv)
                                 unsigned char      to_rgb[4] = {};
                                 Slic3r::GUI::BitmapCache::parse_color4(to_color, to_rgb);
 
-                                Slic3r::FlushVolCalculator calculator(min_flush_volumes[from_idx], Slic3r::g_max_flush_volume, new_extruder_count > 1, volume_type_list[nozzle_id]);
+                                Slic3r::FlushVolCalculator calculator(min_flush_volumes[from_idx], Slic3r::g_max_flush_volume,nozzle_flush_dataset[nozzle_id]);
                                 flushing_volume = calculator.calc_flush_vol(from_rgb[3], from_rgb[0], from_rgb[1], from_rgb[2], to_rgb[3], to_rgb[0], to_rgb[1], to_rgb[2]);
                                 if (is_from_support) { flushing_volume = std::max(Slic3r::g_min_flush_volume_from_support, flushing_volume); }
                             }
@@ -3438,7 +3888,7 @@ int CLI::run(int argc, char **argv)
 
 
     //update the object config due to extruder count change
-    if ((machine_switch) && (new_extruder_count != current_extruder_count))
+    if ((machine_switch) && ((current_extruder_count != new_extruder_count) || (current_print_variant_count != new_printer_variant_count)))
     {
         //process the object params here
         size_t num_objects = m_models[0].objects.size();
@@ -3446,20 +3896,22 @@ int CLI::run(int argc, char **argv)
             ModelObject* object = m_models[0].objects[i];
             DynamicPrintConfig object_config = object->config.get();
             if (!object_config.empty()) {
-                if (current_extruder_count < new_extruder_count)
+                /* if (current_extruder_count < new_extruder_count)
                     object_config.update_values_from_single_to_multi_2(m_print_config, print_options_with_variant);
                 else
-                    object_config.update_values_from_multi_to_single_2(print_options_with_variant);
+                    object_config.update_values_from_multi_to_single_2(print_options_with_variant);*/
+                object_config.update_values_from_multi_to_multi_2(current_print_extruder_variants, new_printer_extruder_variants, m_print_config, print_options_with_variant);
                 object->config.assign_config(std::move(object_config));
             }
             for (ModelVolume* v : object->volumes) {
                 if (v->is_model_part() || v->is_modifier()) {
                     DynamicPrintConfig volume_config = v->config.get();
                     if (!volume_config.empty()) {
-                        if (current_extruder_count < new_extruder_count)
+                        /* if (current_extruder_count < new_extruder_count)
                            volume_config.update_values_from_single_to_multi_2(m_print_config, print_options_with_variant);
                         else
-                           volume_config.update_values_from_multi_to_single_2(print_options_with_variant);
+                           volume_config.update_values_from_multi_to_single_2(print_options_with_variant);*/
+                        volume_config.update_values_from_multi_to_multi_2(current_print_extruder_variants, new_printer_extruder_variants, m_print_config, print_options_with_variant);
                         v->config.assign_config(std::move(volume_config));
                     }
                 }
@@ -3469,10 +3921,11 @@ int CLI::run(int argc, char **argv)
                 ModelConfig& layer_model_config = layer_config_it.second;
                 DynamicPrintConfig layer_config = layer_model_config.get();
                 if (!layer_config.empty()) {
-                   if (current_extruder_count < new_extruder_count)
+                   /*if (current_extruder_count < new_extruder_count)
                        layer_config.update_values_from_single_to_multi_2(m_print_config, print_options_with_variant);
                    else
-                       layer_config.update_values_from_multi_to_single_2(print_options_with_variant);
+                       layer_config.update_values_from_multi_to_single_2(print_options_with_variant);*/
+                    layer_config.update_values_from_multi_to_multi_2(current_print_extruder_variants, new_printer_extruder_variants, m_print_config, print_options_with_variant);
                    layer_model_config.assign_config(std::move(layer_config));
                }
             }
@@ -3514,15 +3967,70 @@ int CLI::run(int argc, char **argv)
 
     // Apply command line options to a more specific DynamicPrintConfig which provides normalize()
     // (command line options override --load files)
+    // In CLI mode, default enable_filament_dynamic_map to false unless explicitly passed,
+    // so old 3MFs that have it enabled are handled correctly.
+    if (!m_extra_config.has("enable_filament_dynamic_map"))
+        m_extra_config.set_key_value("enable_filament_dynamic_map", new ConfigOptionBool(false));
+    if (!m_extra_config.has("has_filament_switcher"))
+        m_extra_config.set_key_value("has_filament_switcher", new ConfigOptionBool(false));
+
+    // estimate_mode: auto-fill extruder state and material mapping params after machine switch
+    if (estimate_mode) {
+        // Validate or set filament_map_mode
+        if (m_extra_config.has("filament_map_mode")) {
+            auto opt_fmm = dynamic_cast<const ConfigOptionEnum<FilamentMapMode>*>(m_extra_config.option("filament_map_mode"));
+            if (!opt_fmm || opt_fmm->value != fmmAutoForFlush) {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" %1%: estimate_mode requires filament_map_mode to be AutoForFlush if explicitly set") % __LINE__;
+                record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+                flush_and_exit(CLI_INVALID_PARAMS);
+            }
+        } else if (new_is_multi_extruder || support_multi_nozzle) {
+            m_extra_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = fmmAutoForFlush;
+        }
+
+        // Multi-extruder machine (X2D / H2D class): fill nozzle_volume_type
+        // extruder_ams_count and extruder_filament_info are filled per-plate in the slicing loop
+        if (new_is_multi_extruder || support_multi_nozzle) {
+            // nozzle_volume_type: all extruders set to standard
+            ConfigOptionEnumsGeneric* opt_nvt = m_extra_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true);
+            opt_nvt->values.assign(new_extruder_count, nvtStandard);
+        }
+
+        // Multi-sub-nozzle machine (H2C class): fill extruder_nozzle_count, extruder_nozzle_volume_type
+        // extruder_ams_count and extruder_filament_info are filled per-plate in the slicing loop
+        if (support_multi_nozzle) {
+            // extruder_nozzle_count: set from extruder_max_nozzle_count
+            m_extra_config.option<ConfigOptionInts>("extruder_nozzle_count", true)->values = std::vector<int>(extruder_max_nozzle_count.begin(), extruder_max_nozzle_count.end());
+
+            // extruder_nozzle_volume_type: all sub-nozzles set to standard
+            int total_sub_nozzles = 0;
+            for (int v : extruder_max_nozzle_count)
+                total_sub_nozzles += (v > 0 ? v : 1);
+            m_extra_config.option<ConfigOptionEnumsGeneric>("extruder_nozzle_volume_type", true)->values.assign(total_sub_nozzles, nvtStandard);
+        }
+    }
+
     m_print_config.apply(m_extra_config, true);
+
     // Normalizing after importing the 3MFs / AMFs
     m_print_config.normalize_fdm();
 
     m_print_config.option<ConfigOptionEnum<PrinterTechnology>>("printer_technology", true)->value = printer_technology;
 
+    bool has_wipe_tower_position = m_print_config.option<ConfigOptionFloats>("wipe_tower_x") && m_print_config.option<ConfigOptionFloats>("wipe_tower_y");
     // Initialize full print configs for both the FFF and SLA technologies.
     FullPrintConfig    fff_print_config;
     //SLAFullPrintConfig sla_print_config;
+
+    /*
+    extruder_nozzle_stat记录每种挤出机、流量下的可用喷嘴数量
+    处理逻辑：
+    1. 若3mf中有参数，则从3mf中读取，否则加载默认参数（可能是个错误值）
+    2. 判断是否切换了机型，若机型切换，则需要重新设置默认值（此时会将默认参数修复）
+    3. 判断是否切换了流量，若流量切换，重新设置对应流量，并复制原先的喷嘴数量
+    */
+    bool has_extruder_nozzle_stats = m_print_config.has("extruder_nozzle_stats");
+    ExtruderNozzleStat nozzle_stats_obj;
 
     // Synchronize the default parameters and the ones received on the command line.
     if (printer_technology == ptFFF) {
@@ -3552,6 +4060,41 @@ int CLI::run(int argc, char **argv)
             boost::nowide::cerr << it->first <<": "<< it->second << std::endl;
         record_exit_reson(outfile_dir, CLI_INVALID_VALUES_IN_3MF, 0, cli_errors[CLI_INVALID_VALUES_IN_3MF], sliced_info);
         flush_and_exit(CLI_INVALID_VALUES_IN_3MF);
+    }
+
+    // 机型变化时要触发model change  => 原来没值或者model发生变化
+    if (!has_extruder_nozzle_stats || machine_switch) {
+        auto max_nozzle_count   = m_print_config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count", true)->values;
+        const size_t slot_count = max_nozzle_count.size();
+        std::vector<int> curr_volume_map_value(slot_count, static_cast<int>(NozzleVolumeType::nvtStandard));
+        auto opt_nvt = dynamic_cast<const ConfigOptionEnumsGeneric *>(m_print_config.option("nozzle_volume_type"));
+        if (opt_nvt && !opt_nvt->values.empty()) {
+            for (size_t idx = 0; idx < slot_count; ++idx) {
+                if (idx < opt_nvt->values.size())
+                    curr_volume_map_value[idx] = opt_nvt->values[idx];
+                else
+                    curr_volume_map_value[idx] = opt_nvt->values.back();
+            }
+        }
+        nozzle_stats_obj.on_printer_model_change_cli(curr_volume_map_value, max_nozzle_count);
+    }
+    else {
+        auto nozzle_stat_str = m_print_config.option<ConfigOptionStrings>("extruder_nozzle_stats")->values;
+        nozzle_stats_obj.set_raw_stat(get_extruder_nozzle_stats(nozzle_stat_str));
+    }
+
+
+    ConfigOptionBool* enable_wrapping_detection_option = m_print_config.option<ConfigOptionBool>("enable_wrapping_detection", true);
+    BOOST_LOG_TRIVIAL(info) << boost::format("%1%, remove_wrapping_detect %2%, old value %3%")%__LINE__ %remove_wrapping_detect %enable_wrapping_detection_option->value;
+    if (is_bbl_3mf && remove_wrapping_detect) {
+        enable_wrapping_detection_option->value = false;
+    }
+    enable_wrapping_detect = enable_wrapping_detection_option->value;
+    Pointfs current_wrapping_exclude_area = m_print_config.opt<ConfigOptionPoints>("wrapping_exclude_area", true)->values;
+    if (disable_wipe_tower_after_mapping && enable_wrapping_detect && !current_wrapping_exclude_area.empty())
+    {
+        disable_wipe_tower_after_mapping = false;
+        BOOST_LOG_TRIVIAL(info) << boost::format("%1%, set disable_wipe_tower_after_mapping back to false due to wrapping detect")%__LINE__;
     }
 
     auto timelapse_type_opt = m_print_config.option("timelapse_type");
@@ -3601,6 +4144,8 @@ int CLI::run(int argc, char **argv)
     double height_to_lid = m_print_config.opt_float("extruder_clearance_height_to_lid");
     double height_to_rod = m_print_config.opt_float("extruder_clearance_height_to_rod");
     double cleareance_radius = m_print_config.opt_float("extruder_clearance_max_radius");
+    double distance_to_rod = m_print_config.opt_float("extruder_clearance_dist_to_rod");
+    int shared_printable_width = 0, shared_printable_depth = 0, shared_printable_height = 0, shared_center_x = 0, shared_center_y = 0;
     //double plate_stride;
     std::string bed_texture;
 
@@ -3619,6 +4164,37 @@ int CLI::run(int argc, char **argv)
         old_printable_depth = current_printable_depth;
     if (old_printable_height == 0)
         old_printable_height = current_printable_height;
+    if ((current_extruder_areas.size() > 0) && (current_extruder_areas.size() == current_extruder_print_heights.size())) {
+        BoundingBox current_bbox({0, 0}, {current_printable_width, current_printable_depth});
+        int temp_height = current_printable_height;
+
+        for (unsigned int temp_index = 0; temp_index < current_extruder_areas.size(); temp_index++)
+        {
+            BoundingBox temp_bbox;
+            Pointfs& temp_extruder_shape = current_extruder_areas[temp_index];
+            for (unsigned int temp_index2 = 0; temp_index2 < temp_extruder_shape.size(); temp_index2++)
+                temp_bbox.merge({temp_extruder_shape[temp_index2].x(), temp_extruder_shape[temp_index2].y()});
+
+            if (current_bbox.min.x() < temp_bbox.min.x())
+                current_bbox.min.x() = temp_bbox.min.x();
+            if (current_bbox.min.y() < temp_bbox.min.y())
+                current_bbox.min.y() = temp_bbox.min.y();
+            if (current_bbox.max.x() > temp_bbox.max.x())
+                current_bbox.max.x() = temp_bbox.max.x();
+            if (current_bbox.max.y() > temp_bbox.max.y())
+                current_bbox.max.y() = temp_bbox.max.y();
+            if ((int)(current_extruder_print_heights[temp_index]) < temp_height)
+                temp_height = current_extruder_print_heights[temp_index];
+        }
+        shared_printable_width = current_bbox.size().x();
+        shared_printable_depth = current_bbox.size().y();
+        shared_printable_height = temp_height;
+        shared_center_x = current_bbox.center().x();
+        shared_center_y = current_bbox.center().y();
+
+        BOOST_LOG_TRIVIAL(info) << boost::format("Line %1%: shared_printable_size {%2%, %3%, %4%}, shared_center {%5%, %6%}")
+                    %__LINE__ %shared_printable_width %shared_printable_depth %shared_printable_height %shared_center_x %shared_center_y;
+    }
     if (is_bbl_3mf && (old_printable_width > 0) && (old_printable_depth > 0) && (old_printable_height > 0))
     {
         //check the printable size logic
@@ -3660,7 +4236,8 @@ int CLI::run(int argc, char **argv)
         else {
             partplate_list.reset_size(old_printable_width, old_printable_depth, old_printable_height, false);
         }
-        partplate_list.set_shapes(current_printable_area, current_exclude_area, current_extruder_areas, current_extruder_print_heights, bed_texture, height_to_lid, height_to_rod);
+        partplate_list.set_shapes(current_printable_area, current_exclude_area, current_wrapping_exclude_area, current_extruder_areas, current_extruder_print_heights, bed_texture,
+                                  height_to_lid, height_to_rod);
         //plate_stride = partplate_list.plate_stride_x();
     }
 
@@ -3816,7 +4393,10 @@ int CLI::run(int argc, char **argv)
         ConfigOptionFloats* volume_option = print_config.option<ConfigOptionFloats>("filament_prime_volume", true);
         std::vector<double> wipe_volume = volume_option->values;
 
-        Vec3d wipe_tower_size = plate->estimate_wipe_tower_size(print_config, plate_obj_size_info.wipe_width, get_max_element(wipe_volume), new_extruder_count, filaments_cnt);
+        const ConfigOptionBool * wrapping_detection = print_config.option<ConfigOptionBool>("enable_wrapping_detection");
+        bool enable_wrapping = (wrapping_detection != nullptr) && wrapping_detection->value;
+
+        Vec3d wipe_tower_size = plate->estimate_wipe_tower_size(print_config, plate_obj_size_info.wipe_width, get_max_element(wipe_volume), new_extruder_count, filaments_cnt, false, enable_wrapping);
         plate_obj_size_info.wipe_width = wipe_tower_size(0);
         plate_obj_size_info.wipe_depth = wipe_tower_size(1);
 
@@ -3830,7 +4410,8 @@ int CLI::run(int argc, char **argv)
                 %(plate_index+1) %start.x() % start.y() % start.z() %end.x() % end.y() % end.z();
     };
 
-    auto translate_models = [translate_old, shrink_to_new_bed, old_printable_width, old_printable_depth, old_printable_height, current_printable_width, current_printable_depth, current_printable_height, current_exclude_area, &plate_obj_size_infos] (Slic3r::GUI::PartPlateList& plate_list, DynamicPrintConfig& print_config) {
+    auto translate_models = [machine_switch, is_bbl_3mf, translate_old, shrink_to_new_bed, old_printable_width, old_printable_depth, old_printable_height, current_printable_width, current_printable_depth, current_printable_height,
+        shared_center_x, shared_center_y, shared_printable_width, shared_printable_depth, current_exclude_area, &plate_obj_size_infos] (Slic3r::GUI::PartPlateList& plate_list, DynamicPrintConfig& print_config) {
         //BBS: translate old 3mf to correct positions
         if (translate_old) {
             //translate the objects
@@ -3847,7 +4428,8 @@ int CLI::run(int argc, char **argv)
             plate_list.reset_size(old_printable_width, old_printable_depth, old_printable_height, true, true);
         }
 
-        if (shrink_to_new_bed > 0)
+        //machine switch case
+        if (is_bbl_3mf && machine_switch)
         {
             int plate_count = plate_list.get_plate_count();
             ConfigOptionFloats *wipe_x_option = nullptr, *wipe_y_option = nullptr;
@@ -3882,15 +4464,29 @@ int CLI::run(int argc, char **argv)
                     BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed 1, plate %1%, cur_origin: {%2%, %3%}, new_origin: {%4%, %5%}, cur_center {%6%, %7%} new_center {%8%, %9%}")
                         %(index+1) %cur_origin(0) %cur_origin(1) %new_origin(0) %new_origin(1)  %cur_center(0) %cur_center(1) %new_center(0) %new_center(1);
                 }
-                else {
+                else if (shrink_to_new_bed == 2) {
                     //center the object
                     Vec3d new_center_offset { ((double)current_printable_width + exclude_width)/2, ((double)current_printable_depth + exclude_depth)/2, 0};
                     BoundingBoxf3& bbox = plate_obj_size_infos[index].obj_bbox;
                     Vec3d size = bbox.size();
-                    if (size.x() > (current_printable_width - exclude_width))
-                        new_center_offset(0) = ((double)current_printable_width)/2;
-                    if (size.y() > (current_printable_depth - exclude_depth))
-                        new_center_offset(1) = ((double)current_printable_depth)/2;
+                    if (shared_center_x != 0)
+                        new_center_offset(0) = (double)shared_center_x;
+                    else if (exclude_width > 0) {
+                        if (size.x() > (current_printable_width - exclude_width))
+                            new_center_offset(0) = ((double)current_printable_width)/2;
+                        else if (size.x() <= (current_printable_width - exclude_width - DOWNWARD_CHECK_MARGIN))
+                            new_center_offset(0) = new_center_offset(0) - DOWNWARD_CHECK_MARGIN/2;
+                    }
+
+                    if (shared_center_y != 0)
+                        new_center_offset(1) = (double)shared_center_y;
+                    else if (exclude_depth > 0) {
+                        if (size.y() > (current_printable_depth - exclude_depth))
+                            new_center_offset(1) = ((double)current_printable_depth)/2;
+                        else if (size.y() <= (current_printable_depth - exclude_depth - DOWNWARD_CHECK_MARGIN))
+                            new_center_offset(1) = new_center_offset(1) - DOWNWARD_CHECK_MARGIN/2;
+                    }
+
                     Vec3d new_center = new_origin + new_center_offset;
 
                     offset  = new_center - bbox.center();
@@ -3898,6 +4494,48 @@ int CLI::run(int argc, char **argv)
                     wipe_offset = offset + cur_origin - new_origin;
                     BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed 2, plate %1%, new_origin: {%2%, %3%}, new_center: {%4%, %5%}, obj bbox(including wipe tower) min {%6%, %7%} max {%8%, %9%}")
                         %(index+1) %new_origin(0) %new_origin(1)  %new_center(0) %new_center(1) %bbox.min(0) %bbox.min(1)  %bbox.max(0) %bbox.max(1);
+                }
+                else {
+                    // shrink_to_new_bed == 0: same bed size, objects don't move.
+                    // But if the target printer has a shared (dual-head common) printable area,
+                    // the wipe tower may have been placed in a single-nozzle-only zone from the
+                    // source printer.  When the wipe tower + all objects fit inside the shared
+                    // area we shift only the wipe tower position into the shared area center;
+                    // otherwise we leave everything as-is (both offsets stay zero).
+                    if (shared_center_x != 0 && shared_printable_width > 0 && shared_printable_depth > 0
+                        && plate_obj_size_infos[index].has_wipe_tower) {
+                        // shared area bounds in plate-relative coords
+                        double shared_min_x = shared_center_x - shared_printable_width  / 2.0;
+                        double shared_min_y = shared_center_y - shared_printable_depth / 2.0;
+                        double shared_max_x = shared_center_x + shared_printable_width  / 2.0;
+                        double shared_max_y = shared_center_y + shared_printable_depth / 2.0;
+
+                        // convert obj_bbox (world coords) to plate-relative
+                        BoundingBoxf3& bbox = plate_obj_size_infos[index].obj_bbox;
+                        Vec3d bbox_size = bbox.size();
+                        bool fits_in_shared = (bbox_size.x() <= shared_printable_width &&
+                                               bbox_size.y() <= shared_printable_depth);
+
+                        BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed 0, plate %1%: bbox size {%2%, %3%}, shared area {min: %4%, %5%, max: %6%, %7%}, fits=%8%")
+                            %(index+1) %bbox_size.x() %bbox_size.y() %shared_min_x %shared_min_y %shared_max_x %shared_max_y %(int)fits_in_shared;
+                        if (fits_in_shared) {
+                            // shift all objects and wipe tower together so the whole bbox
+                            // is centered on the shared printable area
+                            Vec3d shared_center_world = new_origin + Vec3d(shared_center_x, shared_center_y, 0);
+                            offset = shared_center_world - bbox.center();
+                            offset(2) = 0;
+                            // cur_origin == new_origin when shrink_to_new_bed == 0
+                            BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed 0, plate %1%: bbox fits shared area, shifting all by {%2%, %3%}")
+                                %(index+1) %offset(0) %offset(1);
+                        } else {
+                            offset = Vec3d(0, 0, 0);
+                            BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed 0, plate %1%: bbox does not fit shared area, offsets stay zero")%(index+1);
+                        }
+                    }
+                    else {
+                        offset = Vec3d(0, 0, 0);
+                    }
+                    wipe_offset = offset;
                 }
                 offset(2) = 0.f;
                 BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed %1%, plate %2% translate offset: {%3%, %4%} wipe_offset {%5%, %6%}") %shrink_to_new_bed %(index+1) %offset[0] %offset[1] %wipe_offset[0]  %wipe_offset[1];
@@ -3916,7 +4554,8 @@ int CLI::run(int argc, char **argv)
 
             }
             BOOST_LOG_TRIVIAL(info) << boost::format("shrink_to_new_bed, shrink all the models to current bed size,{%1%, %2%, %3%}")%current_printable_width %current_printable_depth %current_printable_height;
-            plate_list.reset_size(current_printable_width, current_printable_depth, current_printable_height, true, true);
+            if (shrink_to_new_bed > 0)
+                plate_list.reset_size(current_printable_width, current_printable_depth, current_printable_height, true, true);
         }
     };
     if (plate_data_src.size() > 0)
@@ -3974,12 +4613,18 @@ int CLI::run(int argc, char **argv)
             BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: loaded machine config %1%, from %2%")%config_name %file_path ;
 
             printer_plate_info_t printer_plate;
-            Pointfs temp_printable_area, temp_exclude_area;
+            Pointfs temp_printable_area, temp_exclude_area, temp_wrapping_area;
+            std::vector<Pointfs> temp_extruder_areas;
+            std::vector<double> temp_extruder_print_heights;
 
             printer_plate.printer_name = config_name;
 
             temp_printable_area = config.option<ConfigOptionPoints>("printable_area", true)->values;
             temp_exclude_area = config.option<ConfigOptionPoints>("bed_exclude_area", true)->values;
+            temp_wrapping_area = config.option<ConfigOptionPoints>("wrapping_exclude_area", true)->values;
+            temp_extruder_areas = config.option<ConfigOptionPointsGroups>("extruder_printable_area", true)->values;
+            temp_extruder_print_heights = config.option<ConfigOptionFloatsNullable>("extruder_printable_height", true)->values;
+
             if (temp_printable_area.size() >= 4) {
                 printer_plate.printable_width = (int)(temp_printable_area[2].x() - temp_printable_area[0].x());
                 printer_plate.printable_depth = (int)(temp_printable_area[2].y() - temp_printable_area[0].y());
@@ -3991,9 +4636,45 @@ int CLI::run(int argc, char **argv)
                 printer_plate.exclude_x = (int)temp_exclude_area[0].x();
                 printer_plate.exclude_y = (int)temp_exclude_area[0].y();
             }
-            BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: printable size{%1%,%2%, %3%}, exclude area{%4%, %5%: %6% x %7%}")
+            if (temp_wrapping_area.size() >= 4) {
+                printer_plate.wrapping_width = (int)(temp_wrapping_area[2].x() - temp_wrapping_area[0].x());
+                printer_plate.wrapping_depth = (int)(temp_wrapping_area[2].y() - temp_wrapping_area[0].y());
+                printer_plate.wrapping_x = (int)temp_wrapping_area[0].x();
+                printer_plate.wrapping_y = (int)temp_wrapping_area[0].y();
+            }
+            if ((temp_extruder_areas.size() > 0) && (temp_extruder_print_heights.size() == temp_extruder_areas.size())) {
+                double temp_extruder_height = printer_plate.printable_height;
+                BoundingBox current_bbox({0, 0}, {printer_plate.printable_width, printer_plate.printable_depth});
+
+                for (unsigned int temp_index = 0; temp_index < temp_extruder_areas.size(); temp_index++)
+                {
+                    BoundingBox temp_bbox;
+                    Pointfs& temp_extruder_shape = temp_extruder_areas[temp_index];
+                    for (unsigned int temp_index2 = 0; temp_index2 < temp_extruder_shape.size(); temp_index2++)
+                        temp_bbox.merge({temp_extruder_shape[temp_index2].x(), temp_extruder_shape[temp_index2].y()});
+
+                    if (current_bbox.min.x() < temp_bbox.min.x())
+                        current_bbox.min.x() = temp_bbox.min.x();
+                    if (current_bbox.min.y() < temp_bbox.min.y())
+                        current_bbox.min.y() = temp_bbox.min.y();
+                    if (current_bbox.max.x() > temp_bbox.max.x())
+                        current_bbox.max.x() = temp_bbox.max.x();
+                    if (current_bbox.max.y() > temp_bbox.max.y())
+                        current_bbox.max.y() = temp_bbox.max.y();
+                    if (temp_extruder_height > temp_extruder_print_heights[temp_index])
+                        temp_extruder_height = temp_extruder_print_heights[temp_index];
+                }
+                printer_plate.shared_width  = current_bbox.size().x();
+                printer_plate.shared_depth  = current_bbox.size().y();
+                printer_plate.shared_height = temp_extruder_height;
+
+                BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: for multi-extruder printer, change printable size to bbox {%1%, %2%, 0} - {%3%, %4%, %5%}")
+                            %current_bbox.min.x() %current_bbox.min.y() %current_bbox.max.x() %current_bbox.max.y() %temp_extruder_height;
+            }
+            BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: printable size{%1%,%2%, %3%}, exclude area{%4%, %5%: %6% x %7%}, wrapping area{%8%, %9%: %10% x %11%}, enable_wrapping_detect %12%")
                 %printer_plate.printable_width %printer_plate.printable_depth %printer_plate.printable_height
-                %printer_plate.exclude_x %printer_plate.exclude_y %printer_plate.exclude_width %printer_plate.exclude_depth;
+                %printer_plate.exclude_x %printer_plate.exclude_y %printer_plate.exclude_width %printer_plate.exclude_depth
+                %printer_plate.wrapping_x %printer_plate.wrapping_y %printer_plate.wrapping_width %printer_plate.wrapping_depth %enable_wrapping_detect;
 
             if (config.option<ConfigOptionFloat>("extruder_clearance_height_to_lid"))
                 printer_plate.height_to_lid = config.opt_float("extruder_clearance_height_to_lid");
@@ -4003,6 +4684,9 @@ int CLI::run(int argc, char **argv)
 
             if (config.option<ConfigOptionFloat>("extruder_clearance_max_radius"))
                 printer_plate.cleareance_radius = config.opt_float("extruder_clearance_max_radius");
+
+            if (config.option<ConfigOptionFloat>("extruder_clearance_dist_to_rod"))
+                printer_plate.distance_to_rod = config.opt_float("extruder_clearance_dist_to_rod");
             downward_check_printers.push_back(std::move(printer_plate));
         }
     }
@@ -4038,13 +4722,14 @@ int CLI::run(int argc, char **argv)
                 printer_plate_info_t& plate_info = downward_check_printers[index2];
 
                 if (is_sequence) {
-                    if ((plate_info.cleareance_radius > 0.f) && (plate_info.height_to_rod > 0.f) && (plate_info.height_to_lid > 0.f)) {
+                    if ((plate_info.cleareance_radius > 0.f) && (plate_info.height_to_rod > 0.f) && (plate_info.height_to_lid > 0.f) && (plate_info.distance_to_rod > 0.f)) {
                         if ((cleareance_radius < plate_info.cleareance_radius)
                             || (height_to_rod > plate_info.height_to_rod)
-                            || (height_to_lid > plate_info.height_to_lid))
+                            || (height_to_lid > plate_info.height_to_lid)
+                            || (distance_to_rod < plate_info.distance_to_rod))
                         {
-                            BOOST_LOG_TRIVIAL(info) << boost::format("plate %1%, downward_check index %2%, name %3%, sequence print, original clearance{%4%, %5%, %6%} exceeds new {%7%, %8%, %9%}")
-                            %(index+1) %(index2+1) %plate_info.printer_name %cleareance_radius %height_to_rod %height_to_lid %plate_info.cleareance_radius %plate_info.height_to_rod %plate_info.height_to_lid;
+                            BOOST_LOG_TRIVIAL(info) << boost::format("plate %1%, downward_check index %2%, name %3%, sequence print, original clearance{%4%, %5%, %6% %7%} exceeds new {%8%, %9%, %10%, %11%}")
+                            %(index+1) %(index2+1) %plate_info.printer_name %cleareance_radius %height_to_rod %height_to_lid %distance_to_rod %plate_info.cleareance_radius %plate_info.height_to_rod %plate_info.height_to_lid %plate_info.distance_to_rod;
                             downward_check_status[index2] = true;
                             failed_count ++;
                             continue;
@@ -4066,13 +4751,39 @@ int CLI::run(int argc, char **argv)
                     failed_count ++;
                     continue;
                 }
+                //single to multiple check
+                if ((shared_printable_width == 0) && (plate_info.shared_width > 0)&&(plate_info.shared_depth > 0)&&(plate_info.shared_height > 0)
+                    &&((size.z() > plate_info.shared_height) || (size.y() > plate_info.shared_depth) || (size.x() > plate_info.shared_width))) {
+                    BOOST_LOG_TRIVIAL(info) << boost::format("plate %1%, downward_check index %2%, name %3%, bbox {%4%, %5%, %6%} exceeds printer shared size {%7%, %8%, %9%}")
+                        %(index+1) %(index2+1) %plate_info.printer_name
+                        %size.x() % size.y() % size.z() %plate_info.shared_width %plate_info.shared_depth %plate_info.shared_height;
+                    downward_check_status[index2] = true;
+                    failed_count ++;
+                    continue;
+                }
                 if (plate_info.exclude_width > 0) {
                     int real_width = plate_info.printable_width - plate_info.exclude_width;
                     int real_depth = plate_info.printable_depth - plate_info.exclude_depth;
-                    if ((size.x() > real_width) && (size.y() > real_depth)) {
+                    if (has_support && (old_printable_width > real_width) && (old_printable_depth > real_depth) && (old_exclude_area.empty())) {
+                        real_width -= DOWNWARD_CHECK_MARGIN;
+                        real_depth -= DOWNWARD_CHECK_MARGIN;
+                    }
+                    if ((size.x() > real_width) || (size.y() > real_depth)) {
                         BOOST_LOG_TRIVIAL(info) << boost::format("plate %1%, downward_check index %2%, name %3%, bbox {%4%, %5%} exceeds real size without exclude_area {%6%, %7%}")
                             %(index+1) %(index2+1) %plate_info.printer_name
                             %size.x() % size.y() %real_width %real_depth;
+                        downward_check_status[index2] = true;
+                        failed_count ++;
+                        continue;
+                    }
+                }
+                if (enable_wrapping_detect && plate_info.wrapping_width > 0) {
+                    //int real_width = plate_info.printable_width - plate_info.wrapping_width;
+                    int real_depth = plate_info.printable_depth - plate_info.wrapping_depth;
+                    if ( size.y() > real_depth) {
+                        BOOST_LOG_TRIVIAL(info) << boost::format("plate %1%, downward_check index %2%, name %3%, bbox {%4%, %5%} exceeds real size without wrapping_area {%6%, %7%}")
+                            %(index+1) %(index2+1) %plate_info.printer_name
+                            %size.x() % size.y() %plate_info.printable_width %real_depth;
                         downward_check_status[index2] = true;
                         failed_count ++;
                         continue;
@@ -4093,7 +4804,7 @@ int CLI::run(int argc, char **argv)
                 BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: found compatible printer %1%")%plate_info.printer_name;
             }
         }
-        BOOST_LOG_TRIVIAL(info) << boost::format("downward_check: downward_check_size %1%, failed_count %2%")%downward_check_size %failed_count;
+        BOOST_LOG_TRIVIAL(info) << boost::format("Line %1%, downward_check: downward_check_size %2%, failed_count %3%")%__LINE__ %downward_check_size %failed_count;
         sliced_info.downward_machines = downward_compatible_machines;
 
         for(std::vector<std::string>::iterator it = sliced_info.upward_machines.begin(); it != sliced_info.upward_machines.end();){
@@ -4481,12 +5192,13 @@ int CLI::run(int argc, char **argv)
     {
         if (((old_height_to_rod != 0.f) && (old_height_to_rod != height_to_rod))
             || ((old_height_to_lid != 0.f) && (old_height_to_lid != height_to_lid))
-            || ((old_max_radius != 0.f) && (old_max_radius != cleareance_radius)))
+            || ((old_max_radius != 0.f) && (old_max_radius != cleareance_radius))
+            || ((old_distance_to_rod != 0.f) && (old_distance_to_rod != distance_to_rod)))
         {
             if (is_seq_print_for_curr_plate) {
                 need_arrange = true;
-                BOOST_LOG_TRIVIAL(info) << boost::format("old_height_to_rod %1%, old_height_to_lid %2%,  old_max_radius %3%, current height_to_rod %4%, height_to_lid %5%, cleareance_radius %6%, need arrange!")
-                    %old_height_to_rod %old_height_to_lid %old_max_radius %height_to_rod %height_to_lid %cleareance_radius;
+                BOOST_LOG_TRIVIAL(info) << boost::format("old_height_to_rod %1%, old_height_to_lid %2%,  old_max_radius %3%, old_distance_to_rod %4%, current height_to_rod %5%, height_to_lid %6%, cleareance_radius %7%, distance_to_rod %8%, need arrange!")
+                    %old_height_to_rod %old_height_to_lid %old_max_radius %old_distance_to_rod %height_to_rod %height_to_lid %cleareance_radius %distance_to_rod;
             }
         }
     }
@@ -4578,7 +5290,7 @@ int CLI::run(int argc, char **argv)
                     }
                 }
 
-                if (!arrange_cfg.is_seq_print && assemble_plate.filaments_count > 1)
+                if (!arrange_cfg.is_seq_print && (assemble_plate.filaments_count > 1)||(enable_wrapping_detect && !current_wrapping_exclude_area.empty()))
                 {
                     //prepare the wipe tower
                     int plate_count = partplate_list.get_plate_count();
@@ -4631,7 +5343,7 @@ int CLI::run(int argc, char **argv)
                 }
 
                 // add the virtual object into unselect list if has
-                partplate_list.preprocess_exclude_areas(unselected, i + 1);
+                partplate_list.preprocess_exclude_areas(unselected, enable_wrapping_detect, i + 1);
                 if (avoid_extrusion_cali_region)
                     partplate_list.preprocess_nonprefered_areas(unselected, i + 1);
 
@@ -4658,7 +5370,7 @@ int CLI::run(int argc, char **argv)
 
                 beds = get_shrink_bedpts(m_print_config, arrange_cfg);
 
-                partplate_list.preprocess_exclude_areas(arrange_cfg.excluded_regions, 1, scale_(1));
+                partplate_list.preprocess_exclude_areas(arrange_cfg.excluded_regions, enable_wrapping_detect, 1, scale_(1));
 
                 {
                     BOOST_LOG_TRIVIAL(debug) << "arrange bedpts:" << beds[0].transpose() << ", " << beds[1].transpose() << ", " << beds[2].transpose() << ", " << beds[3].transpose();
@@ -4715,6 +5427,37 @@ int CLI::run(int argc, char **argv)
                     mo->translate_instances(plate_origin);
 
                     BOOST_LOG_TRIVIAL(debug) << boost::format("plate %1%: no arrange, directly translate object %2%  by {%3%, %4%}") % (i+1) % mo->name %plate_origin(0) %plate_origin(1);
+                }
+
+                bool is_seq_print = false;
+                get_print_sequence(cur_plate, m_print_config, is_seq_print);
+
+                if (!is_seq_print && (assemble_plate.filaments_count > 1) && !has_wipe_tower_position)
+                {
+                    //prepare the wipe tower
+                    auto printer_structure_opt = m_print_config.option<ConfigOptionEnum<PrinterStructure>>("printer_structure");
+                    // set the default position, the same with print config(left top)
+                    float x = WIPE_TOWER_DEFAULT_X_POS;
+                    float y = WIPE_TOWER_DEFAULT_Y_POS;
+                    if (printer_structure_opt && printer_structure_opt->value == PrinterStructure::psI3) {
+                        x = I3_WIPE_TOWER_DEFAULT_X_POS;
+                        y = I3_WIPE_TOWER_DEFAULT_Y_POS;
+                    }
+                    if (x < WIPE_TOWER_MARGIN) {
+                        x = WIPE_TOWER_MARGIN;
+                    }
+                    if (y < WIPE_TOWER_MARGIN) {
+                        y = WIPE_TOWER_MARGIN;
+                    }
+
+                    //create the options using default if neccessary
+                    ConfigOptionFloats* wipe_x_option = m_print_config.option<ConfigOptionFloats>("wipe_tower_x", true);
+                    ConfigOptionFloats* wipe_y_option = m_print_config.option<ConfigOptionFloats>("wipe_tower_y", true);
+                    ConfigOptionFloat wt_x_opt(x);
+                    ConfigOptionFloat wt_y_opt(y);
+
+                    wipe_x_option->set_at(&wt_x_opt, i, 0);
+                    wipe_y_option->set_at(&wt_y_opt, i, 0);
                 }
             }
         }
@@ -4836,7 +5579,7 @@ int CLI::run(int argc, char **argv)
                     }
 
                     //add the virtual object into unselect list if has
-                    partplate_list.preprocess_exclude_areas(unselected);
+                    partplate_list.preprocess_exclude_areas(unselected, enable_wrapping_detect);
 
                     if (used_filament_set.size() > 0)
                     {
@@ -4960,6 +5703,10 @@ int CLI::run(int argc, char **argv)
                         float w = dynamic_cast<const ConfigOptionFloat *>(m_print_config.option("prime_tower_width"))->value;
                         float a = dynamic_cast<const ConfigOptionFloat *>(m_print_config.option("wipe_tower_rotation_angle"))->value;
                         std::vector<double> v = dynamic_cast<const ConfigOptionFloats *>(m_print_config.option("filament_prime_volume"))->values;
+                        if (m_print_config.option<ConfigOptionEnum<PrimeVolumeMode>>("prime_volume_mode", true)->value == pvmSaving) {
+                            for (auto& val : v)
+                                val = 15.f;
+                        }
                         unsigned int filaments_cnt = plate_data_src[plate_to_slice-1]->slice_filaments_info.size();
                         if ((filaments_cnt == 0) || need_skip)
                         {
@@ -4969,7 +5716,7 @@ int CLI::run(int argc, char **argv)
                             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("arrange: slice filaments info invalid or need_skip, get from partplate: filament_count %1%")%filaments_cnt;
                         }
 
-                        if ((filaments_cnt <= 1) && !is_smooth_timelapse)
+                        if ((filaments_cnt <= 1) && !is_smooth_timelapse && (!enable_wrapping_detect || current_wrapping_exclude_area.empty()))
                         {
                             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format("arrange: not a multi-color object anymore, drop the wipe tower before arrange.");
                         }
@@ -4982,7 +5729,10 @@ int CLI::run(int argc, char **argv)
 
                             //float depth = v * (filaments_cnt - 1) / (layer_height * w);
 
-                            Vec3d wipe_tower_size = cur_plate->estimate_wipe_tower_size(m_print_config, w, get_max_element(v), new_extruder_count, filaments_cnt);
+                            const ConfigOptionBool *wrapping_detection = m_print_config.option<ConfigOptionBool>("enable_wrapping_detection");
+                            bool   enable_wrapping    = (wrapping_detection != nullptr) && wrapping_detection->value;
+
+                            Vec3d wipe_tower_size = cur_plate->estimate_wipe_tower_size(m_print_config, w, get_max_element(v), new_extruder_count, filaments_cnt, false, enable_wrapping);
                             Vec3d plate_origin = cur_plate->get_origin();
                             int plate_width, plate_depth, plate_height;
                             partplate_list.get_plate_size(plate_width, plate_depth, plate_height);
@@ -5045,7 +5795,7 @@ int CLI::run(int argc, char **argv)
                     }
 
                     // add the virtual object into unselect list if has
-                    partplate_list.preprocess_exclude_areas(unselected, plate_to_slice);
+                    partplate_list.preprocess_exclude_areas(unselected, enable_wrapping_detect, plate_to_slice);
                 }
 
 
@@ -5072,7 +5822,7 @@ int CLI::run(int argc, char **argv)
 
                 beds=get_shrink_bedpts(m_print_config, arrange_cfg);
 
-                partplate_list.preprocess_exclude_areas(arrange_cfg.excluded_regions, 1, scale_(1));
+                partplate_list.preprocess_exclude_areas(arrange_cfg.excluded_regions, enable_wrapping_detect, 1, scale_(1));
 
                 {
                     BOOST_LOG_TRIVIAL(debug) << "arrange bedpts:" << beds[0].transpose() << ", " << beds[1].transpose() << ", " << beds[2].transpose() << ", " << beds[3].transpose();
@@ -5511,12 +6261,13 @@ int CLI::run(int argc, char **argv)
         } else if (opt_key == "load_slicedata") {
             load_slicedata = true;
             load_slice_data_dir = m_config.opt_string(opt_key);
-            if (export_slicedata) {
+            /*if (export_slicedata) {
                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata and export_slicedata together." << std::endl;
                 record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
                 flush_and_exit(CLI_INVALID_PARAMS);
             }
-            else if (duplicate_count > 0)
+            else*/
+            if (duplicate_count > 0)
             {
                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata when set repetitions." << std::endl;
                 record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
@@ -5594,11 +6345,11 @@ int CLI::run(int argc, char **argv)
         } else if (opt_key == "export_slicedata") {
             export_slicedata = true;
             export_slice_data_dir = m_config.opt_string(opt_key);
-            if (load_slicedata) {
+            /*if (load_slicedata) {
                 BOOST_LOG_TRIVIAL(error) << "should not set load_slicedata and export_slicedata together." << std::endl;
                 record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
                 flush_and_exit(CLI_INVALID_PARAMS);
-            }
+            }*/
         } else if (opt_key == "slice") {
             //BBS: slice 0 means all plates, i means plate i;
             plate_to_slice = m_config.option<ConfigOptionInt>("slice")->value;
@@ -5816,7 +6567,8 @@ int CLI::run(int argc, char **argv)
                                 flush_and_exit(CLI_ONLY_ONE_TPU_SUPPORTED);
                             }
 
-                            if (new_extruder_count > 1) {
+                            if (new_is_multi_extruder || support_multi_nozzle) {
+                            //if (new_extruder_count > 1) {
                                 std::vector<std::vector<int>> unprintable_filament_vec;
                                 for (const std::set<int>& filamnt_ids : unprintable_filament_ids) {
                                     unprintable_filament_vec.emplace_back(std::vector<int>(filamnt_ids.begin(), filamnt_ids.end()));
@@ -5827,7 +6579,94 @@ int CLI::run(int argc, char **argv)
                                     mode = m_extra_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value;
                                 else
                                     mode = part_plate->get_real_filament_map_mode(m_print_config);
-                                if (mode < FilamentMapMode::fmmManual) {
+                                BOOST_LOG_TRIVIAL(info) << boost::format("%1% :filament map mode is %2% ") % __LINE__ %(int)mode;
+
+                                // 所有模式通用：若 CLI 传入了 extruder_nozzle_count + extruder_nozzle_volume_type，
+                                // 以此为准构造 extruder_nozzle_stats，优先级高于 on_volume_type_switch
+                                if (m_extra_config.has("extruder_nozzle_count") && m_extra_config.has("extruder_nozzle_volume_type")) {
+                                    std::vector<std::map<NozzleVolumeType, int>> extruder_nozzle_stats_maps(new_extruder_count, std::map<NozzleVolumeType, int>{});
+                                    std::vector<int> extruder_nozzle_counts = m_extra_config.option<ConfigOptionInts>("extruder_nozzle_count")->values;
+                                    std::vector<int> extruder_nozzle_volume_types = m_extra_config.option<ConfigOptionEnumsGeneric>("extruder_nozzle_volume_type")->values;
+                                    int nozzle_index = 0;
+                                    for (int e_index = 0; e_index < new_extruder_count; e_index++) {
+                                        std::map<NozzleVolumeType, int> nozzle_volume_type_maps;
+                                        for (int sub_index = 0; sub_index < extruder_nozzle_counts[e_index]; sub_index++) {
+                                            NozzleVolumeType vol_type = NozzleVolumeType(extruder_nozzle_volume_types[nozzle_index]);
+                                            nozzle_volume_type_maps[vol_type]++;
+                                            nozzle_index++;
+                                        }
+                                        extruder_nozzle_stats_maps[e_index] = std::move(nozzle_volume_type_maps);
+                                    }
+                                    nozzle_stats_obj.set_raw_stat(extruder_nozzle_stats_maps);
+                                } else {
+                                    // 未传入精细喷嘴配置时，退回到 nozzle_volume_type 同步
+                                    for (size_t eid = 0; eid < new_nozzle_volume_type.size(); ++eid) {
+                                        nozzle_stats_obj.on_volume_type_switch(eid, new_nozzle_volume_type[eid]);
+                                    }
+                                }
+                                m_print_config.option<ConfigOptionStrings>("extruder_nozzle_stats", true)->values =
+                                    save_extruder_nozzle_stats_to_string(nozzle_stats_obj.get_raw_stat());
+
+                                {
+                                    static const char* nvt_names[] = {"Standard", "HighFlow", "Hybrid"};
+                                    const auto& raw_stat = nozzle_stats_obj.get_raw_stat();
+                                    BOOST_LOG_TRIVIAL(info) << "[nozzle_stats_obj] extruder count: " << raw_stat.size();
+                                    for (size_t ei = 0; ei < raw_stat.size(); ++ei) {
+                                        for (const auto& kv : raw_stat[ei]) {
+                                            int type_idx = (int)kv.first;
+                                            const char* type_name = (type_idx >= 0 && type_idx <= 2) ? nvt_names[type_idx] : "Unknown";
+                                            BOOST_LOG_TRIVIAL(info) << "[nozzle_stats_obj]   extruder[" << ei << "] " << type_name << " x" << kv.second;
+                                        }
+                                    }
+                                }
+
+                                // Common: sanitize filament_map -1 values for all modes
+                                std::vector<int> filament_maps;
+                                if (m_extra_config.option<ConfigOptionInts>("filament_map")) {
+                                    filament_maps = m_extra_config.option<ConfigOptionInts>("filament_map")->values;
+                                    int default_value = -1;
+                                    bool has_invalid_value = false;
+                                    for (int f_index = 0; f_index < filament_maps.size(); f_index++)
+                                    {
+                                        if (filament_maps[f_index] != -1)
+                                        {
+                                            if (default_value == -1)
+                                                default_value = filament_maps[f_index];
+                                            else
+                                                continue;
+                                        }
+                                        else
+                                            has_invalid_value = true;
+
+                                        if (has_invalid_value && (default_value != -1))
+                                            break;
+                                    }
+                                    BOOST_LOG_TRIVIAL(info) << boost::format("%1% :filament map default_value %2%, has_invalid_value %3% ") % __LINE__ %default_value %has_invalid_value;
+
+                                    if (has_invalid_value)
+                                    {
+                                        for (int f_index = 0; f_index < filament_maps.size(); f_index++)
+                                        {
+                                            if (filament_maps[f_index] == -1)
+                                            {
+                                                if (default_value != -1) {
+                                                    filament_maps[f_index] = default_value;
+                                                    BOOST_LOG_TRIVIAL(info) << boost::format("plate %1% : set filament_map of filament %2% to first value %3%.")% (index + 1) %(f_index+1) %default_value;
+                                                }
+                                                else {
+                                                    filament_maps[f_index] = 1;
+                                                    BOOST_LOG_TRIVIAL(info) << boost::format("plate %1% : set filament_map of filament %2% to default value 1.")% (index + 1) %(f_index+1);
+                                                }
+                                            }
+                                        }
+                                        m_extra_config.option<ConfigOptionInts>("filament_map")->values = filament_maps;
+                                    }
+                                    part_plate->set_filament_maps(filament_maps);
+                                }
+                                else
+                                    filament_maps = part_plate->get_real_filament_maps(m_print_config);
+
+                                if (is_auto_filament_map_mode(mode)) {
                                     std::vector<int> conflict_filament_vector;
                                     for (int index = 0; index < new_extruder_count; index++)
                                     {
@@ -5860,13 +6699,67 @@ int CLI::run(int argc, char **argv)
                                     }
                                 }
                                 else {
-                                    std::vector<int> filament_maps;
-                                    if (m_extra_config.option<ConfigOptionInts>("filament_map")) {
-                                        filament_maps = m_extra_config.option<ConfigOptionInts>("filament_map")->values;
-                                        part_plate->set_filament_maps(filament_maps);
+                                    std::vector<int> filament_nozzle_maps;
+                                    std::vector<int> filament_volume_maps;  // TODO: print with multi volume types
+
+                                    if (support_multi_nozzle && (mode == fmmManual || mode == fmmNozzleManual) && (plate_to_slice != 0)) {
+                                        /*
+                                        1. filament_volume_map：提供给分组算法，构造分组结果
+                                        2. filament_nozzle_map ：提供给分组算法，构造分组结果
+                                        2. extrduer_nozzle_count, extruder_nozzle_volume_type : 用来构造 extruder_nozzle_stats
+                                        */
+
+                                        // 完全由输入参数指定分组结果，参数缺失时需要报错
+                                        if (mode == FilamentMapMode::fmmNozzleManual &&
+                                            (!m_extra_config.has("filament_volume_map") || !m_extra_config.has("filament_nozzle_map") ||
+                                             !m_extra_config.has("extruder_nozzle_count") || !m_extra_config.has("extruder_nozzle_volume_type") || !m_extra_config.has("filament_map"))) {
+                                            BOOST_LOG_TRIVIAL(error)
+                                                << boost::format("%1%, can not find "
+                                                                 "filament_volume_map/filament_nozzle_map/extruder_nozzle_count/extruder_nozzle_volume_type/filament_map under "
+                                                                 "Nozzle Manual mode") %
+                                                       __LINE__;
+                                            record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+                                            flush_and_exit(CLI_INVALID_PARAMS);
+                                        }
+
+                                        if (mode == fmmManual) {
+                                            // 如果没有传递volume_map，根据nozzle_volume_map自行构造
+                                            std::vector<NozzleVolumeType> using_nozzle_volume_type = new_nozzle_volume_type;
+                                            for (int e_index = 0; e_index < new_extruder_count; e_index++) {
+                                                // 若存在多种流量，则设置为hybrid
+                                                if (nozzle_stats_obj.get_raw_stat()[e_index].size() > 1) {
+                                                    using_nozzle_volume_type[e_index] = nvtHybrid;
+                                                    BOOST_LOG_TRIVIAL(info) << boost::format("%1% : extruder %2%, set nozzle_volume_type to hybrid ") % __LINE__ % (e_index + 1);
+                                                }
+                                            }
+                                            std::vector<int> &filament_volume_maps = m_extra_config.option<ConfigOptionInts>("filament_volume_map", true)->values;
+                                            std::vector<int> &filament_maps        = m_extra_config.option<ConfigOptionInts>("filament_map")->values;
+                                            // 缺省使用标准流量打印
+                                            filament_volume_maps.resize(filament_count, (int)(nvtStandard));
+                                            for (int f_index = 0; f_index < filament_count; f_index++) {
+                                                int f_extruder_index = filament_maps[f_index] - 1;
+                                                if (using_nozzle_volume_type[f_extruder_index] != nvtHybrid) {
+                                                    filament_volume_maps[f_index] = int(using_nozzle_volume_type[f_extruder_index]);
+                                                    BOOST_LOG_TRIVIAL(info) << boost::format("%1% : filament %2% extruder %3%, set filament_volume_map to %4% ") % __LINE__ %(f_index + 1) % (f_extruder_index + 1) % filament_volume_maps[f_index];
+                                                }
+                                            }
+                                        }
+
+                                        if (m_extra_config.has("filament_volume_map")) {
+                                            filament_volume_maps = m_extra_config.option<ConfigOptionInts>("filament_volume_map")->values;
+                                            part_plate->set_filament_volume_maps(filament_volume_maps);
+                                        }
+                                        if (m_extra_config.has("filament_nozzle_map")) {
+                                            filament_nozzle_maps = m_extra_config.option<ConfigOptionInts>("filament_nozzle_map")->values;
+                                            part_plate->set_filament_nozzle_maps(filament_nozzle_maps);
+                                        }
                                     }
-                                    else
-                                        filament_maps = part_plate->get_real_filament_maps(m_print_config);
+                                    else if (!support_multi_nozzle && (mode == fmmNozzleManual)) {
+                                        BOOST_LOG_TRIVIAL(error)
+                                            << boost::format("%1%, Nozzle Manual mode not supported for %2%") % __LINE__ %new_printer_name;
+                                        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, index + 1, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+                                        flush_and_exit(CLI_INVALID_PARAMS);
+                                    }
 
                                     for (int index = 0; index < filament_maps.size(); index++)
                                     {
@@ -5912,15 +6805,31 @@ int CLI::run(int argc, char **argv)
                         //BOOST_LOG_TRIVIAL(info) << boost::format("print_volume {%1%,%2%,%3%}->{%4%, %5%, %6%}, has %7% printables") % print_volume.min(0) % print_volume.min(1)
                         //    % print_volume.min(2) % print_volume.max(0) % print_volume.max(1) % print_volume.max(2) % count << std::endl;
 #endif
+                        if (is_bbl_3mf && !no_check && load_filament_count == 0)
+                        {
+                            //set filament_prime_volume to 45 when uploading
+                            ConfigOptionFloats *filament_prime_volume_option = m_print_config.option<ConfigOptionFloats>("filament_prime_volume");
+                            int temp_count = filament_prime_volume_option->values.size();
+                            for (int temp_index = 0; temp_index < temp_count; temp_index++)
+                            {
+                                filament_prime_volume_option->values[temp_index] = 45.f;
+                            }
+                        }
                         DynamicPrintConfig new_print_config = m_print_config;
                         new_print_config.apply(*part_plate->config());
                         new_print_config.apply(m_extra_config, true);
+                        if (m_print_config.option<ConfigOptionFloat>("layer_height"))
+                            sliced_info.layer_height = m_print_config.option<ConfigOptionFloat>("layer_height")->value;
+                        if (m_print_config.option<ConfigOptionInt>("wall_loops"))
+                            sliced_info.wall_loops = m_print_config.option<ConfigOptionInt>("wall_loops")->value;
+                        if (m_print_config.option<ConfigOptionPercent>("sparse_infill_density"))
+                            sliced_info.sparse_infill_density = m_print_config.option<ConfigOptionPercent>("sparse_infill_density")->value;
                         if (new_extruder_count > 1) {
                             FilamentMapMode map_mode = fmmAutoForFlush;
                             if (new_print_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode"))
                                 map_mode = new_print_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value;
 
-                            if (map_mode < fmmManual) {
+                            if (is_auto_filament_map_mode(map_mode)) {
                                 //set default params for auto map
                                 std::vector<std::string> extruder_ams_count(new_extruder_count, "");
                                 std::vector<std::vector<DynamicPrintConfig>> extruder_filament_info(new_extruder_count, std::vector<DynamicPrintConfig>());
@@ -5929,10 +6838,12 @@ int CLI::run(int argc, char **argv)
                                 const ConfigOptionStrings* filament_type  = dynamic_cast<const ConfigOptionStrings *>(m_print_config.option("filament_type"));
                                 std::vector<std::string> types = filament_type ? filament_type->vserialize() : std::vector<std::string>{"PLA"};
 
+                                int estimate_slots = estimate_mode ? 8 : 4;
+                                std::string estimate_ams_str = estimate_mode ? "1#0|4#2" : "1#0|4#1";
                                 for (int e_index = 0; e_index < new_extruder_count; e_index++)
                                 {
-                                    extruder_ams_count[e_index] = "1#0|4#1";
-                                    for (int color_index = 0; color_index < 4; color_index++)
+                                    extruder_ams_count[e_index] = estimate_ams_str;
+                                    for (int color_index = 0; color_index < estimate_slots; color_index++)
                                     {
                                         DynamicPrintConfig temp_config;
                                         std::vector<std::string> temp_colors(1, "#FFFFFFFF");
@@ -5943,9 +6854,11 @@ int CLI::run(int argc, char **argv)
                                         if (filament_type)
                                             temp_types[0]  = types[color_count % types.size()];
 
-                                        temp_config.option<ConfigOptionStrings>("filament_colour", true)->values = temp_colors;
-                                        temp_config.option<ConfigOptionStrings>("filament_type", true)->values = temp_types;
-                                        temp_config.option<ConfigOptionBools>("filament_is_support",true)->values = { 0 };
+                                        temp_config.set_key_value("filament_colour",new ConfigOptionStrings(temp_colors));
+                                        temp_config.set_key_value("filament_type", new ConfigOptionStrings(temp_types));
+                                        temp_config.set_key_value("filament_is_support", new ConfigOptionBools({false}));
+                                        temp_config.set_key_value("tray_name", new ConfigOptionStrings({"A1"}));
+
                                         extruder_filament_info[e_index].push_back(std::move(temp_config));
                                         color_count++;
                                     }
@@ -5955,14 +6868,29 @@ int CLI::run(int argc, char **argv)
                             }
                         }
 
+                        if(!new_print_config.has("nozzle_volume_type")) {
+                            //set default nozzle_volume_type
+                            ConfigOptionEnumsGeneric* final_nozzle_volume_type_opt = new_print_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true);
+                            final_nozzle_volume_type_opt->values.resize(new_extruder_count, nvtStandard);
+                        }
+
                         //set filament_map
                         std::vector<int>& final_filament_maps = new_print_config.option<ConfigOptionInts>("filament_map", true)->values;
+                        std::vector<int>& final_volume_maps = new_print_config.option<ConfigOptionInts>("filament_volume_map", true)->values;
+                        int default_extruder_id = 1; // 1 based;
                         if (final_filament_maps.size() < filament_count)
-                            final_filament_maps.resize(filament_count, 1);
+                            final_filament_maps.resize(filament_count, default_extruder_id);
+                        if (final_volume_maps.size() < filament_count)
+                            final_volume_maps.resize(filament_count, new_print_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values[default_extruder_id - 1]); // default use volume type for left extruder
                         if (new_extruder_count == 1) {
-                            for (int index = 0; index < filament_count; index++)
-                                final_filament_maps[index] = 1;
+                            for (int index = 0; index < filament_count; index++) {
+                                final_filament_maps[index] = default_extruder_id;
+                                final_volume_maps[index] = new_print_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values[default_extruder_id - 1];
+                            }
+                            part_plate->set_filament_maps(final_filament_maps);
+                            part_plate->set_filament_volume_maps(final_volume_maps);
                         }
+
                         print->apply(model, new_print_config);
                         BOOST_LOG_TRIVIAL(info) << boost::format("set no_check to %1%:")%no_check;
                         print->set_no_check_flag(no_check);//BBS
@@ -6161,16 +7089,27 @@ int CLI::run(int argc, char **argv)
                                     else {
                                         if (!opengl_valid)
                                             opengl_valid = init_opengl_and_colors(model, colors);
-                                        outfile = print_fff->export_gcode(outfile, gcode_result, cli_generate_thumbnails);
+                                        outfile = opengl_valid ? print_fff->export_gcode(outfile, gcode_result, cli_generate_thumbnails) : print_fff->export_gcode(outfile, gcode_result, nullptr);
                                     }
                                     slice_time[TIME_USING_CACHE] = slice_time[TIME_USING_CACHE] + ((long long)Slic3r::Utils::get_current_milliseconds_time_utc() - temp_time);
                                     BOOST_LOG_TRIVIAL(info) << "export_gcode finished: time_using_cache update to " << slice_time[TIME_USING_CACHE] << " secs.";
 
                                     if (gcode_result && gcode_result->gcode_check_result.error_code) {
+                                        BOOST_LOG_TRIVIAL(error) << "plate " << index + 1 << ": found gcode unprintable! gcode_result->gcode_check_result.error_code = "
+                                                << gcode_result->gcode_check_result.error_code << std::endl;
                                         //found gcode error
-                                        BOOST_LOG_TRIVIAL(error) << "plate " << index + 1 << ": found gcode in unprintable area of multi extruder printers!" << std::endl;
-                                        record_exit_reson(outfile_dir, CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, index + 1, cli_errors[CLI_GCODE_PATH_IN_UNPRINTABLE_AREA], sliced_info);
-                                        flush_and_exit(CLI_GCODE_PATH_IN_UNPRINTABLE_AREA);
+                                        if (gcode_result->gcode_check_result.error_code & 0b1100) {
+                                            record_exit_reson(outfile_dir, CLI_GCODE_PATH_OUTSIDE, index + 1, cli_errors[CLI_GCODE_PATH_OUTSIDE], sliced_info);
+                                            flush_and_exit(CLI_GCODE_PATH_OUTSIDE);
+                                        }
+                                        else if (gcode_result->gcode_check_result.error_code & 0b10000) {
+                                            record_exit_reson(outfile_dir, CLI_GCODE_IN_WRAPPING_DETECT_AREA, index + 1, cli_errors[CLI_GCODE_IN_WRAPPING_DETECT_AREA], sliced_info);
+                                            flush_and_exit(CLI_GCODE_IN_WRAPPING_DETECT_AREA);
+                                        }
+                                        else if (gcode_result->gcode_check_result.error_code & 0b00011) {
+                                            record_exit_reson(outfile_dir, CLI_GCODE_PATH_IN_UNPRINTABLE_AREA, index + 1, cli_errors[CLI_GCODE_PATH_IN_UNPRINTABLE_AREA], sliced_info);
+                                            flush_and_exit(CLI_GCODE_PATH_IN_UNPRINTABLE_AREA);
+                                        }
                                     }
 
                                     if (gcode_result && gcode_result->filament_printable_reuslt.has_value()) {
@@ -6207,10 +7146,10 @@ int CLI::run(int argc, char **argv)
                                 }
 #endif
                                 if (export_slicedata) {
-                                    BOOST_LOG_TRIVIAL(info) << "plate "<< index+1<< ":will export Slicing data to " << export_slice_data_dir;
+                                    BOOST_LOG_TRIVIAL(info) << boost::format("plate %1% will export Slicing data to %2%")%(index+1) %export_slice_data_dir;
                                     std::string plate_dir = export_slice_data_dir+"/"+std::to_string(index+1);
                                     bool with_space = (get_logging_level() >= 4)?true:false;
-                                    int ret = print->export_cached_data(plate_dir, with_space);
+                                    int ret = print->export_cached_data(plate_dir, sliced_plate_info.obj_cached_cnt, with_space);
                                     if (ret) {
                                         BOOST_LOG_TRIVIAL(error) << "plate "<< index+1<< ": export Slicing data error, ret=" << ret;
                                         export_slicedata_error = true;
@@ -6219,6 +7158,7 @@ int CLI::run(int argc, char **argv)
                                         record_exit_reson(outfile_dir, ret, index+1, cli_errors[ret], sliced_info);
                                         flush_and_exit(ret);
                                     }
+                                    BOOST_LOG_TRIVIAL(info) << boost::format("plate %1% exported %2% objects")%(index+1) %(sliced_plate_info.obj_cached_cnt);
                                 }
                                 end_time = (long long)Slic3r::Utils::get_current_milliseconds_time_utc();
                                 sliced_plate_info.sliced_time = end_time - start_time;
@@ -6233,7 +7173,7 @@ int CLI::run(int argc, char **argv)
                                 auto it_wipe = std::find_if(time_mode.roles_times.begin(), time_mode.roles_times.end(), [](const std::pair<ExtrusionRole, float>& item) { return ExtrusionRole::erWipeTower == item.first; });
                                 sliced_plate_info.total_predication = time_mode.time;
                                 sliced_plate_info.main_predication = time_mode.time - time_mode.prepare_time;
-                                sliced_plate_info.filament_change_times = print_estimated_stat.total_filament_changes;
+                                sliced_plate_info.filament_change_times = print_estimated_stat.total_flush_filament_changes;
                                 if (it_wipe != time_mode.roles_times.end()) {
                                     //filament changes time will be included in prime tower time later
                                     //ConfigOptionFloat* machine_load_filament_time_opt = m_print_config.option<ConfigOptionFloat>("machine_load_filament_time");
@@ -6245,19 +7185,29 @@ int CLI::run(int argc, char **argv)
                                 if (it_flush != time_mode.roles_times.end()) {
                                     sliced_plate_info.main_predication -= it_flush->second;
                                 }
+                                sliced_plate_info.feature_type_times.clear();
+                                sliced_plate_info.feature_type_times.reserve(time_mode.roles_times.size() + 1);
+                                for (const std::pair<ExtrusionRole, float>& role_time : time_mode.roles_times)
+                                    append_feature_type_time(sliced_plate_info.feature_type_times, ExtrusionEntity::role_to_string(role_time.first), role_time.second);
+                                for (const std::pair<EMoveType, float>& move_time : time_mode.moves_times) {
+                                    if (move_time.first == EMoveType::Travel) {
+                                        append_feature_type_time(sliced_plate_info.feature_type_times, "Travel", move_time.second);
+                                        break;
+                                    }
+                                }
                                 bool has_tool_change = false;
                                 auto custom_gcodes_iter = model.plates_custom_gcodes.find(index);
                                 if (custom_gcodes_iter != model.plates_custom_gcodes.end())
                                 {
                                     CustomGCode::Info custom_gcodes = custom_gcodes_iter->second;
-                                    for (const Item& custom_gcode : custom_gcodes.gcodes)
+                                    for (const CustomGCode::Item& custom_gcode : custom_gcodes.gcodes)
                                         if (custom_gcode.type == CustomGCode::ToolChange) {
                                             has_tool_change = true;
                                             break;
                                         }
                                 }
                                 if (has_tool_change)
-                                    sliced_plate_info.layer_filament_change = print_estimated_stat.total_filament_changes;
+                                    sliced_plate_info.layer_filament_change = print_estimated_stat.total_flush_filament_changes;
 
                                 //filaments
                                 auto* filament_ids = dynamic_cast<const ConfigOptionStrings*>(m_print_config.option("filament_ids"));
@@ -7491,10 +8441,10 @@ extern "C" {
 
 //BBS: register default exception handler
 #if BBL_RELEASE_TO_PUBLIC
-        SET_DEFULTER_HANDLER();
+        //SET_DEFULTER_HANDLER();
 #else
         //AddVectoredExceptionHandler(1, CBaseException::UnhandledExceptionFilter);
-        SET_DEFULTER_HANDLER();
+        //SET_DEFULTER_HANDLER();
 #endif
         std::set_new_handler([]() {
             int *a = nullptr;

@@ -21,14 +21,19 @@
 #include <boost/cast.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/filesystem.hpp>
+#include <mutex>
 
 #include "MainFrame.hpp"
+#include "UxProgramTermsDialog.hpp"
 #include <boost/dll.hpp>
 #include <slic3r/GUI/Widgets/WebView.hpp>
 #include <slic3r/Utils/Http.hpp>
 #include <libslic3r/miniz_extension.hpp>
 #include <libslic3r/Utils.hpp>
+#include <tbb/parallel_for.h>
 #include "CreatePresetsDialog.hpp"
+
+#define PARALLEL_READ 1
 
 using namespace nlohmann;
 
@@ -410,7 +415,7 @@ void GuideFrame::OnScriptMessage(wxWebViewEvent &evt)
             //wxString strJS = wxString::Format("HandleStudio(%s)", m_Res.dump(-1, ' ', false, json::error_handler_t::ignore));
             wxString strJS = wxString::Format("HandleStudio(%s)", m_Res.dump(-1, ' ', true));
 
-            BOOST_LOG_TRIVIAL(trace) << "GuideFrame::OnScriptMessage;request_userguide_profile:" << strJS.c_str();
+            // BOOST_LOG_TRIVIAL(trace) << "GuideFrame::OnScriptMessage;request_userguide_profile:" << strJS.c_str();
             wxGetApp().CallAfter([this,strJS] { RunScript(strJS); });
         }
         else if (strCmd == "request_custom_filaments") {
@@ -515,6 +520,13 @@ void GuideFrame::OnScriptMessage(wxWebViewEvent &evt)
             std::string strUrl = j["url"];
 
             wxLaunchDefaultBrowser(strUrl);
+        }
+        else if (strCmd == "show_ux_program_terms")
+        {
+            wxGetApp().CallAfter([this] {
+                UxProgramTermsDialog dlg(this);
+                dlg.ShowModal();
+            });
         }
     } catch (std::exception &e) {
         // wxMessageBox(e.what(), "json Exception", MB_OK);
@@ -641,11 +653,12 @@ int GuideFrame::SaveProfile()
     //privacy
     if (m_PrivacyUse == "true") {
         m_MainPtr->app_config->set(std::string(m_SectionName.mb_str()), "privacyuse", true);
-    } 
+    }
     else if (m_PrivacyUse == "false")
         m_MainPtr->app_config->set(std::string(m_SectionName.mb_str()), "privacyuse", false);
 
     m_MainPtr->app_config->set("region", m_Region);
+    wxGetApp().update_log_sink_region();
 
     //finish
     if (m_GuideFinish)
@@ -724,9 +737,9 @@ int GuideFrame::SaveProfile()
         CopyDir(rsrc_vendor_dir,vendor_dir);
     }*/
 
-    std::string strAll = m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore);
+    /*std::string strAll = m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore);
 
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "before save to app_config: "<< std::endl<<strAll;
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "before save to app_config: "<< std::endl<<strAll;*/
 
     //set filaments to app_config
     const std::string &section_name = AppConfig::SECTION_FILAMENTS;
@@ -884,10 +897,15 @@ bool GuideFrame::apply_config(AppConfig *app_config, PresetBundle *preset_bundle
                 variant = *model_it.second.begin();
                 if (model_it.second.size() > 1) {
                     if (printer_profile.models.size() > 0) {
-                        const VendorProfile::PrinterModel& printer_model = *std::find_if(printer_profile.models.begin(), printer_profile.models.end(),
-                            [id = model_it.first](auto& m) { return m.id == id; });
-                        for (auto& vt : printer_model.variants) {
-                            if (std::find(model_it.second.begin(), model_it.second.end(), vt.name) != model_it.second.end()) { variant = vt.name; break; }
+                        auto it = std::find_if(printer_profile.models.begin(), printer_profile.models.end(), [id = model_it.first](auto &m) { return m.id == id; });
+                        if (it != printer_profile.models.end()) {
+                            const VendorProfile::PrinterModel& printer_model = *it;
+                            for (auto &vt : printer_model.variants) {
+                                if (std::find(model_it.second.begin(), model_it.second.end(), vt.name) != model_it.second.end()) {
+                                    variant = vt.name;
+                                    break;
+                                }
+                            }
                         }
                     }
                     else if (variant != PresetBundle::BBL_DEFAULT_PRINTER_VARIANT){
@@ -1028,8 +1046,9 @@ bool GuideFrame::run(bool& config_applied)
 
 int GuideFrame::GetFilamentInfo( std::string VendorDirectory, json & pFilaList, std::string filepath, std::string &sVendor, std::string &sType)
 {
-    //GetStardardFilePath(filepath);
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " GetFilamentInfo:VendorDirectory - " << VendorDirectory << ", Filepath - "<<filepath;
+    std::string VendorDir_safe = PathSanitizer::sanitize(VendorDirectory);
+    std::string filepath_safe = PathSanitizer::sanitize(filepath);
+    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " GetFilamentInfo:VendorDirectory - " << VendorDir_safe << ", Filepath - " << filepath_safe;
 
     try {
         boost::nowide::ifstream ifs(filepath);
@@ -1040,7 +1059,7 @@ int GuideFrame::GetFilamentInfo( std::string VendorDirectory, json & pFilaList, 
             if (jLocal.contains("filament_vendor"))
                 sVendor = jLocal["filament_vendor"][0];
             else {
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath << " - Not Contains filament_vendor";
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath_safe << " - Not Contains filament_vendor";
             }
         }
 
@@ -1048,7 +1067,7 @@ int GuideFrame::GetFilamentInfo( std::string VendorDirectory, json & pFilaList, 
             if (jLocal.contains("filament_type"))
                 sType = jLocal["filament_type"][0];
             else {
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath << " - Not Contains filament_type";
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath_safe << " - Not Contains filament_type";
             }
         }
 
@@ -1063,19 +1082,19 @@ int GuideFrame::GetFilamentInfo( std::string VendorDirectory, json & pFilaList, 
                 }
 
                 std::string FPath = pFilaList[FName]["sub_path"];
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Before Format Inherits Path: VendorDirectory - " << VendorDirectory << ", sub_path - " << FPath;
-                std::string strNewFile = VendorDirectory + "/" + FPath;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Before Format Inherits Path: VendorDirectory - " << VendorDir_safe << ", sub_path - " << FPath;
+                std::string             strNewFile = VendorDirectory + "/" + FPath;
                 boost::filesystem::path inherits_path(strNewFile);
 
                 //boost::filesystem::path nf(strNewFile.c_str());
                 if (boost::filesystem::exists(inherits_path))
                     return GetFilamentInfo(VendorDirectory,pFilaList, inherits_path.string(), sVendor, sType);
                 else {
-                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " inherits File Not Exist: " << inherits_path;
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " inherits File Not Exist: " << PathSanitizer::sanitize(inherits_path);
                     return -1;
                 }
             } else {
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath << " - Not Contains inherits";
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << filepath_safe << " - Not Contains inherits";
                 if (sType == "") {
                     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "sType is Empty";
                     return -1;
@@ -1089,14 +1108,14 @@ int GuideFrame::GetFilamentInfo( std::string VendorDirectory, json & pFilaList, 
             return 0;
     }
     catch(nlohmann::detail::parse_error &err) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse "<<filepath <<" got a nlohmann::detail::parse_error, reason = " << err.what();
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << filepath_safe << " got a nlohmann::detail::parse_error, reason = " << err.what();
         return -1;
     }
     catch (std::exception &e)
     {
         // wxLogMessage("GUIDE: load_profile_error  %s ", e.what());
         // wxMessageBox(e.what(), "", MB_OK);
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": parse " << filepath <<" got exception: "<<e.what();
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << filepath_safe << " got exception: " << e.what();
         return -1;
     }
 
@@ -1162,48 +1181,35 @@ int GuideFrame::LoadProfileData()
         boost::filesystem::path               myPath(targetPath);
         boost::filesystem::directory_iterator endIter;
         for (boost::filesystem::directory_iterator iter(myPath); iter != endIter; iter++) {
-            if (boost::filesystem::is_directory(*iter)) {
-                // cout << "is dir" << endl;
-                // cout << iter->path().string() << endl;
-            } else {
-                // cout << "is a file" << endl;
-                // cout << iter->path().string() << endl;
+            if (boost::filesystem::is_directory(*iter)) continue;
 
-                wxString strVendor    = from_u8(iter->path().string()).BeforeLast('.');
-                strVendor             = strVendor.AfterLast('\\');
-                strVendor             = strVendor.AfterLast('/');
-                wxString strExtension = from_u8(iter->path().string()).AfterLast('.').Lower();
+            wxString strVendor    = from_u8(iter->path().string()).BeforeLast('.');
+            strVendor             = strVendor.AfterLast('\\');
+            strVendor             = strVendor.AfterLast('/');
+            wxString strExtension = from_u8(iter->path().string()).AfterLast('.').Lower();
 
-                if (w2s(strVendor) == PresetBundle::BBL_BUNDLE && strExtension.CmpNoCase("json") == 0) LoadProfileFamily(w2s(strVendor), iter->path().string());
-            }
-            if (m_destroy)
-                return 0;
+            if (w2s(strVendor) == PresetBundle::BBL_BUNDLE && strExtension.CmpNoCase("json") == 0) LoadProfileFamily(w2s(strVendor), iter->path().string());
+            if (m_destroy) return 0;
         }
 
         // string                                others_targetPath = rsrc_vendor_dir.string();
         boost::filesystem::directory_iterator others_endIter;
         for (boost::filesystem::directory_iterator iter(rsrc_vendor_dir); iter != others_endIter; iter++) {
-            if (boost::filesystem::is_directory(*iter)) {
-                // cout << "is dir" << endl;
-                // cout << iter->path().string() << endl;
-            } else {
-                // cout << "is a file" << endl;
-                // cout << iter->path().string() << endl;
-                wxString strVendor    = from_u8(iter->path().string()).BeforeLast('.');
-                strVendor             = strVendor.AfterLast('\\');
-                strVendor             = strVendor.AfterLast('/');
-                wxString strExtension = from_u8(iter->path().string()).AfterLast('.').Lower();
+            if (boost::filesystem::is_directory(*iter)) continue;
 
-                if (w2s(strVendor) != PresetBundle::BBL_BUNDLE && strExtension.CmpNoCase("json") == 0) LoadProfileFamily(w2s(strVendor), iter->path().string());
-            }
-            if (m_destroy)
-                return 0;
+            wxString strVendor    = from_u8(iter->path().string()).BeforeLast('.');
+            strVendor             = strVendor.AfterLast('\\');
+            strVendor             = strVendor.AfterLast('/');
+            wxString strExtension = from_u8(iter->path().string()).AfterLast('.').Lower();
+
+            if (w2s(strVendor) != PresetBundle::BBL_BUNDLE && strExtension.CmpNoCase("json") == 0) LoadProfileFamily(w2s(strVendor), iter->path().string());
+            if (m_destroy) return 0;
         }
 
         //sync to web
         std::string strAll = m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore);
 
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished, json contents: " << std::endl << strAll;
+        // BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished, json contents: " << std::endl << strAll;
         json m_Res           = json::object();
         m_Res["command"]     = "userguide_profile_load_finish";
         m_Res["sequence_id"] = "10001";
@@ -1318,7 +1324,7 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
     // wxString strFolder = strFilePath.BeforeLast(boost::filesystem::path::preferred_separator);
     boost::filesystem::path file_path(strFilePath);
     boost::filesystem::path vendor_dir = boost::filesystem::absolute(file_path.parent_path() / strVendor).make_preferred();
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  vendor path %1%.") % vendor_dir.string();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  vendor path %1%.") % PathSanitizer::sanitize(vendor_dir);
     try {
         // wxLogMessage("GUIDE: json_path1  %s", w2s(strFilePath));
 
@@ -1333,6 +1339,8 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  got %1% machine models") % nsize;
 
         for (int n = 0; n < nsize; n++) {
+            if(m_destroy) return 0;
+
             json OneModel = pmodels.at(n);
 
             OneModel["model"] = OneModel["name"];
@@ -1370,6 +1378,35 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
         json pmachine = jLocal["machine_list"];
         nsize         = pmachine.size();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  got %1% machines") % nsize;
+#if PARALLEL_READ
+        std::mutex mutex;
+        tbb::parallel_for(tbb::blocked_range<int>(0, nsize), [this, &pmachine, &vendor_dir, &mutex](const tbb::blocked_range<int> &range) {
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                if(m_destroy) return;
+                json OneMachine = pmachine.at(i);
+
+                std::string s1 = OneMachine["name"];
+                std::string s2 = OneMachine["sub_path"];
+
+                // wxString ModelFilePath = wxString::Format("%s\\%s\\%s", strFolder, strVendor, s2);
+                boost::filesystem::path sub_path = boost::filesystem::absolute(vendor_dir / s2).make_preferred();
+                if (!boost::filesystem::exists(sub_path)) continue;
+
+                std::string             sub_file = sub_path.string();
+                boost::nowide::ifstream ifs(sub_file);
+                json                    pm;
+                ifs >> pm;
+
+                std::string strInstant = pm["instantiation"];
+                if (strInstant.compare("true") == 0) {
+                    OneMachine["model"]  = pm["printer_model"];
+                    OneMachine["nozzle"] = pm["nozzle_diameter"][0];
+                    std::lock_guard<std::mutex> lock(mutex);
+                    m_ProfileJson["machine"][s1] = OneMachine;
+                }
+            }
+        });
+#else
         for (int n = 0; n < nsize; n++) {
             json OneMachine = pmachine.at(n);
 
@@ -1393,7 +1430,7 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
                 m_ProfileJson["machine"][s1]=OneMachine;
             }
         }
-
+#endif
         // BBS:Filament
         json pFilament = jLocal["filament_list"];
         json tFilaList = json::object();
@@ -1406,13 +1443,73 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
             std::string s2    = OneFF["sub_path"];
 
             tFilaList[s1] = OneFF;
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Vendor: " << strVendor <<", tFilaList Add: " << s1;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Vendor: " << strVendor << ", tFilaList Add: " << s1;
         }
 
-        int nFalse  = 0;
-        int nModel  = 0;
-        int nFinish = 0;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  got %1% filaments") % nsize;
+
+#if PARALLEL_READ
+        tbb::parallel_for(tbb::blocked_range<int>(0, nsize), [this, &tFilaList, &pFilament, &vendor_dir, &mutex](const tbb::blocked_range<int> &range) {
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                if(m_destroy) return;
+                json OneFF = pFilament.at(i);
+
+                std::string s1 = OneFF["name"];
+                std::string s2 = OneFF["sub_path"];
+
+                if (!m_ProfileJson["filament"].contains(s1)) {
+                    // wxString ModelFilePath = wxString::Format("%s\\%s\\%s", strFolder, strVendor, s2);
+                    boost::filesystem::path sub_path = boost::filesystem::absolute(vendor_dir / s2).make_preferred();
+                    if (!boost::filesystem::exists(sub_path)) continue;
+
+                    std::string             sub_file = sub_path.string();
+                    boost::nowide::ifstream ifs(sub_file);
+                    json                    pm;
+                    ifs >> pm;
+
+                    std::string strInstant = pm["instantiation"];
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Load Filament:" << s1 << ",Path:" << PathSanitizer::sanitize(sub_file) << ",instantiation：" << strInstant;
+
+                    if (strInstant == "true") {
+                        std::string sV;
+                        std::string sT;
+
+                        int nRet = GetFilamentInfo(vendor_dir.string(), tFilaList, sub_file, sV, sT);
+                        if (nRet != 0) {
+                            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Load Filament:" << s1 << ",GetFilamentInfo Failed, Vendor:" << sV << ",Type:" << sT;
+                            continue;
+                        }
+
+                        OneFF["vendor"] = sV;
+                        OneFF["type"]   = sT;
+
+                        OneFF["models"] = "";
+
+
+                        json pPrinters = pm["compatible_printers"];
+                        int nPrinter   = pPrinters.size();
+                        std::string ModelList = "";
+                        for (int i = 0; i < nPrinter; i++) {
+                            std::string sP = pPrinters.at(i);
+                            if (m_ProfileJson["machine"].contains(sP)) {
+                                std::string mModel   = m_ProfileJson["machine"][sP]["model"];
+                                std::string mNozzle  = m_ProfileJson["machine"][sP]["nozzle"];
+                                std::string NewModel = mModel + "++" + mNozzle;
+
+                                ModelList = (boost::format("%1%[%2%]") % ModelList % NewModel).str();
+                            }
+                        }
+
+                        OneFF["models"]   = ModelList;
+                        OneFF["selected"] = 0;
+                        std::lock_guard<std::mutex> lock(mutex);
+                        m_ProfileJson["filament"][s1] = OneFF;
+                    } else
+                        continue;
+                }
+            }
+        });
+#else
         for (int n = 0; n < nsize; n++) {
             json OneFF = pFilament.at(n);
 
@@ -1430,7 +1527,7 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
                 ifs >> pm;
 
                 std::string strInstant = pm["instantiation"];
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Load Filament:" << s1 << ",Path:" << sub_file << ",instantiation：" << strInstant;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "Load Filament:" << s1 << ",Path:" << PathSanitizer::sanitize(sub_file) << ",instantiation：" << strInstant;
 
                 if (strInstant == "true") {
                     std::string sV;
@@ -1472,11 +1569,36 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
 
             }
         }
+#endif
 
         // process
         json pProcess = jLocal["process_list"];
         nsize         = pProcess.size();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",  got %1% processes") % nsize;
+#if PARALLEL_READ
+        tbb::parallel_for(tbb::blocked_range<int>(0, nsize), [this, &pProcess, &vendor_dir, &mutex](const tbb::blocked_range<int> &range) {
+            for (auto i = range.begin(); i != range.end(); ++i) {
+                if(m_destroy) return;
+                json OneProcess = pProcess.at(i);
+
+                std::string s2 = OneProcess["sub_path"];
+                // wxString ModelFilePath = wxString::Format("%s\\%s\\%s", strFolder, strVendor, s2);
+                boost::filesystem::path sub_path = boost::filesystem::absolute(vendor_dir / s2).make_preferred();
+                if (!boost::filesystem::exists(sub_path)) continue;
+
+                std::string             sub_file = sub_path.string();
+                boost::nowide::ifstream ifs(sub_file);
+                json                    pm;
+                ifs >> pm;
+
+                std::string bInstall = pm["instantiation"];
+                if (bInstall == "true") {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    m_ProfileJson["process"].push_back(OneProcess);
+                }
+            }
+        });
+#else
         for (int n = 0; n < nsize; n++) {
             json OneProcess = pProcess.at(n);
 
@@ -1493,14 +1615,14 @@ int GuideFrame::LoadProfileFamily(std::string strVendor, std::string strFilePath
             std::string bInstall = pm["instantiation"];
             if (bInstall == "true") { m_ProfileJson["process"].push_back(OneProcess); }
         }
-
+#endif
     } catch (nlohmann::detail::parse_error &err) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << strFilePath << " got a nlohmann::detail::parse_error, reason = " << err.what();
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << PathSanitizer::sanitize(strFilePath) << " got a nlohmann::detail::parse_error, reason = " << err.what();
         return -1;
     } catch (std::exception &e) {
         // wxMessageBox(e.what(), "", MB_OK);
         // wxLogMessage("GUIDE: LoadFamily Error: %s", e.what());
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << strFilePath << " got exception: " << e.what();
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": parse " << PathSanitizer::sanitize(strFilePath) << " got exception: " << e.what();
         return -1;
     }
 

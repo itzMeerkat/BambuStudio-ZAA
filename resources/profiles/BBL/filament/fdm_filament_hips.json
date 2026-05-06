@@ -4,9 +4,6 @@
     "inherits": "fdm_filament_common",
     "from": "system",
     "instantiation": "false",
-    "additional_cooling_fan_speed": [
-        "0"
-    ],
     "cool_plate_temp": [
         "0"
     ],
@@ -39,6 +36,30 @@
     ],
     "filament_type": [
         "HIPS"
+    ],
+    "filament_adhesiveness_category": [
+        "798"
+    ],
+    "filament_dev_ams_drying_time": [
+        "12",
+        "12",
+        "12",
+        "12"
+    ],
+    "filament_dev_ams_drying_heat_distortion_temperature": [
+        "90"
+    ],
+    "filament_dev_drying_cooling_temperature": [
+        "75"
+    ],
+    "filament_dev_ams_drying_temperature": [
+        "65",
+        "80",
+        "65",
+        "75"
+    ],
+    "filament_dev_drying_softening_temperature": [
+        "80"
     ],
     "hot_plate_temp": [
         "90"
@@ -81,9 +102,6 @@
     ],
     "textured_plate_temp_initial_layer": [
         "90"
-    ],
-    "filament_adhesiveness_category": [
-        "798"
     ],
     "filament_end_gcode": [
         "; filament end gcode \n\n"

@@ -35,7 +35,7 @@ void GCodeEditor::reset(const Vec3d &position)
     m_current_pos[0] = float(position.x());
     m_current_pos[1] = float(position.y());
     m_current_pos[2] = float(position.z());
-    m_current_pos[4] = float(m_config.travel_speed.get_at(get_extruder_index(m_config, m_current_extruder)));
+    m_current_pos[4] = float(m_config.travel_speed.get_at(get_process_config_idx(m_config, m_current_extruder)));
     m_fan_speed = -1;
     m_additional_fan_speed = -1;
     m_current_fan_speed = -1;
@@ -69,6 +69,7 @@ static void mark_node_pos(
 
 
 std::string GCodeEditor::process_layer(std::string &&                       gcode,
+                                         bool&                               not_set_additional_fan,
                                          const size_t                         layer_id,
                                          std::vector<PerExtruderAdjustments> &per_extruder_adjustments,
                                          const std::vector<int> &             object_label,
@@ -86,7 +87,7 @@ std::string GCodeEditor::process_layer(std::string &&                       gcod
         // This is either an object layer or the very last print layer. Calculate cool down over the collected support layers
         // and one object layer.
         // record parse gcode info to per_extruder_adjustments
-        per_extruder_adjustments = this->parse_layer_gcode(m_gcode, m_current_pos, object_label, spiral_vase, layer_id > 0);
+        per_extruder_adjustments = this->parse_layer_gcode(m_gcode, not_set_additional_fan, m_current_pos, object_label, spiral_vase, layer_id > 0);
         out = m_gcode;
         m_gcode.clear();
     }
@@ -96,8 +97,8 @@ std::string GCodeEditor::process_layer(std::string &&                       gcod
 //native-resource://sandbox_fs/webcontent/resource/assets/img/41ecc25c56.png
 // Parse the layer G-code for the moves, which could be adjusted.
 // Return the list of parsed lines, bucketed by an extruder.
-std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
-    const std::string &gcode,
+std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(  const                           std::string &gcode,
+                                                                     bool&                           not_set_additional_fan,
                                                                      std::vector<float> &            current_pos,
                                                                      const std::vector<int> &        object_label,
                                                                      bool                            spiral_vase,
@@ -112,6 +113,13 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
         adj.cooling_slow_down_enabled = m_config.slow_down_for_layer_cooling.get_at(extruder_id);
         adj.slow_down_layer_time = float(m_config.slow_down_layer_time.get_at(extruder_id));
         adj.slow_down_min_speed           = float(m_config.slow_down_min_speed.get_at(extruder_id));
+
+        // Read ConsistentSurface cooling settings
+        if (m_config.cooling_slowdown_logic.values.size() > extruder_id)
+            adj.cooling_slowdown_logic = static_cast<CoolingSlowdownLogicType>(m_config.cooling_slowdown_logic.values[extruder_id]);
+        if (m_config.cooling_perimeter_transition_distance.values.size() > extruder_id)
+            adj.cooling_perimeter_transition_distance = float(m_config.cooling_perimeter_transition_distance.values[extruder_id]);
+
         map_extruder_to_per_extruder_adjustment[extruder_id] = i;
     }
 
@@ -158,6 +166,8 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
         } else if (boost::starts_with(sline, cooling_node_label)) {
             std::string sub = sline.substr(cooling_node_label.size());
             cooling_node_id = std::stoi(sub);
+        } else if (boost::contains(sline, ";not reset fan")){
+            not_set_additional_fan = true;
         }
 
         if (line.type) {
@@ -208,6 +218,8 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
 
             if (external_perimeter) {
                 line.type |= CoolingLine::TYPE_EXTERNAL_PERIMETER;
+                if (m_config.no_slow_down_for_cooling_on_outwalls.get_at(adjustment->extruder_id))
+                    line.type &= ~CoolingLine::TYPE_ADJUSTABLE; // Dont slowdown external perimeters for layer cooling flag
                 if (line.type & CoolingLine::TYPE_ADJUSTABLE && join_z_smooth && !spiral_vase) {
                     // BBS: collect outwall info
                     mark_node_pos(append_wall_ptr, line_idx, node_pos, object_label, cooling_node_id, object_id, adjustment);
@@ -307,6 +319,10 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
         } else if (boost::starts_with(sline, ";_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+        } else if (boost::starts_with(sline, ";_IRONING_FAN_START")) {
+            line.type = CoolingLine::TYPE_IRONING_FAN_START;
+        } else if (boost::starts_with(sline, ";_IRONING_FAN_END")) {
+            line.type = CoolingLine::TYPE_IRONING_FAN_END;
         } else if (boost::starts_with(sline, "G4 ")) {
             // Parse the wait time.
             line.type = CoolingLine::TYPE_G4;
@@ -325,6 +341,10 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             line.type = CoolingLine::TYPE_OBJECT_START;
         } else if (boost::starts_with(sline, "M625")) {
             line.type = CoolingLine::TYPE_OBJECT_END;
+        } else if (boost::contains(sline, ";set fan changing filament")) {
+            line.type = CoolingLine::TYPE_SET_FAN_CHANGING_FILAMENT;
+        } else if (boost::contains(sline, ";not set fan changing filament")) {
+            line.type = CoolingLine::TYPE_NOT_SET_FAN_CHANGING_FILAMENT;
         }
         if (line.type != 0)
             adjustment->lines.emplace_back(std::move(line));
@@ -338,6 +358,7 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
 std::string GCodeEditor::write_layer_gcode(
     // Source G-code for the current layer.
     const std::string                      &gcode,
+    const bool                             &not_set_additional_fan,
     // ID of the current layer, used to disable fan for the first n layers.
     size_t                                  layer_id,
     // Total time of this layer after slow down, used to control the fan.
@@ -365,6 +386,8 @@ std::string GCodeEditor::write_layer_gcode(
     new_gcode.reserve(gcode.size() * 2);
     bool overhang_fan_control= false;
     int  overhang_fan_speed   = 0;
+    bool ironing_fan_control  = false;
+    int  ironing_fan_speed    = 0;
     float pre_start_overhang_fan_time = 0.f;
 
     enum class SetFanType {
@@ -373,13 +396,16 @@ std::string GCodeEditor::write_layer_gcode(
         sfImmediatelyApply
     };
 
-    auto change_extruder_set_fan = [this, layer_id, layer_time, &new_gcode, &overhang_fan_control, &overhang_fan_speed, &pre_start_overhang_fan_time](SetFanType type) {
+    auto change_extruder_set_fan = [this, layer_id, layer_time, &new_gcode, &overhang_fan_control, &overhang_fan_speed, &ironing_fan_control, &ironing_fan_speed, &pre_start_overhang_fan_time, not_set_additional_fan](SetFanType type) {
 #define EXTRUDER_CONFIG(OPT) m_config.OPT.get_at(m_current_extruder)
         int fan_min_speed = EXTRUDER_CONFIG(fan_min_speed);
         int fan_speed_new = EXTRUDER_CONFIG(reduce_fan_stop_start_freq) ? fan_min_speed : 0;
         //BBS
         int additional_fan_speed_new = EXTRUDER_CONFIG(additional_cooling_fan_speed);
         int close_fan_the_first_x_layers = EXTRUDER_CONFIG(close_fan_the_first_x_layers);
+        int close_additional_fan_first_x_layers = EXTRUDER_CONFIG(close_additional_fan_first_x_layers);
+        int additional_fan_full_speed_layer = EXTRUDER_CONFIG(additional_fan_full_speed_layer);
+        int first_x_layer_fan_speed = EXTRUDER_CONFIG(first_x_layer_fan_speed);
         // Is the fan speed ramp enabled?
         int full_fan_speed_layer = EXTRUDER_CONFIG(full_fan_speed_layer);
         if (close_fan_the_first_x_layers <= 0 && full_fan_speed_layer > 0) {
@@ -405,19 +431,33 @@ std::string GCodeEditor::write_layer_gcode(
             //}
             overhang_fan_speed   = EXTRUDER_CONFIG(overhang_fan_speed);
             if (int(layer_id) >= close_fan_the_first_x_layers && int(layer_id) + 1 < full_fan_speed_layer) {
-                // Ramp up the fan speed from close_fan_the_first_x_layers to full_fan_speed_layer.
+                // Ramp up the fan speed from first_x_layer_part_fan_speed to the layer-time-based speed.
                 float factor = float(int(layer_id + 1) - close_fan_the_first_x_layers) / float(full_fan_speed_layer - close_fan_the_first_x_layers);
-                fan_speed_new    = std::clamp(int(float(fan_speed_new) * factor + 0.5f), 0, 255);
-                overhang_fan_speed = std::clamp(int(float(overhang_fan_speed) * factor + 0.5f), 0, 255);
+                int first_part_fan = EXTRUDER_CONFIG(first_x_layer_part_fan_speed);
+                fan_speed_new    = std::clamp(int(float(first_part_fan) * (1.0f - factor) + float(fan_speed_new) * factor + 0.5f), 0, 255);
+                overhang_fan_speed = std::clamp(int(float(first_part_fan) * (1.0f - factor) + float(overhang_fan_speed) * factor + 0.5f), 0, 255);
             }
-#undef EXTRUDER_CONFIG
+
             overhang_fan_control= overhang_fan_speed > fan_speed_new;
+            ironing_fan_speed   = EXTRUDER_CONFIG(ironing_fan_speed);
+            ironing_fan_control = ironing_fan_speed >= 0;
         } else {
             overhang_fan_control= false;
             overhang_fan_speed   = 0;
-            fan_speed_new      = 0;
-            additional_fan_speed_new = 0;
+            ironing_fan_control  = false;
+            ironing_fan_speed    = 0;
+            fan_speed_new      = EXTRUDER_CONFIG(first_x_layer_part_fan_speed);
         }
+
+        // BBS: Independent control for additional fan
+        if (int(layer_id) < close_additional_fan_first_x_layers) {
+            additional_fan_speed_new = first_x_layer_fan_speed;
+        } else if (int(layer_id) + 1 < additional_fan_full_speed_layer && additional_fan_full_speed_layer > close_additional_fan_first_x_layers) {
+            float factor = float(int(layer_id + 1) - close_additional_fan_first_x_layers) / float(additional_fan_full_speed_layer - close_additional_fan_first_x_layers);
+            additional_fan_speed_new = std::clamp(int(float(first_x_layer_fan_speed) * (1.0f - factor) + float(additional_fan_speed_new) * factor + 0.5f), 0, 100);
+        }
+
+#undef EXTRUDER_CONFIG
         if (fan_speed_new != m_fan_speed) {
             m_fan_speed = fan_speed_new;
             //BBS
@@ -431,9 +471,9 @@ std::string GCodeEditor::write_layer_gcode(
         //BBS
         if (additional_fan_speed_new != m_additional_fan_speed) {
             m_additional_fan_speed = additional_fan_speed_new;
-            if (type == SetFanType::sfImmediatelyApply)
+            if (type == SetFanType::sfImmediatelyApply && m_set_fan_changing_filament_start && m_config.auxiliary_fan.value)
                 new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
-            else if (type == SetFanType::sfChangingLayer)
+            else if (type == SetFanType::sfChangingLayer && !not_set_additional_fan)
                 this->m_set_addition_fan_changing_layer = true;
             //BBS: don't need to handle change filament, because we are always force to resume fan speed when filament change is finished
         }
@@ -478,7 +518,11 @@ std::string GCodeEditor::write_layer_gcode(
         const char *line_end    = gcode.c_str() + line->line_end;
         if (line_start > pos)
             new_gcode.append(pos, line_start - pos);
-        if (line->type & CoolingLine::TYPE_SET_TOOL) {
+        if(line->type & CoolingLine::TYPE_SET_FAN_CHANGING_FILAMENT)
+            m_set_fan_changing_filament_start = true;
+        else if(line->type & CoolingLine::TYPE_NOT_SET_FAN_CHANGING_FILAMENT){
+            m_set_fan_changing_filament_start = false;
+        }else if (line->type & CoolingLine::TYPE_SET_TOOL) {
             unsigned int new_extruder = (unsigned int)atoi(line_start + m_toolchange_prefix.size());
             if (new_extruder != m_current_extruder) {
                 m_current_extruder = new_extruder;
@@ -499,11 +543,21 @@ std::string GCodeEditor::write_layer_gcode(
                 m_current_fan_speed = m_fan_speed;
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed);
             }
+        } else if (line->type & CoolingLine::TYPE_IRONING_FAN_START) {
+            if (ironing_fan_control && m_current_fan_speed != ironing_fan_speed) {
+                m_current_fan_speed = ironing_fan_speed;
+                new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, ironing_fan_speed);
+            }
+        } else if (line->type & CoolingLine::TYPE_IRONING_FAN_END) {
+            if (ironing_fan_control) {
+                m_current_fan_speed = m_fan_speed;
+                new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed);
+            }
         } else if (line->type & CoolingLine::TYPE_FORCE_RESUME_FAN) {
             //BBS: force to write a fan speed command again
             if (m_current_fan_speed != -1)
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_current_fan_speed);
-            if (m_additional_fan_speed != -1)
+            if (m_additional_fan_speed != -1 && m_set_fan_changing_filament_start && m_config.auxiliary_fan.value)
                 new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
         } else if (line->type & CoolingLine::TYPE_SET_FAN_CHANGING_LAYER) {
             //BBS: check whether fan speed need to changed when change layer
@@ -511,7 +565,7 @@ std::string GCodeEditor::write_layer_gcode(
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_current_fan_speed);
                 m_set_fan_changing_layer = false;
             }
-            if (m_additional_fan_speed != -1 && m_set_addition_fan_changing_layer) {
+            if (m_additional_fan_speed != -1 && m_set_addition_fan_changing_layer && m_config.auxiliary_fan.value) {
                 new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
                 m_set_addition_fan_changing_layer = false;
             }

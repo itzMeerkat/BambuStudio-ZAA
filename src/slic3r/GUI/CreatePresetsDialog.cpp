@@ -98,6 +98,7 @@ static std::unordered_map<std::string, float> nozzle_diameter_map = {{"0.2", 0.2
                                                                      {"0.8", 0.8}, {"1.0", 1.0},   {"1.2", 1.2}};
 
 static std::set<int> cannot_input_key = {9, 10, 13, 33, 35, 36, 37, 38, 40, 41, 42, 44, 46, 47, 59, 60, 62, 63, 64, 92, 94, 95, 124, 126};
+static std::set<int> cannot_input_key_for_filament = {9, 10, 13, 33, 35, 36, 37, 38, 40, 41, 42, 44, 46, 59, 60, 62, 63, 64, 92, 94, 95, 124, 126};
 
 static std::set<char> special_key = {'\n', '\t', '\r', '\v', '@', ';'};
 
@@ -117,6 +118,23 @@ static bool str_is_all_digit(const std::string &str) {
         if (!std::isdigit(c)) return false;
     }
     return true;
+}
+
+static float my_stof(std::string str) {
+
+    const char dec_sep     = is_decimal_separator_point() ? '.' : ',';
+    const char dec_sep_alt = dec_sep == '.' ? ',' : '.';
+
+    size_t alt_pos = str.find(dec_sep_alt);
+    if (alt_pos != std::string::npos) { str.replace(alt_pos, 1, 1, dec_sep); }
+
+    if (str == std::string(1, dec_sep)) { return 0.0f; }
+
+    try {
+        return static_cast<float>(std::stod(str));
+    } catch (...) {
+        return 0.f;
+    }
 }
 
 static bool delete_filament_preset_by_name(std::string delete_preset_name, std::string &selected_preset_name)
@@ -176,9 +194,24 @@ static std::string get_curr_time()
 
     std::time_t time = std::chrono::system_clock::to_time_t(now);
 
-    std::tm            local_time = *std::localtime(&time);
+    std::tm *local_time = std::localtime(&time);
     std::ostringstream time_stream;
-    time_stream << std::put_time(&local_time, "%Y_%m_%d_%H_%M_%S");
+    if (local_time == nullptr)
+    {
+        bool use_12h_format = wxGetApp().app_config->get("use_12h_time_format") == "true";
+
+        std::string hm_formatted = Slic3r::format_time_hm(local_time, use_12h_format);
+        // Replace colons with underscores for filename compatibility
+        std::replace(hm_formatted.begin(), hm_formatted.end(), ':', '_');
+
+        time_stream << std::put_time(local_time, "%Y_%m_%d_") << hm_formatted << "_"
+                    << std::put_time(local_time, "%S");
+    }
+    else
+    {
+        time_stream << std::put_time(local_time, "%Y_%m_%d_%H_%M_%S");
+    }
+
 
     std::string current_time = time_stream.str();
     return current_time;
@@ -208,7 +241,7 @@ static wxBoxSizer* create_checkbox(wxWindow* parent, Preset* preset, wxString& p
     ::CheckBox *  checkbox = new ::CheckBox(parent);
     sizer->Add(checkbox, 0, 0, 0);
     preset_checkbox.push_back(std::make_pair(checkbox, preset));
-    wxStaticText *preset_name_str = new wxStaticText(parent, wxID_ANY, preset_name);
+    wxStaticText *preset_name_str = new wxStaticText(parent, wxID_ANY, preset_name, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
     wxToolTip *   toolTip         = new wxToolTip(preset_name);
     preset_name_str->SetToolTip(toolTip);
     sizer->Add(preset_name_str, 0, wxLEFT, 5);
@@ -556,7 +589,7 @@ static void adjust_dialog_in_screen(DPIDialog* dialog) {
 }
 
 CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
-	: DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Create Filament"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTRE)
+	: DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Create Filament"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTRE | wxRESIZE_BORDER)
 {
     m_create_type.base_filament = _L("Create Based on Current Filament");
     m_create_type.base_filament_preset = _L("Copy Current Filament Preset ");
@@ -616,6 +649,11 @@ CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
 
     Layout();
     Fit();
+
+    this->Bind(wxEVT_SIZE, [this](wxSizeEvent &event) {
+        this->Refresh();
+        event.Skip();
+    });
 
 	wxGetApp().UpdateDlgDarkUI(this);
 }
@@ -702,7 +740,7 @@ wxBoxSizer *CreateFilamentPresetDialog::create_vendor_item()
     m_filament_custom_vendor_input->GetTextCtrl()->SetHint(_L("Input Custom Vendor"));
     m_filament_custom_vendor_input->GetTextCtrl()->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
         int key = event.GetKeyCode();
-        if (cannot_input_key.find(key) != cannot_input_key.end()) {
+        if (cannot_input_key_for_filament.find(key) != cannot_input_key_for_filament.end()) {
             event.Skip(false);
             return;
         }
@@ -740,6 +778,8 @@ wxBoxSizer *CreateFilamentPresetDialog::create_vendor_item()
         Refresh();
         Layout();
         Fit();
+
+        e.Skip();
     });
 
     comboBoxSizer->Add(vendor_sizer, 0, wxEXPAND | wxTOP, FromDIP(5));
@@ -811,7 +851,7 @@ wxBoxSizer *CreateFilamentPresetDialog::create_serial_item()
     comboBoxSizer->Add(m_filament_serial_input, 0, wxEXPAND | wxALL, 0);
     m_filament_serial_input->GetTextCtrl()->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
         int key = event.GetKeyCode();
-        if (cannot_input_key.find(key) != cannot_input_key.end()) {
+        if (cannot_input_key_for_filament.find(key) != cannot_input_key_for_filament.end()) {
             event.Skip(false);
             return;
         }
@@ -928,7 +968,7 @@ wxBoxSizer *CreateFilamentPresetDialog::create_button_item()
     m_button_create = new Button(this, _L("Create"));
     m_button_create->SetBackgroundColor(btn_bg_green);
     m_button_create->SetBorderColor(*wxWHITE);
-    m_button_create->SetTextColor(wxColour(0xFFFFFE));
+    m_button_create->SetTextColor(wxColour("#FFFFFE"));
     m_button_create->SetFont(Label::Body_12);
     m_button_create->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_button_create->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -1359,12 +1399,25 @@ void CreateFilamentPresetDialog::get_all_visible_printer_name()
 void CreateFilamentPresetDialog::update_dialog_size()
 {
     this->Freeze();
+    int height_before = m_filament_preset_panel->GetSize().GetHeight();
+
     m_filament_preset_panel->SetSizerAndFit(m_filament_presets_sizer);
-    int width      = m_filament_preset_panel->GetSize().GetWidth();
-    int height     = m_filament_preset_panel->GetSize().GetHeight();
-    m_scrolled_preset_panel->SetMinSize(wxSize(std::min(1400, width + FromDIP(26)), std::min(600, height + FromDIP(18))));
-    m_scrolled_preset_panel->SetMaxSize(wxSize(std::min(1400, width + FromDIP(26)), std::min(600, height + FromDIP(18))));
-    m_scrolled_preset_panel->SetSize(wxSize(std::min(1500, width + FromDIP(26)), std::min(600, height + FromDIP(18))));
+
+    int width  = m_filament_preset_panel->GetSize().GetWidth();
+    int height = m_filament_preset_panel->GetSize().GetHeight();
+
+    int    screen_height          = wxGetDisplaySize().GetHeight();
+    wxSize dialog_size            = this->GetSize();
+    int    max_available_height   = screen_height - FromDIP(100);
+    int    ideal_scroll_height    = height + FromDIP(26);
+    int    other_parts_height     = dialog_size.GetHeight() - m_scrolled_preset_panel->GetSize().GetHeight() + FromDIP(12);
+    int    max_safe_scroll_height = max_available_height - other_parts_height;
+    int    final_scroll_height    = std::min(ideal_scroll_height, max_safe_scroll_height);
+
+    m_scrolled_preset_panel->SetMinSize(wxSize(std::min(1400, width + FromDIP(26)), final_scroll_height));
+    m_scrolled_preset_panel->SetMaxSize(wxSize(std::min(1400, width + FromDIP(26)), final_scroll_height));
+    m_scrolled_preset_panel->SetSize(wxSize(std::min(1500, width + FromDIP(26)), final_scroll_height));
+
     Layout();
     Fit();
     Refresh();
@@ -1718,6 +1771,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
         Layout();
         m_page1->SetSizerAndFit(m_page1_sizer);
         Fit();
+
+        e.Skip();
     });
 
     vertical_sizer->Add(checkbox_sizer, 0, wxEXPAND | wxTOP, FromDIP(5));
@@ -1742,8 +1797,12 @@ wxBoxSizer *CreatePrinterPresetDialog::create_nozzle_diameter_item(wxWindow *par
     wxBoxSizer *comboBoxSizer = new wxBoxSizer(wxHORIZONTAL);
     m_nozzle_diameter         = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, OPTION_SIZE, 0, nullptr, wxCB_READONLY);
     wxArrayString nozzle_diameters;
+    const char    dec_sep = is_decimal_separator_point() ? '.' : ',';
     for (const std::string nozzle : nozzle_diameter_vec) {
-        nozzle_diameters.Add(nozzle + " mm");
+        std::string display_nozzle = nozzle;
+        size_t pos = display_nozzle.find('.');
+        if (pos != std::string::npos) { display_nozzle.replace(pos, 1, 1, dec_sep); }
+        nozzle_diameters.Add(display_nozzle + " mm");
     }
     m_nozzle_diameter->Set(nozzle_diameters);
     m_nozzle_diameter->SetSelection(0);
@@ -1753,7 +1812,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_nozzle_diameter_item(wxWindow *par
     m_custom_nozzle_diameter_ctrl->SetHint(_L("Input Custom Nozzle Diameter"));
     m_custom_nozzle_diameter_ctrl->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
         int key = event.GetKeyCode();
-        if (key != 46 && cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
+        if (key != 44 && key != 46 && cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
             event.Skip(false);
             return;
         }
@@ -1792,6 +1851,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_nozzle_diameter_item(wxWindow *par
         Layout();
         m_page1->SetSizerAndFit(m_page1_sizer);
         Fit();
+
+        e.Skip();
     });
 
     vertical_sizer->Add(checkbox_sizer, 0, wxEXPAND | wxTOP, FromDIP(5));
@@ -2001,7 +2062,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page1_btns_item(wxWindow *parent)
     m_button_OK = new Button(parent, _L("OK"));
     m_button_OK->SetBackgroundColor(btn_bg_green);
     m_button_OK->SetBorderColor(*wxWHITE);
-    m_button_OK->SetTextColor(wxColour(0xFFFFFE));
+    m_button_OK->SetTextColor(wxColour("#FFFFFE"));
     m_button_OK->SetFont(Label::Body_12);
     m_button_OK->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_button_OK->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -2221,7 +2282,7 @@ void CreatePrinterPresetDialog::generate_process_presets_data(std::vector<Preset
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " entry, and nozzle is: " << nozzle;
     std::unordered_map<std::string, float> nozzle_diameter_map_ = nozzle_diameter_map;
-    float                                  nozzle_dia           = std::stof(get_nozzle_diameter());
+    float                                  nozzle_dia           = my_stof(get_nozzle_diameter());
     for (const Preset *preset : presets) {
         auto layer_height = dynamic_cast<ConfigOptionFloat *>(const_cast<Preset *>(preset)->config.option("layer_height", true));
         if (layer_height)
@@ -2362,7 +2423,7 @@ std::string CreatePrinterPresetDialog::get_nozzle_diameter() const
     }
     float nozzle = 0;
     try {
-        nozzle = std::stof(diameter);
+        nozzle = my_stof(diameter);
     }
     catch (...) { }
     if (nozzle == 0) diameter = "0.4";
@@ -2686,7 +2747,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
     m_button_create = new Button(parent, _L("Create"));
     m_button_create->SetBackgroundColor(btn_bg_green);
     m_button_create->SetBorderColor(*wxWHITE);
-    m_button_create->SetTextColor(wxColour(0xFFFFFE));
+    m_button_create->SetTextColor(wxColour("#FFFFFE"));
     m_button_create->SetFont(Label::Body_12);
     m_button_create->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_button_create->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -2718,6 +2779,11 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
         // create preset name
         std::string printer_model_name = get_custom_printer_model();
         std::string printer_nozzle_name = get_nozzle_diameter();
+        // Replace comma with period in nozzle diameter for consistency
+        size_t comma_pos = printer_nozzle_name.find(',');
+        if (comma_pos != std::string::npos) {
+            printer_nozzle_name.replace(comma_pos, 1, ".");
+        }
         std::string nozzle_diameter     = printer_nozzle_name + " nozzle";
         std::string printer_preset_name = printer_model_name + " " + nozzle_diameter;
 
@@ -2879,7 +2945,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                 if (nozzle_diameter_map.end() != iter) {
                     std::fill(nozzle_diameter->values.begin(), nozzle_diameter->values.end(), iter->second);
                 } else {
-                    std::fill(nozzle_diameter->values.begin(), nozzle_diameter->values.end(), std::stof(get_nozzle_diameter()));
+                    std::fill(nozzle_diameter->values.begin(), nozzle_diameter->values.end(), my_stof(get_nozzle_diameter()));
                 }
             }
         }
@@ -3070,7 +3136,7 @@ wxArrayString CreatePrinterPresetDialog::printer_preset_sort_with_nozzle_diamete
 
         for (const Slic3r::VendorProfile::PrinterVariant &variant : model.variants) {
             try {
-                float variant_diameter = std::stof(variant.name);
+                float variant_diameter = my_stof(variant.name);
                 preset_sort.push_back(std::make_pair(variant_diameter, model_name + " @ " + variant.name + " nozzle"));
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "nozzle: " << variant_diameter << "model: " << preset_sort.back().second;
             }
@@ -3313,11 +3379,11 @@ bool CreatePrinterPresetDialog::validate_input_valid()
     } else {
         nozzle_diameter = into_u8(m_nozzle_diameter->GetStringSelection());
         size_t index_mm = nozzle_diameter.find(" mm");
-        if (std::string::npos != index_mm) { nozzle_diameter.substr(0, index_mm); }
+        if (std::string::npos != index_mm) { nozzle_diameter = nozzle_diameter.substr(0, index_mm); }
     }
     float nozzle_dia = 0;
     try {
-        nozzle_dia = std::stof(nozzle_diameter);
+        nozzle_dia = my_stof(nozzle_diameter);
     } catch (...) { }
     if (nozzle_dia == 0) {
         MessageDialog dlg(this, _L("The entered nozzle diameter is invalid, please re-enter:\n"), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
@@ -4314,7 +4380,7 @@ wxBoxSizer *ExportConfigsDialog::create_button_item(wxWindow* parent)
     m_button_ok = new Button(this, _L("OK"));
     m_button_ok->SetBackgroundColor(btn_bg_green);
     m_button_ok->SetBorderColor(*wxWHITE);
-    m_button_ok->SetTextColor(wxColour(0xFFFFFE));
+    m_button_ok->SetTextColor(wxColour("#FFFFFE"));
     m_button_ok->SetFont(Label::Body_12);
     m_button_ok->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -4868,7 +4934,7 @@ wxBoxSizer *EditFilamentPresetDialog::create_button_sizer()
     m_del_filament_btn = new Button(this, _L("Delete Filament"));
     m_del_filament_btn->SetBackgroundColor(*wxRED);
     m_del_filament_btn->SetBorderColor(*wxWHITE);
-    m_del_filament_btn->SetTextColor(wxColour(0xFFFFFE));
+    m_del_filament_btn->SetTextColor(wxColour("#FFFFFE"));
     m_del_filament_btn->SetFont(Label::Body_12);
     m_del_filament_btn->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_del_filament_btn->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -4883,7 +4949,7 @@ wxBoxSizer *EditFilamentPresetDialog::create_button_sizer()
     m_ok_btn = new Button(this, _L("OK"));
     m_ok_btn->SetBackgroundColor(btn_bg_green);
     m_ok_btn->SetBorderColor(*wxWHITE);
-    m_ok_btn->SetTextColor(wxColour(0xFFFFFE));
+    m_ok_btn->SetTextColor(wxColour("#FFFFFE"));
     m_ok_btn->SetFont(Label::Body_12);
     m_ok_btn->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_ok_btn->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -5083,7 +5149,7 @@ wxBoxSizer *CreatePresetForPrinterDialog::create_button_sizer()
     m_ok_btn = new Button(this, _L("OK"));
     m_ok_btn->SetBackgroundColor(btn_bg_green);
     m_ok_btn->SetBorderColor(*wxWHITE);
-    m_ok_btn->SetTextColor(wxColour(0xFFFFFE));
+    m_ok_btn->SetTextColor(wxColour("#FFFFFE"));
     m_ok_btn->SetFont(Label::Body_12);
     m_ok_btn->SetSize(wxSize(FromDIP(58), FromDIP(24)));
     m_ok_btn->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
@@ -5248,7 +5314,7 @@ wxPanel *PresetTree::get_child_item(wxPanel *parent, std::shared_ptr<Preset> pre
     if (base_id_error) {
         del_preset_btn->SetBackgroundColor(btn_bg_green);
         del_preset_btn->SetBorderColor(btn_bg_green);
-        del_preset_btn->SetTextColor(wxColour(0xFFFFFE));
+        del_preset_btn->SetTextColor(wxColour("#FFFFFE"));
     } else {
         del_preset_btn->SetBackgroundColor(flush_bg_col);
         del_preset_btn->SetBorderColor(flush_bd_col);

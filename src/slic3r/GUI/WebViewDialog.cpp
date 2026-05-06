@@ -8,6 +8,7 @@
 #include "../Utils/Http.hpp"
 
 #include <regex>
+#include <utility>
 
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -21,6 +22,7 @@
 #include <wx/url.h>
 
 #include <slic3r/GUI/Widgets/WebView.hpp>
+#include "slic3r/GUI/Widgets/StateColor.hpp"
 
 namespace pt = boost::property_tree;
 
@@ -31,6 +33,16 @@ namespace GUI {
     wxDEFINE_EVENT(EVT_RESPONSE_MESSAGE, wxCommandEvent);
 
     #define LOGIN_INFO_UPDATE_TIMER_ID 10002
+
+    namespace {
+    bool IsBlankWebUrl(const wxString &url)
+    {
+        if (url.IsEmpty())
+            return true;
+        wxString lower = url.Lower();
+        return lower.StartsWith("about:blank");
+    }
+    }
 
     BEGIN_EVENT_TABLE(WebViewPanel, wxPanel)
     EVT_TIMER(LOGIN_INFO_UPDATE_TIMER_ID, WebViewPanel::OnFreshLoginStatus)
@@ -55,12 +67,22 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
 
     wxString UrlLeft  = wxString::Format("file://%s/web/homepage3/left.html", from_u8(resources_dir()));
     wxString UrlRight = wxString::Format("file://%s/web/homepage3/home.html", from_u8(resources_dir()));
+    wxString UrlWiki  = wxString::Format("file://%s/web/homepage3/wiki.html", from_u8(resources_dir()));
+    wxString wiki_region_param;
+    if (!m_Region.empty())
+        wiki_region_param = wxString::Format("region=%s", from_u8(m_Region));
+    if (!wiki_region_param.empty())
+        UrlWiki = wxString::Format("file://%s/web/homepage3/wiki.html?%s", from_u8(resources_dir()), wiki_region_param);
 
     wxString strlang = GetStudioLanguage();
     if (strlang != "")
     {
         UrlLeft = wxString::Format("file://%s/web/homepage3/left.html?lang=%s", from_u8(resources_dir()), strlang);
         UrlRight = wxString::Format("file://%s/web/homepage3/home.html?lang=%s", from_u8(resources_dir()), strlang);
+        if (!wiki_region_param.empty())
+            UrlWiki = wxString::Format("file://%s/web/homepage3/wiki.html?lang=%s&%s", from_u8(resources_dir()), strlang, wiki_region_param);
+        else
+            UrlWiki = wxString::Format("file://%s/web/homepage3/wiki.html?lang=%s", from_u8(resources_dir()), strlang);
     }
 
     topsizer = new wxBoxSizer(wxVERTICAL);
@@ -105,6 +127,53 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     m_info = new wxInfoBar(this);
     topsizer->Add(m_info, wxSizerFlags().Expand());
 
+    // Online container (toolbar + MakerWorld/MakerLab webviews)
+    m_online_container       = new wxPanel(this);
+    m_online_container_sizer = new wxBoxSizer(wxVERTICAL);
+    m_online_container->SetSizer(m_online_container_sizer);
+    m_online_container->Hide();
+
+    m_online_toolbar_panel = new wxPanel(m_online_container);
+    wxColour toolbar_bg = StateColor::darkModeColorFor(*wxWHITE);
+    m_online_toolbar_panel->SetBackgroundColour(toolbar_bg);
+    m_online_container->SetBackgroundColour(m_online_toolbar_panel->GetBackgroundColour());
+    m_online_toolbar_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_online_toolbar_panel->SetSizer(m_online_toolbar_sizer);
+
+    // Icon color: map dark icons based on the StateColor mapping
+    std::string icon_color = StateColor::darkModeColorFor(wxColour("#262E30")).GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
+    auto make_online_toolbar_button = [this, &toolbar_bg, &icon_color](const std::string &icon, const wxString &tooltip) {
+        wxBitmap bitmap = create_scaled_bitmap(icon, this, m_online_toolbar_icon_px, false, icon_color);
+        auto *btn       = new wxBitmapButton(m_online_toolbar_panel, wxID_ANY, bitmap, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+        btn->SetToolTip(tooltip);
+        btn->SetBackgroundColour(toolbar_bg);
+        btn->SetBitmapDisabled(create_scaled_bitmap(icon, this, m_online_toolbar_icon_px, false, StateColor::darkModeColorFor(wxColour("#c0babaff")).GetAsString(wxC2S_HTML_SYNTAX).ToStdString()));
+        btn->SetMinSize(wxSize(FromDIP(28), FromDIP(28)));
+        return btn;
+    };
+
+    wxBoxSizer *left_group  = new wxBoxSizer(wxHORIZONTAL);
+    wxBoxSizer *right_group = new wxBoxSizer(wxHORIZONTAL);
+    m_online_back_btn    = make_online_toolbar_button("mall_control_back", _CTX(L_CONTEXT("Back", "WebView"), "WebView"));
+    m_online_refresh_btn = make_online_toolbar_button("mall_control_refresh", _L("Refresh"));
+    left_group->Add(m_online_back_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
+    left_group->Add(m_online_refresh_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
+
+    m_online_open_browser_btn = make_online_toolbar_button("open_in_browser", _L("Open in browser"));
+    right_group->Add(m_online_open_browser_btn, 0, wxALIGN_CENTER_VERTICAL);
+
+    m_online_toolbar_sizer->Add(left_group, 0, wxALIGN_CENTER_VERTICAL);
+    m_online_toolbar_sizer->AddStretchSpacer(1);
+    m_online_toolbar_sizer->Add(right_group, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_RIGHT);
+
+    m_online_back_btn->Enable(false);
+    m_online_refresh_btn->Enable(false);
+    m_online_open_browser_btn->Enable(false);
+
+    m_online_toolbar_panel->Hide();
+    int toolbar_top_padding = FromDIP(8);
+    m_online_container_sizer->Add(m_online_toolbar_panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, toolbar_top_padding);
+
     //Create Webview Panel
     m_home_web = new wxBoxSizer(wxHORIZONTAL);
 
@@ -127,7 +196,7 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     }
 
     // Makerworld webview
-    m_browserMW = WebView::CreateWebView(this, "about:blank");
+    m_browserMW = WebView::CreateWebView(m_online_container, "about:blank");
     if (m_browserMW == nullptr) {
         wxLogError("Could not init  m_browserMW");
         return;
@@ -135,6 +204,16 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     m_browserMW->Hide();
     SetMakerworldModelID("");
     m_onlinefirst    = false;
+
+    // MakerLab webview
+    m_browserML = WebView::CreateWebView(m_online_container, "about:blank");
+    if (m_browserML == nullptr) {
+        wxLogError("Could not init  m_browserML");
+        return;
+    }
+    m_browserML->Hide();
+    SetMakerlabUrl("");
+    m_MakerLabFirst = false;
 
     // PrintHistory webview
     m_browserPH = WebView::CreateWebView(this, "about:blank");
@@ -146,22 +225,23 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     SetPrintHistoryTaskID(0);
     m_printhistoryfirst = false;
 
-    // MakerLab webview
-    m_browserML = WebView::CreateWebView(this, "about:blank");
-    if (m_browserML == nullptr) {
-        wxLogError("Could not init  m_browserML");
+    // Wiki webview
+    m_browserWiki = WebView::CreateWebView(this, UrlWiki);
+    if (m_browserWiki == nullptr) {
+        wxLogError("Could not init  m_browserWiki");
         return;
     }
-    m_browserML->Hide();
-    SetMakerlabUrl("");
-    m_MakerLabFirst = false;
+    m_browserWiki->Hide();
+    m_WikiFirst = false;
 
     // Position
     m_home_web->Add(m_browserLeft, 0, wxEXPAND | wxALL, 0);
     m_home_web->Add(m_browser, 1, wxEXPAND | wxALL, 0);
-    m_home_web->Add(m_browserMW, 1, wxEXPAND | wxALL, 0);
+    m_online_container_sizer->Add(m_browserMW, 1, wxEXPAND | wxALL, 0);
+    m_online_container_sizer->Add(m_browserML, 1, wxEXPAND | wxALL, 0);
+    m_home_web->Add(m_online_container, 1, wxEXPAND | wxALL, 0);
     m_home_web->Add(m_browserPH, 1, wxEXPAND | wxALL, 0);
-    m_home_web->Add(m_browserML, 1, wxEXPAND | wxALL, 0);
+    m_home_web->Add(m_browserWiki, 1, wxEXPAND | wxALL, 0);
 
     topsizer->Add(m_home_web,1, wxEXPAND | wxALL, 0);
 
@@ -237,6 +317,9 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     Bind(wxEVT_TEXT_ENTER, &WebViewPanel::OnUrl, this, m_url->GetId());
 
 #endif //BBL_RELEASE_TO_PUBLIC
+    Bind(wxEVT_BUTTON, &WebViewPanel::OnOnlineBack, this, m_online_back_btn->GetId());
+    Bind(wxEVT_BUTTON, &WebViewPanel::OnOnlineReload, this, m_online_refresh_btn->GetId());
+    Bind(wxEVT_BUTTON, &WebViewPanel::OnOpenInBrowser, this, m_online_open_browser_btn->GetId());
 
     // Connect the menu events
     Bind(wxEVT_MENU, &WebViewPanel::OnViewSourceRequest, this, viewSource->GetId());
@@ -329,6 +412,10 @@ void WebViewPanel::ResetWholePage()
     //MakerLab
     m_MakerLabFirst = false;
     SetMakerlabUrl("");
+
+    //Wiki
+    m_WikiFirst = false;
+    m_Wiki_LastUrl.Clear();
 }
 
 wxString WebViewPanel::MakeDisconnectUrl(std::string MenuName)
@@ -452,6 +539,54 @@ void WebViewPanel::OnReload(wxCommandEvent& WXUNUSED(evt))
 {
     m_browser->Reload();
     UpdateState();
+}
+
+void WebViewPanel::OnOnlineBack(wxCommandEvent& WXUNUSED(evt))
+{
+    wxWebView *target = nullptr;
+    if (m_contentname == "online")
+        target = m_browserMW;
+    else if (m_contentname == "makerlab")
+        target = m_browserML;
+
+    if (!target) return;
+
+    if (target->CanGoBack()) {
+        m_isPerformingBack = true;
+        target->GoBack();
+    }
+    UpdateOnlineToolbarState();
+}
+
+void WebViewPanel::OnOnlineReload(wxCommandEvent& WXUNUSED(evt))
+{
+    wxWebView *target = nullptr;
+    if (m_contentname == "online")
+        target = m_browserMW;
+    else if (m_contentname == "makerlab")
+        target = m_browserML;
+
+    if (target)
+        target->Reload();
+    UpdateOnlineToolbarState();
+}
+
+void WebViewPanel::OnOpenInBrowser(wxCommandEvent& WXUNUSED(evt))
+{
+    wxWebView *target = nullptr;
+    if (m_contentname == "online")
+        target = m_browserMW;
+    else if (m_contentname == "makerlab")
+        target = m_browserML;
+
+    if (!target) return;
+
+    wxString current_url = target->GetCurrentURL();
+    if (IsBlankWebUrl(current_url))
+        return;
+
+    wxLaunchDefaultBrowser(current_url);
+    UpdateOnlineToolbarState();
 }
 
 void WebViewPanel::OnCut(wxCommandEvent& WXUNUSED(evt))
@@ -704,6 +839,85 @@ void WebViewPanel::SendDesignStaffpick(bool on)
     m_has_pending_staff_pick = false;
 }
 
+void WebViewPanel::get_wiki_search_result(std::string keyword)
+{
+    if (keyword.empty()) {
+        return;
+    }
+
+    std::string url = "https://wiki.bambulab.com/graphql";
+    Slic3r::Http http = Slic3r::Http::post(url);
+
+    auto esc = [](std::string s) {
+        std::string o; o.reserve(s.size());
+        for (char c : s) {
+            switch (c) {
+            case '\\': o += "\\\\"; break;
+            case '\"': o += "\\\""; break;
+            case '\n': o += "\\n";  break;
+            case '\r': o += "\\r";  break;
+            case '\t': o += "\\t";  break;
+            default:   o += c;      break;
+            }
+        }
+        return o;
+    };
+
+    std::string json_body = (boost::format(
+    R"JSON({"operationName":null,"variables":{"query":"%1%"},"extensions":{},"query":"query ($query: String!) { pages { search(query: $query) { results { id title description path locale } totalHits } } }"})JSON"
+) % esc(keyword)).str();
+
+    http.header("Content-Type", "application/json");
+    http.set_post_body(json_body);
+    http.on_complete([this](std::string body, unsigned status) {
+        CallAfter([this, body]() {
+            json j = json::parse(body);
+            if (j.contains("data")) {
+                auto body2 = from_u8(body);
+                body2.insert(1, "\"command\": \"search_wiki_get\", ");
+                WebView::RunScript(m_browserWiki, wxString::Format("HandleStudio(%s)", body2));
+                return;
+            }
+        });
+    }).on_error([this](std::string body, std::string error, unsigned int status) {
+            BOOST_LOG_TRIVIAL(error) << "get wiki search result error" << body;
+    }).perform();
+}
+
+void WebViewPanel::get_academy_list()
+{
+    std::string query_params = "v1/hub-service/academy/client/course/categories/tree";
+    std::string url = wxGetApp().get_http_url(wxGetApp().app_config->get_country_code(), query_params);
+    Http http = Http::get(url);
+    http.header("accept", "application/json")
+        .on_complete([this](std::string body, unsigned status) {
+            if (status != 200) {
+                BOOST_LOG_TRIVIAL(error) << "get academy list failed, status: " << status;
+                return;
+            }
+            CallAfter([this, body = std::move(body)] {
+                if (!m_browserWiki) return;
+                try {
+                    json resp = json::parse(body);
+                    if (!resp.contains("data")) {
+                        BOOST_LOG_TRIVIAL(warning) << "academy list response missing data";
+                        return;
+                    }
+                    resp["command"] = "academy_list_get";
+                    auto payload = from_u8(resp.dump(-1, ' ', true));
+                    WebView::RunScript(m_browserWiki, wxString::Format("HandleStudio(%s)", payload));
+                } catch (const std::exception &e) {
+                    BOOST_LOG_TRIVIAL(error) << "parse academy list failed: " << e.what();
+                }
+            });
+        })
+        .on_error([](std::string body, std::string error, unsigned status) {
+            BOOST_LOG_TRIVIAL(error) << "get academy list error, status: " << status
+                                     << ", err: " << error << ", body: " << body;
+        })
+        .perform();
+}
+
 void WebViewPanel::SendMakerlabList(  )
 {
     try {
@@ -824,7 +1038,7 @@ void WebViewPanel::OpenOneMakerlab(std::string url)
     NetworkAgent *agent    = GUI::wxGetApp().getAgent();
     if (!agent) return;
 
-    //if (!agent->is_user_login()) { 
+    //if (!agent->is_user_login()) {
     //    wxGetApp().CallAfter([this] { wxGetApp().handle_web_request("{\"sequence_id\":1,\"command\":\"homepage_login_or_register\"}"); });
     //}
 
@@ -848,8 +1062,8 @@ bool WebViewPanel::SaveBase64ToLocal(std::string Base64Buf, std::string FileName
 {
     int   nSize  = wxBase64DecodedSize(Base64Buf.length());
     char *DstBuf = new char[nSize + 1];
-    if (!DstBuf) 
-    { 
+    if (!DstBuf)
+    {
         BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": New Failed. Memory Not Enough";
         return false;
     }
@@ -929,14 +1143,14 @@ void WebViewPanel::SaveMakerlabStl(int SequenceID, std::string Base64Buf, std::s
 
     std::string strJS = JFile.dump(-1, ' ', false, json::error_handler_t::ignore);
 
-    wxGetApp().CallAfter([this, strJS] { 
+    wxGetApp().CallAfter([this, strJS] {
         if (!m_browserML) return;
 
         WebView::RunScript(m_browserML, strJS);
     });
 }
 
-void WebViewPanel::UpdateMakerlabStatus(  ) 
+void WebViewPanel::UpdateMakerlabStatus(  )
 {
     if (m_browserML == nullptr) return;
 
@@ -945,7 +1159,7 @@ void WebViewPanel::UpdateMakerlabStatus(  )
         ml_currenturl = m_MakerLab_LastUrl;
     } else {
         ml_currenturl = m_browserML->GetCurrentURL();
-        if (ml_currenturl == "about:blank") {
+        if (IsBlankWebUrl(ml_currenturl)) {
             SetMakerlabUrl("");
             ml_currenturl = m_MakerLab_LastUrl;
         }
@@ -954,10 +1168,10 @@ void WebViewPanel::UpdateMakerlabStatus(  )
     if (wxGetApp().is_user_login())
     {
         NetworkAgent *agent = GUI::wxGetApp().getAgent();
-        if (agent == nullptr) { 
+        if (agent == nullptr) {
             wxString UrlDisconnect = MakeDisconnectUrl("makerlab");
-            m_browserML->LoadURL(UrlDisconnect);            
-            return; 
+            m_browserML->LoadURL(UrlDisconnect);
+            return;
         }
 
         std::string newticket;
@@ -971,7 +1185,7 @@ void WebViewPanel::UpdateMakerlabStatus(  )
         else {
             wxString UrlDisconnect = MakeDisconnectUrl("makerlab");
             m_browserML->LoadURL(UrlDisconnect);
-        }    
+        }
     }
     else
     {
@@ -1139,7 +1353,11 @@ void WebViewPanel::ShowUserPrintTask(bool bShow, bool bForce)
             task_query_params.limit  = 5;
             task_query_params.offset = 0;
             int result               = agent->get_user_tasks(task_query_params, &m_TaskInfo);
+
+#if !BBL_RELEASE_TO_PUBLIC
             BOOST_LOG_TRIVIAL(trace) << "task_manager: get_task_list task_info=" << m_TaskInfo;
+#endif
+
             if (result == 0) {
                 try {
                     json j = json::parse(m_TaskInfo);
@@ -1147,6 +1365,7 @@ void WebViewPanel::ShowUserPrintTask(bool bShow, bool bForce)
 
                     auto body2 = from_u8(m_TaskInfo);
                     body2.insert(1, "\"command\": \"printhistory_task_show\", ");
+                    WebView::RunScript(m_browserLeft, wxString::Format("window.postMessage(%s)", body2));
                     RunScript(wxString::Format("window.postMessage(%s)", body2));
 
                     SetLeftMenuShow("printhistory", 1);
@@ -1168,14 +1387,15 @@ void WebViewPanel::ShowUserPrintTask(bool bShow, bool bForce)
         if (m_contentname == "printhistory") SwitchLeftMenu("home");
 
         //refresh url
-        auto host = wxGetApp().get_model_http_url(wxGetApp().app_config->get_country_code());
+        // auto host = wxGetApp().get_model_http_url(wxGetApp().app_config->get_country_code());
 
-        wxString language_code = wxString::FromUTF8(GetStudioLanguage()).BeforeFirst('_');
+        //wxString language_code = wxString::FromUTF8(GetStudioLanguage()).BeforeFirst('_');
 
-        wxString mw_OffUrl = (boost::format("%1%%2%/studio/print-history?from=bambustudio") % host % language_code.mb_str()).str();
-        wxString Finalurl  = wxString::Format("%sapi/sign-out?to=%s", host, UrlEncode("about:blank"));
+        //wxString mw_OffUrl = (boost::format("%1%%2%/studio/print-history?from=bambustudio") % host % language_code.mb_str()).str();
+        //wxString Finalurl  = wxString::Format("%sapi/sign-out?to=%s", host, UrlEncode("about:blank"));
 
-        m_browserPH->LoadURL(Finalurl);
+        // m_browserPH->LoadURL(Finalurl);
+
         SetPrintHistoryTaskID(0);
         m_TaskInfo = "";
 
@@ -1189,7 +1409,13 @@ void WebViewPanel::ShowUserPrintTask(bool bShow, bool bForce)
 
 void WebViewPanel::update_mode()
 {
-    GetSizer()->Show(size_t(0), wxGetApp().app_config->get("internal_developer_mode") == "true");
+    const bool dev_mode = wxGetApp().app_config->get("internal_developer_mode") == "true";
+
+    if (bSizer_toolbar && GetSizer()) {
+        if (wxSizerItem *item = GetSizer()->GetItem(bSizer_toolbar))
+            item->Show(dev_mode);
+    }
+
     GetSizer()->Layout();
 }
 
@@ -1199,7 +1425,7 @@ void WebViewPanel::update_mode()
     */
 void WebViewPanel::OnNavigationRequest(wxWebViewEvent& evt)
 {
-    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
+    //BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
     const wxString &url = evt.GetURL();
     if (url.StartsWith("File://") || url.StartsWith("file://")) {
         if (!url.Contains("/web/homepage3/")) {
@@ -1215,6 +1441,14 @@ void WebViewPanel::OnNavigationRequest(wxWebViewEvent& evt)
     }
     else {
         wxString surl = url;
+        if(m_isPerformingBack) {
+            // When navigating backward in MakeWorld, prevent going back if the next page is about:blank.
+            m_isPerformingBack = false;
+            if (IsBlankWebUrl(url)){
+                evt.Veto();
+                return;
+            }
+        }
         if (surl.find("?") != std::string::npos) {
             surl = surl.substr(0, surl.find("?")).Lower();
         }
@@ -1266,7 +1500,8 @@ void WebViewPanel::OnNavigationComplete(wxWebViewEvent& evt)
 {
     if (m_browserMW!=nullptr && evt.GetId() == m_browserMW->GetId())
     {
-        std::string TmpNowUrl = m_browserMW->GetCurrentURL().ToStdString();
+        wxString current_url = m_browserMW->GetCurrentURL();
+        std::string TmpNowUrl = current_url.ToStdString();
         std::string mwHost    = wxGetApp().get_model_http_url(wxGetApp().app_config->get_country_code());
         if (TmpNowUrl.find(mwHost) != std::string::npos) m_onlinefirst = true;
 
@@ -1274,18 +1509,54 @@ void WebViewPanel::OnNavigationComplete(wxWebViewEvent& evt)
             SetWebviewShow("right", false);
             SetWebviewShow("online", true);
         }
+
+        // search page jump to online page
+        if (m_online_last_url.find("/studio/webview/search") != std::string::npos) {
+            if ((TmpNowUrl.find("/studio/webview") != std::string::npos) &&
+                (TmpNowUrl.find("/studio/webview/search") == std::string::npos)) {
+                SwitchLeftMenu("online");
+            }
+        }
+        // jump to search page
+        if (TmpNowUrl.find("/studio/webview/search") != std::string::npos ) {
+            SwitchLeftMenu("search");
+        }
+        m_online_last_url = TmpNowUrl;
+
+        if (!m_online_history_cleared && IsBlankWebUrl(current_url)) {
+            m_browserMW->ClearHistory();
+            m_online_history_cleared = true;
+        }
+
+        UpdateOnlineToolbarState();
     }
 
-    if (m_browser != nullptr && evt.GetId() == m_browser->GetId()) 
-    { 
+    if (m_browserML != nullptr && evt.GetId() == m_browserML->GetId())
+    {
+        if (!m_makerlab_history_cleared && IsBlankWebUrl(m_browserML->GetCurrentURL())) {
+            m_browserML->ClearHistory();
+            m_makerlab_history_cleared = true;
+        }
+        if (m_contentname == "makerlab") {
+            SetWebviewShow("right", false);
+            SetWebviewShow("makerlab", true);
+            UpdateOnlineToolbarState();
+        }
+    }
+
+    if (m_browser != nullptr && evt.GetId() == m_browser->GetId())
+    {
         SwitchWebContent("home");
-        SendDesignStaffpick(true);
+        if (wxGetApp().app_config->get("staff_pick_switch") == "true")
+            SendDesignStaffpick(true);
+        else
+            SendDesignStaffpick(false);
         SendMakerlabList();
     }
 
     //m_browser->Show();
     Layout();
-    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
+    //BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
     if (wxGetApp().get_mode() == comDevelop)
         wxLogMessage("%s", "Navigation complete; url='" + evt.GetURL() + "'");
     UpdateState();
@@ -1322,7 +1593,7 @@ void WebViewPanel::OnTitleChanged(wxWebViewEvent &evt)
     */
 void WebViewPanel::OnNewWindow(wxWebViewEvent& evt)
 {
-    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
+    //BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetURL().ToUTF8().data();
     wxString flag = " (other)";
 
     if (evt.GetNavigationAction() == wxWEBVIEW_NAV_ACTION_USER)
@@ -1584,7 +1855,7 @@ void WebViewPanel::OnSelectAll(wxCommandEvent& WXUNUSED(evt))
     */
 void WebViewPanel::OnError(wxWebViewEvent& evt)
 {
-    BOOST_LOG_TRIVIAL(info) << "HomePage OnError, Url = " << evt.GetURL() << " , Message: "<<evt.GetString();
+    //BOOST_LOG_TRIVIAL(info) << "HomePage OnError, Url = " << evt.GetURL() << " , Message: "<<evt.GetString();
 
 #define WX_ERROR_CASE(type) \
     case type: \
@@ -1675,9 +1946,9 @@ void WebViewPanel::OpenMakerworldSearchPage(std::string KeyWord)
 
     wxString language_code = wxString::FromUTF8(GetStudioLanguage()).BeforeFirst('_');
 
-    m_online_LastUrl = (boost::format("%1%%2%/studio/webview/search?keyword=%3%&from=bambustudio") % host % language_code.mb_str() % UrlEncode(KeyWord)).str();
-
-    SwitchLeftMenu("online");
+    m_online_LastUrl = (boost::format("%1%%2%/studio/webview/search?from=bambustudio&keyword=%3%&from_studio_home=true") % host % language_code.mb_str() % UrlEncode(KeyWord)).str();
+    SwitchWebContent("online");
+    //SwitchLeftMenu("online");
 }
 
 void WebViewPanel::SetMakerworldModelID(std::string ModelID)
@@ -1708,18 +1979,19 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
 {
     m_contentname = modelname;
 
+    bool show_online_toolbar = false;
     CheckMenuNewTag();
 
     wxString strlang = GetStudioLanguage();
 
-    if (modelname.compare("makersupply") == 0) 
+    if (modelname.compare("makersupply") == 0)
     {
         std::string strRegion = wxGetApp().app_config->get_country_code();
         wxString    MakerSupplyUrl;
         if (strRegion == "CN")
-            MakerSupplyUrl = "https://bambulab.tmall.com/category-1761686934.htm?from=bambustudio";
+            MakerSupplyUrl = "https://bambulab.tmall.com/category-1761686934.htm?from=bambustudio&from=mw_homepage_ms";
         else
-            MakerSupplyUrl = "https://store.bambulab.com/collections/makers-supply?from=bambustudio";
+            MakerSupplyUrl = "https://store.bambulab.com/collections/makers-supply?from=bambustudio&from=mw_homepage_ms";
 
         wxLaunchDefaultBrowser(MakerSupplyUrl);
     }
@@ -1732,7 +2004,7 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
             UpdateMakerlabStatus();
         }
         else {
-            if (m_MakerLab_LastUrl != "") m_browserML->LoadURL(m_MakerLab_LastUrl);        
+            if (m_MakerLab_LastUrl != "") m_browserML->LoadURL(m_MakerLab_LastUrl);
         }
 
         m_MakerLabFirst = true;
@@ -1742,13 +2014,14 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
         SetWebviewShow("online", false);
         SetWebviewShow("right", false);
         SetWebviewShow("printhistory", false);
+        SetWebviewShow("wiki", false);
 
         // conf save
         wxGetApp().app_config->set_str("homepage", "makerlab_clicked", "1");
         wxGetApp().app_config->save();
         wxGetApp().CallAfter([this] { ShowMenuNewTag("makerlab", "0"); });
 
-        return;
+        show_online_toolbar = true;
     } else if (modelname.compare("online") == 0) {
 
         if (!m_onlinefirst) {
@@ -1760,10 +2033,22 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
         } else {
             if (m_online_LastUrl != "") {
                 m_browserMW->LoadURL(m_online_LastUrl);
-
+                BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": LoadURL " << m_online_LastUrl.ToStdString();
                 m_online_LastUrl = "";
             } else {
-                //m_browserMW->Reload();
+                std::string TmpNowUrl = m_browserMW->GetCurrentURL().ToStdString();
+                // If you click Online on the search page, navigate back to the Online page.
+                if (auto pos = TmpNowUrl.find("/search"); pos != std::string::npos){
+                    TmpNowUrl.erase(pos, 7);
+                }
+                if (auto pos = TmpNowUrl.find("&from_studio_home=true"); pos != std::string::npos) {
+                    TmpNowUrl.erase(pos, 22);
+                }
+                std::regex pattern("&keyword=[^&]*");
+                TmpNowUrl = std::regex_replace(TmpNowUrl, pattern, "");
+                if(TmpNowUrl != m_browserMW->GetCurrentURL().ToStdString()) {
+                    m_browserMW->LoadURL(TmpNowUrl);
+                }
             }
         }
 
@@ -1771,12 +2056,13 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
         SetWebviewShow("makerlab", false);
         SetWebviewShow("right", false);
         SetWebviewShow("printhistory", false);
-
+        SetWebviewShow("wiki", false);
         // conf save
         wxGetApp().app_config->set_str("homepage", "online_clicked", "1");
         wxGetApp().app_config->save();
         wxGetApp().CallAfter([this] { ShowMenuNewTag("online", "0"); });
 
+        show_online_toolbar = true;
     } else if (modelname.compare("printhistory") == 0) {
 
         if (!m_printhistoryfirst)
@@ -1812,8 +2098,36 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
         SetWebviewShow("right", false);
         SetWebviewShow("printhistory", true);
         SetWebviewShow("makerlab", false);
+        SetWebviewShow("wiki", false);
 
-    } else if (modelname.compare("home") == 0 || modelname.compare("recent") == 0 || modelname.compare("manual") == 0) {
+    } else if (modelname.compare("manual") == 0){
+        wxString wikiUrl = wxString::Format("file://%s/web/homepage3/wiki.html", from_u8(resources_dir()));
+        wxString wiki_region_param;
+        if (!m_Region.empty())
+            wiki_region_param = wxString::Format("region=%s", from_u8(m_Region));
+        if (!wiki_region_param.empty())
+            wikiUrl = wxString::Format("file://%s/web/homepage3/wiki.html?%s", from_u8(resources_dir()), wiki_region_param);
+        if (strlang != "") {
+            if (!wiki_region_param.empty())
+                wikiUrl = wxString::Format("file://%s/web/homepage3/wiki.html?lang=%s&%s", from_u8(resources_dir()), strlang, wiki_region_param);
+            else
+                wikiUrl = wxString::Format("file://%s/web/homepage3/wiki.html?lang=%s", from_u8(resources_dir()), strlang);
+        }
+
+        if (!m_WikiFirst || m_Wiki_LastUrl != wikiUrl) {
+            if (m_browserWiki != nullptr)
+                m_browserWiki->LoadURL(wikiUrl);
+            m_Wiki_LastUrl = wikiUrl;
+            m_WikiFirst = true;
+        }
+
+        SetWebviewShow("wiki", true);
+        SetWebviewShow("online", false);
+        SetWebviewShow("right", false);
+        SetWebviewShow("printhistory", false);
+        SetWebviewShow("makerlab", false);
+
+    } else if (modelname.compare("home") == 0 || modelname.compare("recent") == 0 ) {
         if (!m_browser) return;
 
         json m_Res           = json::object();
@@ -1830,8 +2144,10 @@ void WebViewPanel::SwitchWebContent(std::string modelname, int refresh)
         SetWebviewShow("printhistory", false);
         SetWebviewShow("right", true);
         SetWebviewShow("makerlab", false);
+        SetWebviewShow("wiki", false);
     }
 
+    SetOnlineToolbarVisible(show_online_toolbar);
     GetSizer()->Layout();
 }
 
@@ -1920,18 +2236,89 @@ void WebViewPanel::SetWebviewShow(wxString name, bool show)
         TmpWeb = m_browserPH;
     else if (name == "makerlab")
         TmpWeb = m_browserML;
+    else if (name == "wiki")
+        TmpWeb = m_browserWiki;
 
-    if (TmpWeb != nullptr)
-    {
+    if (TmpWeb != nullptr) {
         if (show)
             TmpWeb->Show();
         else
             TmpWeb->Hide();
     }
+
+    if ((name == "online" || name == "makerlab") && m_online_container) {
+        const bool show_container =
+            (m_browserMW && m_browserMW->IsShown()) ||
+            (m_browserML && m_browserML->IsShown());
+        if (show_container)
+            m_online_container->Show();
+        else
+            m_online_container->Hide();
+    }
 }
 
-std::string WebViewPanel::GetStudioLanguage() 
-{ 
+void WebViewPanel::SetOnlineToolbarVisible(bool visible)
+{
+    if (!m_online_toolbar_panel) return;
+
+    m_online_toolbar_panel->Show(visible);
+
+    if (!visible) {
+        if (m_online_back_btn) m_online_back_btn->Enable(false);
+        if (m_online_refresh_btn) m_online_refresh_btn->Enable(false);
+        if (m_online_open_browser_btn) m_online_open_browser_btn->Enable(false);
+    } else {
+        UpdateOnlineToolbarState();
+    }
+
+    if (m_online_container)
+        m_online_container->Layout();
+}
+
+void WebViewPanel::UpdateOnlineToolbarState()
+{
+    if (!m_online_toolbar_panel) return;
+
+    const bool on_online_tab   = m_contentname == "online";
+    const bool on_makerlab_tab = m_contentname == "makerlab";
+    wxWebView *active_webview  = nullptr;
+    if (on_online_tab)
+        active_webview = m_browserMW;
+    else if (on_makerlab_tab)
+        active_webview = m_browserML;
+
+    const bool has_webview         = active_webview != nullptr;
+    const bool can_show_open_button = (on_online_tab || on_makerlab_tab) && has_webview;
+
+
+    std::string enabled_color = StateColor::darkModeColorFor(wxColour("#262E30")).GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
+    std::string disabled_color = StateColor::darkModeColorFor(wxColour("#c0babaff")).GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
+    auto update_btn_state = [this, &enabled_color, &disabled_color](wxBitmapButton *btn, bool enable, const std::string &icon) {
+        if (!btn) return;
+        btn->Enable(enable);
+        const int px = m_online_toolbar_icon_px;
+        btn->SetBitmap(enable ? create_scaled_bitmap(icon, this, px, false, enabled_color)
+                              : create_scaled_bitmap(icon, this, px, false, disabled_color));
+    };
+
+    bool can_go_back = false;
+    if (can_show_open_button)
+        can_go_back = active_webview->CanGoBack();
+
+    update_btn_state(m_online_back_btn, can_go_back, "mall_control_back");
+    update_btn_state(m_online_refresh_btn, can_show_open_button, "mall_control_refresh");
+    if (m_online_open_browser_btn) {
+        bool has_url = false;
+        if (can_show_open_button) {
+            wxString url = active_webview->GetCurrentURL();
+            has_url      = !IsBlankWebUrl(url);
+        }
+        m_online_open_browser_btn->Enable(has_url);
+    }
+}
+
+std::string WebViewPanel::GetStudioLanguage()
+{
     std::string strLanguage = wxGetApp().app_config->get("language");
     boost::trim(strLanguage);
     if (strLanguage.empty()) strLanguage = "en";

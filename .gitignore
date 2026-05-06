@@ -29,3 +29,12 @@ doc/
 **/machine_full/
 **/filament_full/
 **/.cache/*
+test.js
+/.cache/
+.clangd
+dep_win_new
+compile_commands.json
+.jira/
+.claude/settings.local.json
+**/node_modules/
+.worktrees/

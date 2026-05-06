@@ -151,7 +151,7 @@ public:
     bool input_double(const wxString &label, const double &value, const std::string &format = "%.3f");
     bool input_vec3(const std::string &label, const Vec3d &value, float width, const std::string &format = "%.3f");
     bool checkbox(const wxString &label, bool &value);
-    bool bbl_checkbox(const wxString &label, bool &value);
+    bool bbl_checkbox(const wxString &label, bool &value, bool enabled = true, bool b_dark_mode = false);
     bool bbl_radio_button(const char *label, bool active);
     bool bbl_sliderin(const char *label, int *v, int v_min, int v_max, const char *format = "%d", ImGuiSliderFlags flags = 0);
     static void text(const char *label);
@@ -164,6 +164,8 @@ public:
     static void  text_colored(const ImVec4 &color, const wxString &label);
     void warning_text_wrapped(const char *all_text, float wrap_width);
     void warning_text_wrapped(const wxString &all_text, float wrap_width);
+    void error_text_wrapped(const char *text, float wrap_width);
+    void error_text_wrapped(const wxString &text, float wrap_width);
     void text_wrapped(const char *label, float wrap_width);
     void text_wrapped(const std::string &label, float wrap_width);
     void text_wrapped(const wxString &label, float wrap_width);
@@ -342,6 +344,7 @@ public:
     static const ImVec4 COL_BUTTON_ACTIVE;
 
     //BBS add more colors
+    static const ImVec4 COL_WHITE;
     static const ImVec4 COL_RED;
     static const ImVec4 COL_GREEN;
     static const ImVec4 COL_BLUE;
@@ -355,6 +358,7 @@ public:
     static const ImVec4 COL_SEPARATOR;
     static const ImVec4 COL_SEPARATOR_DARK;
     static const ImVec4 COL_BAMBU;
+    static const ImVec4 COL_BAMBU_CHANGE;
     //BBS
     static void on_change_color_mode(bool is_dark);
     static void push_toolbar_style(const float scale);

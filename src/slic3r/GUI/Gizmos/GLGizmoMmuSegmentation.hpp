@@ -64,7 +64,7 @@ public:
 class GLGizmoMmuSegmentation : public GLGizmoPainterBase
 {
 public:
-    GLGizmoMmuSegmentation(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id);
+    GLGizmoMmuSegmentation(GLCanvas3D& parent, unsigned int sprite_id);
     ~GLGizmoMmuSegmentation() override = default;
     void data_changed(bool is_serializing) override;
     void render_painter_gizmo() const override;
@@ -77,11 +77,19 @@ public:
     // will be also extended to support additional states, requiring at least one state to remain free out of 19 states.
     static const constexpr size_t EXTRUDERS_LIMIT = 16;
 
+    struct GradientInfo {
+        bool is_gradient = false;
+        std::array<float, 4> color_from = {0.5f, 0.5f, 0.5f, 1.0f};
+        std::array<float, 4> color_to   = {0.5f, 0.5f, 0.5f, 1.0f};
+    };
+
     const float get_cursor_radius_min() const override { return CursorRadiusMin; }
 
     // BBS
     bool on_number_key_down(int number);
     bool on_key_down_select_tool_type(int keyCode);
+
+    std::string get_icon_filename(bool is_dark_mode) const override;
 
 protected:
     // BBS
@@ -98,9 +106,11 @@ protected:
     void show_tooltip_information(float caption_max, float x, float y);
     bool on_is_selectable() const override;
     bool on_is_activable() const override;
-
+    void on_load(cereal::BinaryInputArchive &ar) override;
+    void on_save(cereal::BinaryOutputArchive &ar) const override;
     wxString handle_snapshot_action_name(bool shift_down, Button button_down) const override;
 
+    void        clear_parent_paint_outline_volumes() const;
     std::string get_gizmo_entering_text() const override { return "Entering color painting"; }
     std::string get_gizmo_leaving_text() const override { return "Leaving color painting"; }
     std::string get_action_snapshot_name() override { return "Color painting editing"; }
@@ -108,12 +118,10 @@ protected:
     // BBS
     size_t                            m_selected_extruder_idx = 0;
     std::vector<std::array<float, 4>> m_extruders_colors;
+    std::vector<GradientInfo> m_gradient_info;
     std::vector<int>                  m_volumes_extruder_idxs;
 
     // BBS
-    wchar_t                           m_current_tool = 0;
-    bool                              m_detect_geometry_edge = true;
-
     static const constexpr float      CursorRadiusMin = 0.1f; // cannot be zero
 
 private:

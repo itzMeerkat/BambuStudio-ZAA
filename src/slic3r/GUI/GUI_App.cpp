@@ -3,6 +3,7 @@
 #include "GUI_Init.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_Factories.hpp"
+#include "slic3r/GUI/DeviceWeb/DeviceWebPage.hpp"
 #include "slic3r/GUI/UserManager.hpp"
 #include "slic3r/GUI/TaskManager.hpp"
 #include "slic3r/GUI/OpenGLManager.hpp"
@@ -57,6 +58,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/I18N.hpp"
+#include "libslic3r/LogSink.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/miniz_extension.hpp"
@@ -68,6 +70,9 @@
 #include "MainFrame.hpp"
 #include "Plater.hpp"
 #include "GLCanvas3D.hpp"
+#include "EncodedFilament.hpp"
+
+#include "DeviceCore/DevManager.h"
 
 #include "../Utils/PresetUpdater.hpp"
 #include "../Utils/PrintHost.hpp"
@@ -75,6 +80,7 @@
 #include "../Utils/MacDarkMode.hpp"
 #include "../Utils/Http.hpp"
 #include "../Utils/UndoRedo.hpp"
+#include "../Utils/HelioDragon.hpp"
 #include "slic3r/Config/Snapshot.hpp"
 #include "Preferences.hpp"
 #include "Tab.hpp"
@@ -92,6 +98,7 @@
 #include "ParamsDialog.hpp"
 #include "KBShortcutsDialog.hpp"
 #include "DownloadProgressDialog.hpp"
+#include "HttpServer.hpp"
 
 #include "BitmapCache.hpp"
 #include "Notebook.hpp"
@@ -105,6 +112,7 @@
 #include "PrivacyUpdateDialog.hpp"
 #include "ModelMall.hpp"
 #include "HintNotification.hpp"
+#include "BBLUtil.hpp"
 
 //#ifdef WIN32
 //#include "BaseException.h"
@@ -1074,14 +1082,21 @@ void GUI_App::post_init()
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
 
     if (app_config->get("sync_user_preset") == "true") {
-        // BBS loading user preset
-        // Always async, not such startup step
-        // BOOST_LOG_TRIVIAL(info) << "Loading user presets...";
-        // scrn->SetText(_L("Loading user presets..."));
         if (m_agent) { start_sync_user_preset(); }
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " sync_user_preset: true";
     } else {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " sync_user_preset: false";
+    }
+
+
+
+    wxGetApp().report_consent_common(app_config->get("firstguide", "privacyuse") == "true"? true : false, "studio_improvement_policy_enable", "StudioImprovementPolicy");
+
+    /*request helio config*/
+    if (app_config->get("helio_enable") == "true") {
+        if (!Slic3r::HelioQuery::get_helio_api_url().empty() && !Slic3r::HelioQuery::get_helio_pat().empty()) {
+            wxGetApp().request_helio_supported_data();
+        }
     }
 
     m_open_method = "double_click";
@@ -1128,15 +1143,9 @@ void GUI_App::post_init()
                 download_url = input_str;
             }
 #endif
-            try
-            {
-                //filter relative directories
-                std::regex pattern("\\.\\.[\\/\\\\]|\\.\\.[\\/\\\\][\\/\\\\]|\\.\\/[\\/\\\\]|\\.[\\/\\\\]");
-                download_url = std::regex_replace(download_url, pattern, "");
-            }
-            catch (...){}
+            download_url = sanitize_download_url(download_url);
 
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", download_url %1%") % download_url;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", download_url %1%") % PathSanitizer::sanitize(download_url);
 
             if (!download_url.empty()) {
                 m_download_file_url = from_u8(download_url);
@@ -1220,10 +1229,10 @@ void GUI_App::post_init()
         if (is_editor())
             mainframe->select_tab(size_t(0));
         mainframe->Thaw();
-        plater_->trigger_restore_project(1);
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", end load_gl_resources";
     }
-//#endif
+    plater_->trigger_restore_project(1);
+    //#endif
 
     //BBS: remove GCodeViewer as seperate APP logic
     /*if (this->init_params->start_as_gcodeviewer) {
@@ -1264,7 +1273,7 @@ void GUI_App::post_init()
     }*/
 
     //BBS: check crash log
-    auto log_dir_path = boost::filesystem::path(data_dir()) / "log";
+    /*auto log_dir_path = boost::filesystem::path(data_dir()) / "log";
     if (boost::filesystem::exists(log_dir_path))
     {
         boost::filesystem::directory_iterator end_iter;
@@ -1294,7 +1303,7 @@ void GUI_App::post_init()
                 }
             }
         }
-    }
+    }*/
 
     if (m_networking_need_update) {
         //updating networking
@@ -1341,7 +1350,7 @@ void GUI_App::post_init()
     if(!m_networking_need_update && m_agent) {
         m_agent->set_on_ssdp_msg_fn(
             [this](std::string json_str) {
-                if (m_is_closing) {
+                if (is_closing()) {
                     return;
                 }
                 GUI::wxGetApp().CallAfter([this, json_str] {
@@ -1361,8 +1370,6 @@ void GUI_App::post_init()
     CallAfter([this] {
             mainframe->refresh_plugin_tips();
         });
-
-    DeviceManager::load_filaments_blacklist_config();
 
     // remove old log files over LOG_FILES_MAX_NUM
     std::string log_addr = data_dir();
@@ -1449,7 +1456,7 @@ void GUI_App::shutdown()
     }
 
     if (m_is_recreating_gui) return;
-    m_is_closing = true;
+    set_closing(true);
     BOOST_LOG_TRIVIAL(info) << "GUI_App::shutdown exit";
 }
 
@@ -1761,11 +1768,11 @@ int GUI_App::install_plugin(std::string name, std::string package_name, InstallP
     //auto plugin_folder = boost::filesystem::path(wxStandardPaths::Get().GetUserDataDir().ToUTF8().data()) / "plugins";
     auto backup_folder = plugin_folder/"backup";
     if (!boost::filesystem::exists(plugin_folder)) {
-        BOOST_LOG_TRIVIAL(info) << "[install_plugin] will create directory "<<plugin_folder.string();
+        BOOST_LOG_TRIVIAL(info) << "[install_plugin] will create directory plugin under data dir";
         boost::filesystem::create_directory(plugin_folder);
     }
     if (!boost::filesystem::exists(backup_folder)) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", will create directory %1%")%backup_folder.string();
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", will create directory backup under plugin dir");
         boost::filesystem::create_directory(backup_folder);
     }
 
@@ -1867,13 +1874,13 @@ int GUI_App::install_plugin(std::string name, std::string package_name, InstallP
                 if (fs::is_regular_file(it->status())) { ++file_count; }
             }
             for (fs::directory_iterator it(dir_path); it != fs::directory_iterator(); ++it) {
-                BOOST_LOG_TRIVIAL(info) << " current path:" << it->path().string();
+                BOOST_LOG_TRIVIAL(trace) << " current path:" << PathSanitizer::sanitize(it->path().string());
                 if (it->path().string() == backup_folder) {
                     continue;
                 }
                 auto dest_path = backup_folder.string() + "/" + it->path().filename().string();
                 if (fs::is_regular_file(it->status())) {
-                    BOOST_LOG_TRIVIAL(info) << " copy file:" << it->path().string() << "," << it->path().filename();
+                    BOOST_LOG_TRIVIAL(trace) << " copy file:" << PathSanitizer::sanitize(it->path().string()) << "," << it->path().filename();
                     try {
                         if (pro_fn) { pro_fn(InstallStatusNormal, 50 + file_index / file_count, cancel); }
                         file_index++;
@@ -1885,7 +1892,7 @@ int GUI_App::install_plugin(std::string name, std::string package_name, InstallP
                         BOOST_LOG_TRIVIAL(error) << "Copying to backup failed: " << e.what();
                     }
                 } else {
-                    BOOST_LOG_TRIVIAL(info) << " copy framework:" << it->path().string() << "," << it->path().filename();
+                    BOOST_LOG_TRIVIAL(trace) << " copy framework:" << it->path().string() << "," << it->path().filename();
                     copy_framework(it->path().string(), dest_path);
                 }
             }
@@ -1908,7 +1915,7 @@ void GUI_App::restart_networking()
         init_networking_callbacks();
         m_agent->set_on_ssdp_msg_fn(
             [this](std::string json_str) {
-                if (m_is_closing) {
+                if (is_closing()) {
                     return;
                 }
                 GUI::wxGetApp().CallAfter([this, json_str] {
@@ -1951,11 +1958,11 @@ void GUI_App::remove_old_networking_plugins()
     auto plugin_folder = data_dir_path / "plugins";
     //auto plugin_folder = boost::filesystem::path(wxStandardPaths::Get().GetUserDataDir().ToUTF8().data()) / "plugins";
     if (boost::filesystem::exists(plugin_folder)) {
-        BOOST_LOG_TRIVIAL(info) << "[remove_old_networking_plugins] remove the directory "<<plugin_folder.string();
+        BOOST_LOG_TRIVIAL(info) << "[remove_old_networking_plugins] remove the directory " << PathSanitizer::sanitize(plugin_folder);
         try {
             fs::remove_all(plugin_folder);
         } catch (...) {
-            BOOST_LOG_TRIVIAL(error) << "Failed  removing the plugins directory " << plugin_folder.string();
+            BOOST_LOG_TRIVIAL(error) << "Failed  removing the plugins directory " << PathSanitizer::sanitize(plugin_folder);
         }
     }
 }
@@ -2034,7 +2041,7 @@ void GUI_App::init_networking_callbacks()
 
 
         m_agent->set_on_server_connected_fn([this](int return_code, int reason_code) {
-            if (m_is_closing) {
+            if (is_closing()) {
             return;
             }
             if (return_code == 5) {
@@ -2047,8 +2054,20 @@ void GUI_App::init_networking_callbacks()
                 });
                 return;
             }
+            if (return_code < 0) { //#define MQTTASYNC_SUCCESS 0
+                GUI::wxGetApp().CallAfter([this] {
+                    static bool is_showing = false;
+                    if (is_showing) return;
+                    is_showing = true;
+                    BOOST_LOG_TRIVIAL(trace) << "static: server connection failed";
+                    MessageDialog msg_dlg(nullptr, _L("Failed to connect to the cloud device server. Please check your network and firewall."), "", wxOK);
+                    msg_dlg.ShowModal();
+                    is_showing = false;
+                });
+                return;
+            }
             GUI::wxGetApp().CallAfter([this] {
-                if (m_is_closing)
+                if (is_closing())
                     return;
                 BOOST_LOG_TRIVIAL(trace) << "static: server connected";
                 m_agent->set_user_selected_machine(m_agent->get_user_selected_machine());
@@ -2056,24 +2075,14 @@ void GUI_App::init_networking_callbacks()
                         auto evt = new wxCommandEvent(EVT_UPDATE_MACHINE_LIST);
                         wxQueueEvent(this, evt);
                     }
-                    m_agent->set_user_selected_machine(m_agent->get_user_selected_machine());
                     //subscribe device
                     if (m_agent->is_user_login()) {
-                        m_agent->start_device_subscribe();
 
                         /*disconnect lan*/
                         DeviceManager* dev = this->getDeviceManager();
                         if (!dev) return;
 
-                        MachineObject *obj = dev->get_selected_machine();
-                        if (!obj) return;
-
-                        if (obj->nt_try_local_tunnel && obj->connection_type() == "cloud") {
-                            if (obj->is_connected()) {
-                                obj->disconnect();
-                            }
-                            obj->nt_reset_data();
-                        }
+                        m_load_last_machine.TryLoadFromMqttCB(m_agent, dev);
 
                         /* resubscribe the cache dev list */
                         if (this->is_enable_multi_machine()) {
@@ -2087,11 +2096,11 @@ void GUI_App::init_networking_callbacks()
             });
 
         m_agent->set_on_printer_connected_fn([this](std::string dev_id) {
-            if (m_is_closing) {
+            if (is_closing()) {
                 return;
             }
             GUI::wxGetApp().CallAfter([this, dev_id] {
-                if (m_is_closing)
+                if (is_closing())
                     return;
                 bool tunnel = boost::algorithm::starts_with(dev_id, "tunnel/");
                 /* request_pushing */
@@ -2109,8 +2118,7 @@ void GUI_App::init_networking_callbacks()
                     obj->erase_user_access_code();
                     obj->command_get_access_code();
                     if (m_agent)
-                        m_agent->install_device_cert(obj->dev_id, obj->is_lan_mode_printer());
-                    GUI::wxGetApp().sidebar().load_ams_list(obj->dev_id, obj);
+                        m_agent->install_device_cert(obj->get_dev_id(), obj->is_lan_mode_printer());
                 }
                 });
             });
@@ -2128,13 +2136,12 @@ void GUI_App::init_networking_callbacks()
             });
         });
 
-        m_agent->set_on_local_connect_fn(
-            [this](int state, std::string dev_id, std::string msg) {
-                if (m_is_closing) {
+        m_agent->set_on_local_connect_fn([this](int state, std::string dev_id, std::string msg) {
+                if (is_closing()) {
                     return;
                 }
                 CallAfter([this, state, dev_id, msg] {
-                    if (m_is_closing) {
+                    if (is_closing()) {
                         return;
                     }
                     /* request_pushing */
@@ -2148,48 +2155,48 @@ void GUI_App::init_networking_callbacks()
                                 obj->command_request_push_all(true);
                                 obj->command_get_version();
                                 event.SetInt(0);
-                                event.SetString(obj->dev_id);
-                                GUI::wxGetApp().sidebar().load_ams_list(obj->dev_id, obj);
+                                event.SetString(obj->get_dev_id());
+                                obj->record_user_access_dev_ip();// only record access_dev_ip when lan mode
+                                GUI::wxGetApp().app_config->set_str("access_code", obj->get_dev_id(), obj->get_access_code());
                             } else if (state == ConnectStatus::ConnectStatusFailed) {
-                                m_device_manager->localMachineList.erase(obj->dev_id);
-                                m_device_manager->set_selected_machine("", true);
+                                m_device_manager->erase_local_machine(obj->get_dev_id());
+                                m_device_manager->set_selected_machine("");
                                 wxString text;
                                 if (msg == "5") {
                                     obj->set_access_code("");
                                     obj->erase_user_access_code();
+                                    obj->erase_user_access_dev_ip();
                                     text = wxString::Format(_L("Incorrect password"));
                                     wxGetApp().show_dialog(text);
                                 } else {
-                                    text = wxString::Format(_L("Connect %s failed! [SN:%s, code=%s]"), from_u8(obj->dev_name), obj->dev_id, msg);
+                                    text = wxString::Format(_L("Connect %s failed! [SN:%s, code=%s]"), from_u8(obj->get_dev_name()), obj->get_dev_id(), msg);
                                     wxGetApp().show_dialog(text);
                                 }
                                 event.SetInt(-1);
                             } else if (state == ConnectStatus::ConnectStatusLost) {
                                 //obj->set_access_code("");
                                 //obj->erase_user_access_code();
-                                //m_device_manager->localMachineList.erase(obj->dev_id);
-                                m_device_manager->set_selected_machine("", true);
+                                //m_device_manager->localMachineList.erase(obj->get_dev_id());
+                                m_device_manager->set_selected_machine("");
                                 event.SetInt(-1);
                                 BOOST_LOG_TRIVIAL(info) << "set_on_local_connect_fn: state = lost";
                             } else {
                                 event.SetInt(-1);
                                 BOOST_LOG_TRIVIAL(info) << "set_on_local_connect_fn: state = " << state;
                             }
-
-                            obj->set_lan_mode_connection_state(false);
                         }
                         else {
                             if (state == ConnectStatus::ConnectStatusOk) {
                                 event.SetInt(1);
-                                event.SetString(obj->dev_id);
+                                event.SetString(obj->get_dev_id());
                             }
                             else if(msg == "5") {
                                 event.SetInt(5);
-                                event.SetString(obj->dev_id);
+                                event.SetString(obj->get_dev_id());
                             }
                             else {
                                 event.SetInt(-2);
-                                event.SetString(obj->dev_id);
+                                event.SetString(obj->get_dev_id());
                             }
                         }
                     }
@@ -2201,29 +2208,24 @@ void GUI_App::init_networking_callbacks()
         );
 
         auto message_arrive_fn = [this](std::string dev_id, std::string msg) {
-            if (m_is_closing) {
+            if (is_closing()) {
                 return;
             }
             CallAfter([this, dev_id, msg] {
-                if (m_is_closing)
+                if (is_closing())
                     return;
-                this->process_network_msg(dev_id, msg);
 
-                MachineObject* obj = this->m_device_manager->get_user_machine(dev_id);
-                if (obj) {
+                if (process_network_msg(dev_id, msg)) {
+                    return;
+                }
+
+                if (MachineObject* obj = this->m_device_manager->get_user_machine(dev_id)) {
                     auto sel = this->m_device_manager->get_selected_machine();
-
-                    if (sel && sel->dev_id == dev_id) {
+                    if (sel && sel->get_dev_id() == dev_id) {
                         obj->parse_json("cloud", msg);
-                    }
-                    else {
+                        GUI::wxGetApp().sidebar().load_ams_list(obj);
+                    } else {
                         obj->parse_json("cloud", msg, true);
-                    }
-
-
-                    if ((sel == obj || sel == nullptr) && obj->is_ams_need_update) {
-                        GUI::wxGetApp().sidebar().load_ams_list(obj->dev_id, obj);
-                        obj->is_ams_need_update = false;
                     }
                 }
 
@@ -2235,11 +2237,11 @@ void GUI_App::init_networking_callbacks()
         m_agent->set_on_message_fn(message_arrive_fn);
 
         auto user_message_arrive_fn = [this](std::string user_id, std::string msg) {
-            if (m_is_closing) {
+            if (is_closing()) {
                 return;
             }
             CallAfter([this, user_id, msg] {
-                if (m_is_closing)
+                if (is_closing())
                     return;
 
                 //check user
@@ -2254,20 +2256,21 @@ void GUI_App::init_networking_callbacks()
 
 
         auto lan_message_arrive_fn = [this](std::string dev_id, std::string msg) {
-            if (m_is_closing) {
+            if (is_closing()) {
                 return;
             }
             CallAfter([this, dev_id, msg] {
-                if (m_is_closing)
+                if (is_closing())
                     return;
 
-                this->process_network_msg(dev_id, msg);
-                MachineObject* obj = m_device_manager->get_my_machine(dev_id);
+                if (this->process_network_msg(dev_id, msg)) {
+                    return;
+                }
 
-                if (obj) {
-                    obj->parse_json("lan", msg, DeviceManager::key_field_only);
-                    if (this->m_device_manager->get_selected_machine() == obj && obj->is_ams_need_update) {
-                        GUI::wxGetApp().sidebar().load_ams_list(obj->dev_id, obj);
+                if (MachineObject* obj = m_device_manager->get_my_machine(dev_id)) {
+                    obj->parse_json("lan", msg);
+                    if (this->m_device_manager->get_selected_machine() == obj) {
+                        GUI::wxGetApp().sidebar().load_ams_list(obj);
                     }
                 }
 
@@ -2312,7 +2315,7 @@ bool GUI_App::is_blocking_printing(MachineObject *obj_)
     if (!dev) return true;
     std::string target_model;
     if (obj_ == nullptr) {
-        auto obj_ = dev->get_selected_machine();
+        obj_ = dev->get_selected_machine();
         if (obj_) {
             target_model = obj_->printer_type;
         }
@@ -2320,11 +2323,16 @@ bool GUI_App::is_blocking_printing(MachineObject *obj_)
         target_model = obj_->printer_type;
     }
 
+    if (!obj_)
+    {
+        return false;
+    }
+
     PresetBundle *preset_bundle = wxGetApp().preset_bundle;
     std::string    source_model  = preset_bundle->printers.get_edited_preset().get_printer_type(preset_bundle);
 
     if (source_model != target_model) {
-        std::vector<std::string>      compatible_machine = dev->get_compatible_machine(target_model);
+        std::vector<std::string>      compatible_machine = obj_->get_compatible_machine();
         vector<std::string>::iterator it                 = find(compatible_machine.begin(), compatible_machine.end(), source_model);
         if (it == compatible_machine.end()) {
             return true;
@@ -2399,6 +2407,62 @@ void GUI_App::init_download_path()
     }
 }
 
+// see also AppConfig::get_country_code
+static LogEncOptions s_get_log_enc_opts()
+{
+    LogEncOptions enc_options;
+
+#if BBL_RELEASE_TO_PUBLIC
+    std::string region_str;
+    if (wxGetApp().app_config && !wxGetApp().app_config->get("region").empty()) {
+        region_str = wxGetApp().app_config->get("region");
+    };
+
+    const auto& config_path = AppConfig::config_path(AppConfig::EAppMode::Editor);
+    try {
+        if (boost::filesystem::exists(config_path)) {
+            boost::nowide::ifstream json_file(config_path.c_str());
+            if (json_file.is_open()) {
+                nlohmann::json config_jj;
+                json_file >> config_jj;
+                if (config_jj.contains("app")) {
+                    const nlohmann::json& app_jj = config_jj["app"];
+                    region_str = app_jj.contains("region") ? app_jj["region"].get<std::string>() : "";
+                }
+            }
+        }
+    } catch (...) {
+        assert(0 && "get_value_from_config failed");
+    }// there are file errors
+
+    enc_options.enc_type = LogEncOptions::LOG_ENC_AES_256_CBC;
+    if (enc_options.enc_type == LogEncOptions::LOG_ENC_AES_256_CBC) {
+        std::string enc_key_url;
+        std::string enc_key_host_env;
+        if (!region_str.empty()) {
+            if (region_str == "CHN" || region_str == "China" || region_str == "CN") {
+                enc_key_url = wxGetApp().get_http_url("CN", "v1/analysis-st/tag/");
+                enc_key_host_env = "cn";
+            } else {
+                enc_key_url = wxGetApp().get_http_url("US", "v1/analysis-st/tag/");
+                enc_key_host_env = "us";
+            }
+        } else {
+            enc_key_url = "";
+            enc_key_host_env = "dc";
+        }
+
+        enc_options.enc_key_url = enc_key_url;
+        enc_options.enc_key_host_env = enc_key_host_env;
+    }
+
+#else
+    enc_options.enc_type = LogEncOptions::LOG_ENC_NONE;
+#endif
+
+    return enc_options;
+};
+
 void GUI_App::init_app_config()
 {
 	// Profiles for the alpha are stored into the PrusaSlicer-alpha directory to not mix with the current release.
@@ -2428,30 +2492,34 @@ void GUI_App::init_app_config()
 #endif
             //BBS create folder if not exists
             boost::filesystem::path data_dir_path(data_dir);
+            boost::filesystem::path log_dir_path = data_dir_path / "log";
             if (!boost::filesystem::exists(data_dir_path))
-                boost::filesystem::create_directory(data_dir_path);
+                boost::filesystem::create_directories(data_dir_path);
+            if (!boost::filesystem::exists(log_dir_path))
+                boost::filesystem::create_directories(log_dir_path);
             set_data_dir(data_dir);
 #if defined(__WINDOWS__)
             // Change current dirtory of application
-            _chdir(encode_path((data_dir + "/log").c_str()).c_str());
+            if (_chdir(encode_path((data_dir + "/log").c_str()).c_str()) != 0) {
+                printf("%s, warning: chdir to log folder failed: %s\n", __FUNCTION__, (data_dir + "/log").c_str());
+            }
 #else
-            chdir(encode_path((data_dir + "/log").c_str()).c_str());
+            if (chdir(encode_path((data_dir + "/log").c_str()).c_str()) != 0) {
+                printf("%s, warning: chdir to log folder failed: %s\n", __FUNCTION__, (data_dir + "/log").c_str());
+            }
 #endif
     } else {
         m_datadir_redefined = true;
     }
 
     // start log here
-    std::time_t       t        = std::time(0);
-    std::tm *         now_time = std::localtime(&t);
-    std::stringstream buf;
-    buf << std::put_time(now_time, "debug_%a_%b_%d_%H_%M_%S_");
-    buf << get_current_pid() << ".log";
-    std::string log_filename = buf.str();
-#if !BBL_RELEASE_TO_PUBLIC
-    set_log_path_and_level(log_filename, 5);
+    const auto& enc_opts = s_get_log_enc_opts();
+    const auto& log_filename = LogSinkUtil::get_log_filaname_format(enc_opts);
+
+#if !BBL_RELEASE_TO_PUBLIC  && defined(__WINDOWS__)
+    set_log_path_and_level(log_filename, 5, enc_opts);
 #else
-    set_log_path_and_level(log_filename, 3);
+    set_log_path_and_level(log_filename, 3, enc_opts);
 #endif
 
     //BBS: remove GCodeViewer as seperate APP logic
@@ -2487,6 +2555,17 @@ void GUI_App::init_app_config()
             app_config->set("associate_step", "true");
         }
 #endif // _WIN32
+    }
+}
+
+void GUI_App::update_log_sink_region()
+{
+    app_config->save();
+
+    const auto& enc_opts = s_get_log_enc_opts();
+    if (enc_opts.enc_type != LogEncOptions::LOG_ENC_NONE) {
+        const auto& log_filename = LogSinkUtil::get_log_filaname_format(enc_opts);
+        update_log_sink(log_filename, enc_opts);
     }
 }
 
@@ -2556,10 +2635,9 @@ void GUI_App::on_start_subscribe_again(std::string dev_id)
         MachineObject* obj = dev->get_selected_machine();
         if (!obj) return;
 
-        if ( (dev_id == obj->dev_id) && obj->is_connecting() && obj->subscribe_counter > 0) {
+        if ( (dev_id == obj->get_dev_id()) && obj->is_connecting() && obj->subscribe_counter > 0) {
             obj->subscribe_counter--;
-            if(wxGetApp().getAgent()) wxGetApp().getAgent()->set_user_selected_machine(dev_id);
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": dev_id=" << obj->dev_id;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": dev_id=" << BBLCrossTalk::Crosstalk_DevId(obj->get_dev_id());
         }
     });
     start_subscribe_timer->Start(5000, wxTIMER_ONE_SHOT);
@@ -2586,7 +2664,7 @@ std::string GUI_App::get_local_models_path()
 
 void GUI_App::init_single_instance_checker(const std::string &name, const std::string &path)
 {
-    BOOST_LOG_TRIVIAL(debug) << "init wx instance checker " << name << " "<< path;
+    BOOST_LOG_TRIVIAL(debug) << "init wx instance checker " << name << " " << PathSanitizer::sanitize(path);
     m_single_instance_checker = std::make_unique<wxSingleInstanceChecker>(boost::nowide::widen(name), boost::nowide::widen(path));
 }
 
@@ -2604,8 +2682,8 @@ void GUI_App::MacPowerCallBack(void* refcon, io_service_t service, natural_t mes
         if (dev_manager)
         {
             MachineObject* obj = dev_manager->get_selected_machine();
-            last_selected_machine = obj ? obj->dev_id : "";
-            BOOST_LOG_TRIVIAL(info) << "MacPowerCallBack save selected machine:" << last_selected_machine;
+            last_selected_machine = obj ? obj->get_dev_id() : "";
+            BOOST_LOG_TRIVIAL(info) << "MacPowerCallBack save selected machine:" << BBLCrossTalk::Crosstalk_DevId(last_selected_machine);
         }
 
         IOAllowPowerChange(service, (long) messageArgument);
@@ -2614,8 +2692,8 @@ void GUI_App::MacPowerCallBack(void* refcon, io_service_t service, natural_t mes
     {
         if (dev_manager && !last_selected_machine.empty())
         {
-            dev_manager->set_selected_machine(last_selected_machine, true);
-            BOOST_LOG_TRIVIAL(info) << "MacPowerCallBack restore selected machine:" << last_selected_machine;
+            dev_manager->set_selected_machine(last_selected_machine);
+            BOOST_LOG_TRIVIAL(info) << "MacPowerCallBack restore selected machine:" << BBLCrossTalk::Crosstalk_DevId(last_selected_machine);
         }
     };
 }
@@ -2672,6 +2750,32 @@ int GUI_App::OnExit()
 
     stop_sync_user_preset();
 
+    if (m_fila_manager_cloud_disp) {
+        delete m_fila_manager_cloud_disp;
+        m_fila_manager_cloud_disp = nullptr;
+    }
+
+    if (m_fila_manager_cloud_sync) {
+        delete m_fila_manager_cloud_sync;
+        m_fila_manager_cloud_sync = nullptr;
+    }
+
+    if (m_fila_manager_cloud_client) {
+        delete m_fila_manager_cloud_client;
+        m_fila_manager_cloud_client = nullptr;
+    }
+
+    if (m_fila_manager_sync) {
+        delete m_fila_manager_sync;
+        m_fila_manager_sync = nullptr;
+    }
+
+    if (m_fila_manager_store) {
+        m_fila_manager_store->save();
+        delete m_fila_manager_store;
+        m_fila_manager_store = nullptr;
+    }
+
     if (m_device_manager) {
         delete m_device_manager;
         m_device_manager = nullptr;
@@ -2691,7 +2795,41 @@ int GUI_App::OnExit()
         m_agent = nullptr;
     }
 
+#if !BBL_RELEASE_TO_PUBLIC
+    m_fila_debug_sink = nullptr;
+#endif
+
     return wxApp::OnExit();
+}
+
+void GUI_App::emit_fila_debug_log(const std::string& category,
+                                  const std::string& level,
+                                  const std::string& title,
+                                  const std::string& summary,
+                                  const nlohmann::json& detail)
+{
+#if !BBL_RELEASE_TO_PUBLIC
+    if (!m_fila_debug_sink)
+        return;
+
+    nlohmann::json payload = {
+        {"category", category},
+        {"level",    level},
+        {"title",    title},
+        {"summary",  summary},
+        {"detail",   detail},
+        {"ts",       static_cast<std::uint64_t>(
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch()).count())}
+    };
+    m_fila_debug_sink(payload);
+#else
+    (void)category;
+    (void)level;
+    (void)title;
+    (void)summary;
+    (void)detail;
+#endif
 }
 
 class wxBoostLog : public wxLog
@@ -2762,10 +2900,10 @@ bool GUI_App::on_init_inner()
     g_object_set (gtk_settings_get_default (), "gtk-menu-images", TRUE, NULL);
 #endif
 
-#ifdef WIN32
+//#ifdef WIN32
     //BBS set crash log folder
-    CBaseException::set_log_folder(data_dir());
-#endif
+    //CBaseException::set_log_folder(data_dir());
+// #endif
 
     wxGetApp().Bind(wxEVT_QUERY_END_SESSION, [this](auto & e) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< "received wxEVT_QUERY_END_SESSION";
@@ -2794,8 +2932,18 @@ bool GUI_App::on_init_inner()
     }
 #endif
 
-    BOOST_LOG_TRIVIAL(info) << boost::format("gui mode, Current BambuStudio Version %1%")%SLIC3R_VERSION;
+    BOOST_LOG_TRIVIAL(info) << boost::format("gui mode, Current BambuStudio Version %1%")%SLIC3R_VERSION << ", BuildTime " << SLIC3R_BUILD_TIME;
+
+#if !BBL_RELEASE_TO_PUBLIC
+    BOOST_LOG_TRIVIAL(info) << boost::format("Build Version %1%")%SLIC3R_COMPILE_VERSION;
+#endif
+
     BOOST_LOG_TRIVIAL(info) << get_system_info();
+
+// initialize label colors and fonts
+    init_label_colours();
+    init_fonts();
+    wxGetApp().Update_dark_mode_flag();
 
 #if defined(__WINDOWS__)
     HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -2871,10 +3019,6 @@ bool GUI_App::on_init_inner()
 #endif // __WINDOWS__
 
 #endif
-    // initialize label colors and fonts
-    init_label_colours();
-    init_fonts();
-    wxGetApp().Update_dark_mode_flag();
 
 
 #ifdef _MSW_DARK_MODE
@@ -2928,6 +3072,9 @@ bool GUI_App::on_init_inner()
 
         const bool cancel_glmultidraw = app_config->get_bool("cancel_glmultidraw");
         p_ogl_manager->set_cancle_glmultidraw(cancel_glmultidraw);
+
+        const bool b_advanced_gcode_viewer_enabled = app_config->get_bool("enable_advanced_gcode_viewer_");
+        p_ogl_manager->set_advanced_gcode_viewer_enabled(b_advanced_gcode_viewer_enabled);
     }
 
     BBLSplashScreen * scrn = nullptr;
@@ -3078,7 +3225,6 @@ bool GUI_App::on_init_inner()
     // Suppress the '- default -' presets.
     preset_bundle->set_default_suppressed(true);
 
-    Bind(EVT_SET_SELECTED_MACHINE, &GUI_App::on_set_selected_machine, this);
     Bind(EVT_UPDATE_MACHINE_LIST, &GUI_App::on_update_machine_list, this);
     Bind(EVT_USER_LOGIN, &GUI_App::on_user_login, this);
     Bind(EVT_USER_LOGIN_HANDLE, &GUI_App::on_user_login_handle, this);
@@ -3125,6 +3271,32 @@ bool GUI_App::on_init_inner()
 
     // Let the libslic3r know the callback, which will translate messages on demand.
     Slic3r::I18N::set_translate_callback(libslic3r_translate_callback);
+
+    // Initialize Filament Manager store & sync
+    if (!m_fila_manager_store) {
+        m_fila_manager_store = new wgtFilaManagerStore();
+        m_fila_manager_store->load();
+        BOOST_LOG_TRIVIAL(info) << "Filament Manager store initialized";
+    }
+    if (!m_fila_manager_sync) {
+        m_fila_manager_sync = new wgtFilaManagerSync(m_fila_manager_store);
+        BOOST_LOG_TRIVIAL(info) << "Filament Manager sync initialized";
+    }
+    // Cloud layer — owns HTTP client, high-level sync and the serialization dispatcher.
+    if (!m_fila_manager_cloud_client) {
+        m_fila_manager_cloud_client = new wgtFilaManagerCloudClient();
+        BOOST_LOG_TRIVIAL(info) << "Filament Manager cloud client initialized";
+    }
+    if (!m_fila_manager_cloud_sync) {
+        m_fila_manager_cloud_sync = new wgtFilaManagerCloudSync(m_fila_manager_store,
+                                                                m_fila_manager_cloud_client);
+        BOOST_LOG_TRIVIAL(info) << "Filament Manager cloud sync initialized";
+    }
+    if (!m_fila_manager_cloud_disp) {
+        m_fila_manager_cloud_disp = new wgtFilaManagerCloudDispatcher(m_fila_manager_cloud_sync,
+                                                                     m_fila_manager_cloud_client);
+        BOOST_LOG_TRIVIAL(info) << "Filament Manager cloud dispatcher initialized";
+    }
 
     BOOST_LOG_TRIVIAL(info) << "create the main window";
     mainframe = new MainFrame();
@@ -3284,12 +3456,12 @@ void GUI_App::copy_network_if_available()
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": checking network_library from ota directory";
     if (!boost::filesystem::exists(plugin_folder)) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": create directory " << plugin_folder.string();
+        //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": create directory " << plugin_folder.string();
         boost::filesystem::create_directory(plugin_folder);
     }
 
     if (!boost::filesystem::exists(cache_folder)) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": can not found ota plugins directory " << cache_folder.string();
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": can not found ota plugins directory ";
         app_config->set("update_network_plugin", "false");
         return;
     }
@@ -3312,7 +3484,7 @@ void GUI_App::copy_network_if_available()
 
                 static constexpr const auto perms = fs::owner_read | fs::owner_write | fs::group_read | fs::others_read;
                 fs::permissions(dest_path, perms);
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": Copying network library from" << file_path << " to " << dest_path << " successfully.";
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": Copying network library successfully.";
             }
         }
         if (boost::filesystem::exists(cache_folder))
@@ -3329,7 +3501,7 @@ void GUI_App::copy_network_if_available()
 
 bool GUI_App::on_init_network(bool try_backup)
 {
-    int load_agent_dll = Slic3r::NetworkAgent::initialize_network_module();
+    int  load_agent_dll       = Slic3r::NetworkAgent::initialize_network_module(false, !app_config->get_bool("ignore_module_cert"));
     bool create_network_agent = false;
 __retry:
     if (!load_agent_dll) {
@@ -3350,7 +3522,7 @@ __retry:
             if (try_backup) {
                 int result = Slic3r::NetworkAgent::unload_network_module();
                 BOOST_LOG_TRIVIAL(info) << "on_init_network, version mismatch, unload_network_module, result = " << result;
-                load_agent_dll = Slic3r::NetworkAgent::initialize_network_module(true);
+                load_agent_dll = Slic3r::NetworkAgent::initialize_network_module(true, !app_config->get_bool("ignore_module_cert"));
                 try_backup = false;
                 goto __retry;
             }
@@ -3389,11 +3561,10 @@ __retry:
                 m_task_manager = new Slic3r::TaskManager(m_agent);
                 m_task_manager->start();
             }
-            m_agent->enable_multi_machine(true);
-            DeviceManager::EnableMultiMachine = true;
+
+            m_device_manager->EnableMultiMachine(true);
         } else {
-            m_agent->enable_multi_machine(false);
-            DeviceManager::EnableMultiMachine = false;
+            m_device_manager->EnableMultiMachine(false);
         }
 
         //BBS set config dir
@@ -3416,6 +3587,7 @@ __retry:
             std::string country_code = app_config->get_country_code();
             m_agent->set_country_code(country_code);
             m_agent->start();
+            m_load_last_machine.InnerLoad(m_agent, getDeviceManager());
         }
     }
     else {
@@ -3830,7 +4002,7 @@ wxSize GUI_App::get_min_size() const
     return wxSize(std::max(1000, 76*m_em_unit), std::max(600, 49 * m_em_unit));
 }
 
-float GUI_App::toolbar_icon_scale(const bool is_limited/* = false*/) const
+float GUI_App::toolbar_icon_scale(bool auto_scale, const bool is_limited/* = false*/) const
 {
 #ifdef __APPLE__
     const float icon_sc = 1.0f; // for Retina display will be used its own scale
@@ -3838,7 +4010,9 @@ float GUI_App::toolbar_icon_scale(const bool is_limited/* = false*/) const
     const float icon_sc = m_em_unit * 0.1f;
 #endif // __APPLE__
 
-    //return icon_sc;
+    if (!auto_scale) {
+        return icon_sc;
+    }
 
     const std::string& auto_val = app_config->get("toolkit_size");
 
@@ -4055,6 +4229,41 @@ bool GUI_App::catch_error(std::function<void()> cb,
     return false;
 }
 
+bool GUI_App::is_helio_enable()
+{
+    if(!plater_) return false;
+    auto cfg = plater_->get_partplate_list().get_curr_plate()->config();
+    PrintSequence print_sequence = PrintSequence::ByLayer;
+    if (cfg->has("print_sequence")) {
+        print_sequence = cfg->option<ConfigOptionEnum<PrintSequence>>("print_sequence")->value;
+    }
+    else {
+        print_sequence = wxGetApp().global_print_sequence();
+    }
+
+    if (print_sequence == PrintSequence::ByObject) {
+        return false;
+    }
+
+    return true;
+}
+
+void GUI_App::request_helio_pat(std::function<void(std::string)> func)
+{
+    Slic3r::HelioQuery::request_pat_token(func);
+}
+
+void GUI_App::request_helio_supported_data()
+{
+    std::string helio_api_url = Slic3r::HelioQuery::get_helio_api_url();
+    std::string helio_api_key = Slic3r::HelioQuery::get_helio_pat();
+
+    if (!HelioQuery::global_printers_fully_loaded || !HelioQuery::global_materials_fully_loaded) {
+        Slic3r::HelioQuery::request_all_support_machine(helio_api_url, helio_api_key);
+        Slic3r::HelioQuery::request_all_support_materials(helio_api_url, helio_api_key);
+    }
+}
+
 // static method accepting a wxWindow object as first parameter
 void fatal_error(wxWindow* parent)
 {
@@ -4194,11 +4403,16 @@ void GUI_App::load_gcode(wxWindow* parent, wxString& input_file) const
         input_file = dialog.GetPath();
 }
 
-wxString GUI_App::transition_tridid(int trid_id) const
+wxString GUI_App::transition_tridid(int trid_id, std::optional<int> total_extruder_count) const
 {
-    if (trid_id == VIRTUAL_TRAY_MAIN_ID || trid_id == VIRTUAL_TRAY_DEPUTY_ID)
-    {
-        assert(0);
+    if (trid_id == VIRTUAL_TRAY_MAIN_ID || trid_id == VIRTUAL_TRAY_DEPUTY_ID) {
+        if (total_extruder_count.value_or(-1) == 2) {
+            if (trid_id == VIRTUAL_TRAY_MAIN_ID) {
+                return wxString("Ext-R");
+            } else {
+                return wxString("Ext-L");
+            }
+        }
         return wxString("Ext");
     }
 
@@ -4209,24 +4423,17 @@ wxString GUI_App::transition_tridid(int trid_id) const
         int id_index = trid_id / 4;
         return wxString::Format("%s", maping_dict[id_index]);
     }
-    else {
-        int id_index = ceil(trid_id / 4);
-        int id_suffix = trid_id % 4 + 1;
-        return wxString::Format("%s%d", maping_dict[id_index], id_suffix);
-    }
-}
-
-wxString GUI_App::transition_tridid(int trid_id, bool is_n3s) const
-{
-    if (is_n3s)
-    {
+    else if (trid_id >= 0x80 && trid_id <= 0x87) { // n3s
         const char base = 'A' + (trid_id - 128);
         wxString prefix("HT-");
         prefix.append(base);
         return prefix;
     }
-
-    return transition_tridid(trid_id);
+    else {
+        int id_index = std::clamp((int)ceil(trid_id / 4), 0, 25);
+        int id_suffix = trid_id % 4 + 1;
+        return wxString::Format("%s%d", maping_dict[id_index], id_suffix);
+    }
 }
 
 //BBS
@@ -4295,9 +4502,15 @@ void GUI_App::request_user_login(int online_login)
 void GUI_App::request_user_logout()
 {
     if (m_agent && m_agent->is_user_login()) {
+        m_load_last_machine.is_list_ok = false;
+        m_load_last_machine.is_mqtt_ok = false;
         // Update data first before showing dialogs
         m_agent->user_logout(true);
-        m_agent->set_user_selected_machine("");
+        if (auto obj = m_device_manager->get_selected_machine();
+            obj && obj->is_cloud_mode_printer()) {
+            m_device_manager->record_user_last_machine("");
+        }
+
         /* delete old user settings */
         bool     transfer_preset_changes = false;
         wxString header = _L("Some presets are modified.") + "\n" +
@@ -4306,13 +4519,20 @@ void GUI_App::request_user_logout()
         wxGetApp().check_and_keep_current_preset_changes(_L("User logged out"), header, ab::KEEP | ab::SAVE, &transfer_preset_changes);
 
         m_device_manager->clean_user_info();
-        GUI::wxGetApp().sidebar().load_ams_list({}, {});
         remove_user_presets();
         enable_user_preset_folder(false);
         preset_bundle->load_user_presets(DEFAULT_USER_FOLDER_NAME, ForwardCompatibilitySubstitutionRule::Enable);
         mainframe->update_side_preset_ui();
 
         GUI::wxGetApp().stop_sync_user_preset();
+
+        // Drop queued cloud ops so they don't fire against a stale user.
+        if (m_fila_manager_cloud_disp) {
+            m_fila_manager_cloud_disp->clear_pending();
+        }
+        if (mainframe && mainframe->web_device()) {
+            mainframe->web_device()->NotifyFilamentSessionState();
+        }
     }
 }
 
@@ -4321,7 +4541,7 @@ int GUI_App::request_user_unbind(std::string dev_id)
     int result = -1;
     if (m_agent) {
         result = m_agent->unbind(dev_id);
-        BOOST_LOG_TRIVIAL(info) << "request_user_unbind, dev_id = " << dev_id << ", result = " << result;
+        BOOST_LOG_TRIVIAL(info) << "request_user_unbind, dev_id = " << BBLCrossTalk::Crosstalk_DevId(dev_id) << ", result = " << result;
         return result;
     }
     return result;
@@ -4506,6 +4726,22 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     wxPostEvent(mainframe, e);
                 }
             }
+            else if (command_str.compare("search_wiki") == 0){
+                if (mainframe && root.get_child_optional("data") != boost::none) {
+                    pt::ptree data_node = root.get_child("data");
+                    boost::optional<std::string> keyword = data_node.get_optional<std::string>("keyword");
+                    if (mainframe->m_webview) {
+                        mainframe->m_webview->get_wiki_search_result(keyword.value());
+                    }
+                }
+            }
+            else if (command_str.compare("get_academy_list") == 0){
+                if (mainframe) {
+                    if (mainframe->m_webview) {
+                        mainframe->m_webview->get_academy_list();
+                    }
+                }
+            }
             else if (command_str.compare("userguide_wiki_open") == 0) {
                 if (root.get_child_optional("data") != boost::none) {
                     pt::ptree                    data_node = root.get_child("data");
@@ -4554,9 +4790,28 @@ std::string GUI_App::handle_web_request(std::string cmd)
             }
             else if (command_str.compare("homepage_makerlab_open") == 0) {
                 if (root.get_child_optional("url") != boost::none) {
-                    std::string strUrl = root.get_optional<std::string>("url").value();
+                    if(wxGetApp().is_user_login()) {
+                        std::string strUrl = root.get_optional<std::string>("url").value();
 
-                    if (mainframe && mainframe->m_webview) { mainframe->m_webview->OpenOneMakerlab(strUrl); }
+                        if (mainframe && mainframe->m_webview) { mainframe->m_webview->OpenOneMakerlab(strUrl); }
+                    }else {
+                        //Check Plugin
+                        bool bValid = is_compatibility_version();
+                        if (!bValid) {
+                            CallAfter([this] { handle_web_request("{\"sequence_id\":1,\"command\":\"homepage_need_networkplugin\"}");
+                                });
+                            return "";
+                        }
+                        CallAfter([this] {
+                            this->request_login(true);
+                        });
+                    }
+
+                }
+            }
+            else if (command_str.compare("update_plugin_installtip") == 0) {
+                if (mainframe) {
+                    mainframe->refresh_plugin_tips();
                 }
             }
             else if (command_str.compare("homepage_need_networkplugin") == 0) {
@@ -4686,6 +4941,15 @@ void GUI_App::handle_script_message(std::string msg)
                     }
                 }
             }
+            if (cmd == "user_ticket_login") {
+                std::string ticket = j["data"]["ticket"];
+                TicketLoginTask::perform_async(ticket, [this](std::string login_info) {
+                    if (m_agent && !login_info.empty()) {
+                        m_agent->change_user(login_info);
+                        if (m_agent->is_user_login()) { request_user_login(1); }
+                    }
+                });
+            }
         }
     }
     catch (...) {
@@ -4698,6 +4962,15 @@ void GUI_App::request_model_download(wxString url)
     if (plater_) {
         plater_->request_model_download(url);
     }
+}
+
+std::string GUI_App::sanitize_download_url(const std::string &url)
+{
+    try {
+        std::regex pattern("\\.\\.[\\/\\\\]|\\.\\.[\\/\\\\][\\/\\\\]|\\.\\/[\\/\\\\]|\\.[\\/\\\\]");
+        return std::regex_replace(url, pattern, "");
+    } catch (...) {}
+    return url;
 }
 
 //BBS download project by project id
@@ -4722,8 +4995,10 @@ void GUI_App::request_open_project(std::string project_id)
         return;
     }
 
-    if (project_id == "<new>")
+    if (project_id == "<new>") {
+        plater()->show_wrapping_detect_dialog_if_necessary();
         plater()->new_project();
+    }
     else if (project_id.empty())
         plater()->load_project();
     else if (std::find_if_not(project_id.begin(), project_id.end(),
@@ -4834,6 +5109,9 @@ void GUI_App::enable_user_preset_folder(bool enable)
 
 void GUI_App::save_privacy_policy_history(bool agree, std::string source)
 {
+    /*trace*/
+    wxGetApp().report_consent_common(agree, "studio_improvement_policy_enable", "StudioImprovementPolicy");
+
     json j;
     wxDateTime::TimeZone tz(wxDateTime::Local);
     long offset = tz.GetOffset();
@@ -4850,11 +5128,10 @@ void GUI_App::save_privacy_policy_history(bool agree, std::string source)
     j["time"] = time_str.str();
     j["user_id"] = "default_user";
     if (m_agent && agree) {
-        if (!m_agent->get_user_id().empty() && m_agent->is_user_login())
-            j["user_id"] = m_agent->get_user_id();
+        //if (!m_agent->get_user_id().empty() && m_agent->is_user_login())
+            //j["user_id"] = m_agent->get_user_id();
         m_agent->track_event("privacy_policy", j.dump());
     }
-    BOOST_LOG_TRIVIAL(info) << "privacy_policy: source = " << source << ", value = " << j.dump();
 
     boost::filesystem::path dir = (boost::filesystem::path(Slic3r::data_dir()) / "track").make_preferred();
     std::string dir_str = dir.string();
@@ -4868,18 +5145,6 @@ void GUI_App::save_privacy_policy_history(bool agree, std::string source)
     if (c.is_open()) {
         c << j.dump() << "\n";
         c.close();
-    }
-}
-
-void GUI_App::on_set_selected_machine(wxCommandEvent &evt)
-{
-    DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
-    if (dev) {
-        auto dev_id = m_agent->get_user_selected_machine();
-
-        if (dev->get_user_machine(dev_id)) {
-             dev->set_selected_machine(dev_id);
-        }
     }
 }
 
@@ -4897,15 +5162,15 @@ void GUI_App::on_user_login_handle(wxCommandEvent &evt)
 
     int online_login = evt.GetInt();
     m_agent->connect_server();
-
     // get machine list
     DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
     if (!dev) return;
 
     boost::thread update_thread = boost::thread([this, dev] {
         dev->update_user_machine_list_info();
-        auto evt = new wxCommandEvent(EVT_SET_SELECTED_MACHINE);
-        wxQueueEvent(this, evt);
+        CallAfter([this, dev]() {
+            m_load_last_machine.TryLoadFromHttpCB(m_agent, dev);
+        });
     });
 
     if (online_login) {
@@ -4915,6 +5180,15 @@ void GUI_App::on_user_login_handle(wxCommandEvent &evt)
         mainframe->update_side_preset_ui();
 
         GUI::wxGetApp().mainframe->show_sync_dialog();
+
+        // Trigger filament-manager cloud pull on the dispatcher queue; no-op if
+        // already pulling.  Runs after login so auth token is available.
+        if (m_fila_manager_cloud_disp) {
+            m_fila_manager_cloud_disp->enqueue_pull();
+        }
+        if (mainframe && mainframe->web_device()) {
+            mainframe->web_device()->NotifyFilamentSessionState();
+        }
     }
 }
 
@@ -5167,23 +5441,26 @@ void GUI_App::check_cert()
     BOOST_LOG_TRIVIAL(info) << "check_cert";
 }
 
-void GUI_App::process_network_msg(std::string dev_id, std::string msg)
+// return true if handled
+bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
 {
     if (dev_id.empty()) {
         if (msg == "wait_info") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, wait_info";
             Slic3r::DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
             if (!dev)
-                return;
+                return true;
             MachineObject* obj = dev->get_selected_machine();
             if (obj)
-                m_agent->install_device_cert(obj->dev_id, obj->is_lan_mode_printer());
+                m_agent->install_device_cert(obj->get_dev_id(), obj->is_lan_mode_printer());
             if (!m_show_error_msgdlg) {
                 MessageDialog msg_dlg(nullptr, _L("Retrieving printer information, please try again later."), "", wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "update_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, update_studio";
@@ -5193,6 +5470,8 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "update_fixed_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, update_fixed_studio";
@@ -5202,6 +5481,8 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "cert_expired") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, cert_expired";
@@ -5211,6 +5492,8 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "cert_revoked") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, cert_revoked";
@@ -5220,6 +5503,8 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "update_firmware_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, firmware internal error";
@@ -5229,6 +5514,8 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 auto modal_result = msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
             }
+
+            return true;
         }
         else if (msg == "unsigned_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, unsigned_studio";
@@ -5236,8 +5523,32 @@ void GUI_App::process_network_msg(std::string dev_id, std::string msg)
             m_show_error_msgdlg = true;
             auto modal_result = msg_dlg.ShowModal();
             m_show_error_msgdlg = false;
+
+            return true;
         }
     }
+    else if (msg == "device_cert_installed") {
+        BOOST_LOG_TRIVIAL(info) << "process_network_msg, device_cert_installed";
+        if (Slic3r::DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager()) {
+            if (MachineObject* obj = dev->get_my_machine(dev_id)) {
+                obj->update_device_cert_state(true);
+            }
+        }
+
+        return true;
+    }
+    else if (msg == "device_cert_uninstalled") {
+        BOOST_LOG_TRIVIAL(info) << "process_network_msg, device_cert_uninstalled";
+        if (Slic3r::DeviceManager *dev = Slic3r::GUI::wxGetApp().getDeviceManager()) {
+            if (MachineObject* obj = dev->get_my_machine(dev_id)){
+                obj->update_device_cert_state(false);
+            }
+        }
+
+        return true;
+    }
+
+    return false;
 }
 
 //BBS pop up a dialog and download files
@@ -5273,11 +5584,13 @@ void GUI_App::show_check_privacy_dlg(wxCommandEvent& evt)
         app_config->set("privacy_version", privacy_version_info.version_str);
         app_config->set_bool("privacy_update_checked", true);
         app_config->save();
+        report_consent_common(true, "studio_privacy_policy_enable", "SoftwarePrivacy");
         request_user_handle(online_login);
         });
     privacy_dlg.Bind(EVT_PRIVACY_UPDATE_CANCEL, [this](wxCommandEvent &e) {
             app_config->set_bool("privacy_update_checked", false);
             app_config->save();
+            report_consent_common(false, "studio_privacy_policy_enable", "SoftwarePrivacy");
             if (m_agent) {
                 m_agent->user_logout();
             }
@@ -5370,6 +5683,31 @@ void GUI_App::check_privacy_version(int online_login)
             request_user_handle(online_login);
             BOOST_LOG_TRIVIAL(error) << "check privacy version error" << body;
     }).perform();
+}
+
+void GUI_App::report_consent(std::string expand)
+{
+    if(expand.empty()) return;
+    update_http_extra_header();
+    std::string query_params = "v1/user-service/user/consent";
+    std::string url = get_http_url(app_config->get_country_code(), query_params);
+    std::string post_body_str = expand;
+
+    Http http = Http::post(url);
+    http.timeout_max(10)
+        .header("accept", "application/json")
+        .header("Content-Type", "application/json")
+        .set_post_body(post_body_str)
+        .on_complete(
+            [this](std::string body, unsigned status) {
+                //todo
+            }
+        )
+        .on_error(
+            [this](std::string body, std::string error, unsigned status) {
+            }
+        )
+        .perform();
 }
 
 void GUI_App::no_new_version()
@@ -5646,7 +5984,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
             });
         };
         cancelFn = [this, dlg]() {
-            return m_is_closing || dlg->WasCanceled();
+            return is_closing() || dlg->WasCanceled();
         };
         finishFn = [this, userid = m_agent->get_user_id(), dlg, t = std::weak_ptr(m_user_sync_token)](bool ok) {
             CallAfter([=]{
@@ -5661,12 +5999,16 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                 if (ok && m_agent && t.lock() == m_user_sync_token && userid == m_agent->get_user_id()) reload_settings();
             });
         };
+        cancelFn = [this]() {
+            return is_closing();
+        };
     }
 
     m_sync_update_thread = Slic3r::create_thread(
         [this, progressFn, cancelFn, finishFn, t = std::weak_ptr(m_user_sync_token)] {
             // get setting list, update setting list
             std::string version = preset_bundle->get_vendor_profile_version(PresetBundle::BBL_BUNDLE).to_string();
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << __LINE__ << " start sync user preset, m_is_closing = " << m_is_closing;
             int ret = m_agent->get_setting_list2(version, [this](auto info) {
                 auto type = info[BBL_JSON_KEY_TYPE];
                 auto name = info[BBL_JSON_KEY_NAME];
@@ -5685,6 +6027,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                     return true;
                 }
             }, progressFn, cancelFn);
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << __LINE__ << " get_setting_list2 ret = " << ret << " m_is_closing = " << m_is_closing;
             finishFn(ret == 0);
 
             int count = 0, sync_count = 0;
@@ -5729,7 +6072,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
 
                         if (total_count == 0) {
                             CallAfter([this] {
-                                if (!m_is_closing)
+                                if (!is_closing())
                                     plater()->get_notification_manager()->close_notification_of_type(NotificationType::BBLUserPresetExceedLimit);
                             });
                         }
@@ -5768,7 +6111,7 @@ void GUI_App::stop_sync_user_preset()
 
     m_user_sync_token.reset();
     if (m_sync_update_thread.joinable()) {
-        if (m_is_closing)
+        if (is_closing())
             m_sync_update_thread.join();
         else
             m_sync_update_thread.detach();
@@ -5996,13 +6339,27 @@ bool GUI_App::load_language(wxString language, bool initial)
     	// There is a static list of lookup path prefixes in wxWidgets. Add ours.
 	    wxFileTranslationsLoader::AddCatalogLookupPathPrefix(from_u8(localization_dir()));
     	// Get the active language from PrusaSlicer.ini, or empty string if the key does not exist.
+
         language = app_config->get("language");
+
+        /* erase the unsupported language in config files*/
+        {
+            wxLanguage cur_lang = wxLANGUAGE_UNKNOWN;
+            auto cur_lang_info = wxLocale::FindLanguageInfo(language);
+            if (cur_lang_info) { cur_lang = static_cast<wxLanguage> (cur_lang_info->Language);}
+            if (std::find(s_supported_languages.begin(), s_supported_languages.end(), cur_lang) == s_supported_languages.end())
+            {
+                app_config->set("language", "");
+                language = app_config->get("language");
+            }
+        }
+
         if (! language.empty())
         	BOOST_LOG_TRIVIAL(info) << boost::format("language provided by BambuStudio.conf: %1%") % language;
         else {
             // Get the system language.
             const wxLanguage lang_system = wxLanguage(wxLocale::GetSystemLanguage());
-            if (lang_system != wxLANGUAGE_UNKNOWN) {
+            if (std::find(s_supported_languages.begin(), s_supported_languages.end(), lang_system) != s_supported_languages.end()) {
                 m_language_info_system = wxLocale::GetLanguageInfo(lang_system);
 #ifdef __WXMSW__
                 WCHAR wszLanguagesBuffer[LOCALE_NAME_MAX_LENGTH];
@@ -6102,6 +6459,7 @@ bool GUI_App::load_language(wxString language, bool initial)
 
     if (! wxLocale::IsAvailable(language_info->Language)&&initial) {
         language_info = wxLocale::GetLanguageInfo(wxLANGUAGE_ENGLISH_UK);
+        language_dict = wxLanguage(language_info->Language);
         app_config->set("language", language_info->CanonicalName.ToUTF8().data());
     }
     else if (initial) {
@@ -6150,8 +6508,12 @@ bool GUI_App::load_language(wxString language, bool initial)
         wxMessageBox(message, "Bambu Studio - Switching language failed", wxOK | wxICON_ERROR);
         if (initial)
 			std::exit(EXIT_FAILURE);
-		else
-			return false;
+        else {
+            language_info = wxLocale::GetLanguageInfo(wxLANGUAGE_ENGLISH_UK);
+            language_dict = wxLanguage(language_info->Language);
+            app_config->set("language", language_info->CanonicalName.ToUTF8().data());
+            return false;
+        }
     }
 
     // Release the old locales, create new locales.
@@ -6230,6 +6592,7 @@ void GUI_App::update_mode()
     sidebar().update_mode();
 
     //BBS: GUI refactor
+    mainframe->update_calibration_button_status();
     if (mainframe->m_param_panel)
         mainframe->m_param_panel->update_mode();
     if (mainframe->m_param_dialog)
@@ -6283,10 +6646,10 @@ bool GUI_App::show_modal_ip_address_enter_dialog(bool input_sn, wxString title)
 
             BOOST_LOG_TRIVIAL(info) << "User enter IP address is " << format_IP(ip_address.ToStdString());
             if (!ip_address.empty()) {
-                wxGetApp().app_config->set_str("ip_address", obj->dev_id, ip_address.ToStdString());
+                wxGetApp().app_config->set_str("ip_address", obj->get_dev_id(), ip_address.ToStdString());
                 wxGetApp().app_config->save();
 
-                obj->dev_ip = ip_address.ToStdString();
+                obj->set_dev_ip(ip_address.ToStdString());
                 obj->set_user_access_code(access_code.ToStdString());
             }
         }
@@ -6454,6 +6817,7 @@ void GUI_App::open_preferences(size_t open_on_tab, const std::string& highlight_
         // so we put it into an inner scope
         PreferencesDialog dlg(mainframe, open_on_tab, highlight_option);
         dlg.ShowModal();
+
         // BBS
         //app_layout_changed = dlg.settings_layout_changed();
 #if ENABLE_GCODE_LINES_ID_IN_H_SLIDER
@@ -6478,6 +6842,15 @@ void GUI_App::open_preferences(size_t open_on_tab, const std::string& highlight_
                 associate_files(L"gcode");
         }
 #endif // _WIN32
+
+        // Refresh the recent projects list if time format changed
+        if (dlg.use_12h_time_format_changed() && mainframe && mainframe->m_webview) {
+            CallAfter([mainframe = this->mainframe]() {
+                if (mainframe && mainframe->m_webview) {
+                    mainframe->m_webview->SendRecentList(-1);
+                }
+            });
+        }
     }
 
     // BBS
@@ -6863,7 +7236,9 @@ void GUI_App::OSXStoreOpenFiles(const wxArrayString &fileNames)
 
 void GUI_App::MacOpenURL(const wxString& url)
 {
+#if !BBL_RELEASE_TO_PUBLIC
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << "get mac url " << url;
+#endif
 
     if (!url.empty() && boost::starts_with(url, "bambustudioopen://")) {
         auto input_str_arr = split_str(url.ToStdString(), "bambustudioopen://");
@@ -6874,8 +7249,26 @@ void GUI_App::MacOpenURL(const wxString& url)
             if (!input_str.empty()) download_origin_url = input_str;
         }
 
-        std::string download_file_url = url_decode(download_origin_url);
+        std::string decoded_url = url_decode(download_origin_url);
+        std::string download_file_url;
+#if BBL_RELEASE_TO_PUBLIC
+        if (boost::starts_with(decoded_url, "http://makerworld") || boost::starts_with(decoded_url, "https://makerworld") ||
+            boost::starts_with(decoded_url, "http://public-cdn.bblmw.com") || boost::starts_with(decoded_url, "https://public-cdn.bblmw.com") ||
+            boost::algorithm::contains(decoded_url, "amazonaws.com") || boost::algorithm::contains(decoded_url, "aliyuncs.com")) {
+            download_file_url = decoded_url;
+        } else {
+            MessageDialog msg_dlg(nullptr, _L("This file is not from a trusted site, do you want to open it anyway?"), "", wxAPPLY | wxYES_NO);
+            if (msg_dlg.ShowModal() == wxID_YES) download_file_url = decoded_url;
+        }
+#else
+        download_file_url = decoded_url;
+#endif
+        download_file_url = sanitize_download_url(download_file_url);
+
+#if !BBL_RELEASE_TO_PUBLIC
         BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << download_file_url;
+#endif
+
         if (!download_file_url.empty() && (boost::starts_with(download_file_url, "http://") || boost::starts_with(download_file_url, "https://"))) {
 
             if (m_post_initialized) {
@@ -7242,6 +7635,21 @@ bool GUI_App::run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage
 {
     wxCHECK_MSG(mainframe != nullptr, false, "Internal error: Main frame not created / null");
 
+#ifdef __APPLE__
+     if (is_adding_script_handler()) {
+        BOOST_LOG_TRIVIAL(info) << "run_wizard: Script handler is being added, delaying wizard creation";
+        auto timer = new wxTimer();
+        timer->Bind(wxEVT_TIMER, [this, reason, start_page, timer](wxTimerEvent &) {
+            timer->Stop();
+            run_wizard(reason, start_page);
+            delete timer;
+        });
+        timer->StartOnce(200);
+
+        return true;
+    }
+#endif
+
     //if (reason == ConfigWizard::RR_USER) {
     //    //TODO: turn off it currently, maybe need to turn on in the future
     //    if (preset_updater->config_update(app_config->orig_version(), PresetUpdater::UpdateParams::FORCED_BEFORE_WIZARD) == PresetUpdater::R_ALL_CANCELED)
@@ -7549,9 +7957,52 @@ const ColorRGB& GUI_App::get_picking_color() const
     return m_picking_color;
 }
 
+
+FilamentColorCodeQuery* GUI_App::get_filament_color_code_query()
+{
+    if (!m_filament_color_code_query)
+    {
+        m_filament_color_code_query = new FilamentColorCodeQuery();
+    }
+
+    return m_filament_color_code_query;
+}
+
 bool GUI_App::open_browser_with_warning_dialog(const wxString& url, int flags/* = 0*/)
 {
     return wxLaunchDefaultBrowser(url, flags);
+}
+
+void GUI_App::report_consent_common(bool agree, std::string scene, std::string formID)
+{
+    json consentBody;
+    json formItemArray = json::array();
+    json formItem;
+
+    if (app_config->get("region") == "China") {
+        formID += "-CN";
+    }
+
+    formItem["formID"] = formID;
+    formItem["op"] = agree? "Opt-in" : "Withdraw";
+    formItemArray.push_back(formItem);
+
+    consentBody["version"] = 1;
+    consentBody["scene"] = scene;
+    consentBody["formList"] = formItemArray;
+
+    json consent;
+    consent["consentBody"] = consentBody.dump();
+    std::string post_body_str = consent.dump();
+
+    NetworkAgent* agent = GUI::wxGetApp().getAgent();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "  client_id:" << wxGetApp().app_config->get("slicer_uuid") << "\nreport_consent:" << post_body_str;
+
+    if (agent && agent->is_user_login())
+        agent->report_consent(post_body_str);
+    else {
+        wxGetApp().report_consent(post_body_str);
+    }
 }
 
 // static method accepting a wxWindow object as first parameter
@@ -7697,7 +8148,6 @@ void GUI_App::disassociate_files(std::wstring extend)
        ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
-
 #endif // __WXMSW__
 
 bool is_soluble_filament(int extruder_id)
@@ -7718,6 +8168,7 @@ bool is_soluble_filament(int extruder_id)
 
 bool has_filaments(const std::vector<string>& model_filaments) {
     auto &filament_presets = Slic3r::GUI::wxGetApp().preset_bundle->filament_presets;
+    if (!Slic3r::GUI::wxGetApp().plater()) return false;
     auto model_objects = Slic3r::GUI::wxGetApp().plater()->model().objects;
     const Slic3r::DynamicPrintConfig &config = wxGetApp().preset_bundle->full_config();
     Model::setExtruderParams(config, filament_presets.size());
@@ -7735,7 +8186,7 @@ bool has_filaments(const std::vector<string>& model_filaments) {
     return false;
 }
 
-bool is_support_filament(int extruder_id)
+bool is_support_filament(int extruder_id, bool strict_check)
 {
     auto &filament_presets = Slic3r::GUI::wxGetApp().preset_bundle->filament_presets;
     auto &filaments        = Slic3r::GUI::wxGetApp().preset_bundle->filaments;
@@ -7749,7 +8200,7 @@ bool is_support_filament(int extruder_id)
 
     Slic3r::ConfigOptionBools *support_option = dynamic_cast<Slic3r::ConfigOptionBools *>(filament->config.option("filament_is_support"));
 
-    if (filament_type == "PETG" || filament_type == "PLA") {
+    if(!strict_check &&(filament_type == "PETG" || filament_type == "PLA")) {
         std::vector<string> model_filaments;
         if (filament_type == "PETG")
             model_filaments.emplace_back("PLA");
@@ -7761,6 +8212,111 @@ bool is_support_filament(int extruder_id)
     if (support_option == nullptr) return false;
     return support_option->get_at(0);
 };
+
+static void sLocalBindFunc(std::string str_ip,
+                           std::string str_access_code,
+                           std::string sn)
+{
+    detectResult detectData;
+    auto result = wxGetApp().getAgent()->bind_detect(str_ip, "secure", detectData);
+    if (result < 0) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": bind_detect failed code=" << result;
+        wxGetApp().CallAfter([sn]() { wxGetApp().app_config->erase("user_access_dev_ip", sn);});
+        return;
+    }
+
+    if (detectData.connect_type != "farm") {
+        if (detectData.bind_state == "occupied") {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": the device is already occupied";
+            wxGetApp().CallAfter([sn]() { wxGetApp().app_config->erase("user_access_dev_ip", sn);});
+            return;
+        }
+
+        if (detectData.connect_type == "cloud") {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": the device is cloud";
+            wxGetApp().CallAfter([sn]() { wxGetApp().app_config->erase("user_access_dev_ip", sn);});
+            return;
+        }
+    }
+
+    wxGetApp().CallAfter([detectData, str_ip, str_access_code]() {
+        if (DeviceManager* dev = wxGetApp().getDeviceManager()) {
+            auto obj = dev->insert_local_device(detectData.dev_name, detectData.dev_id, str_ip,
+                                                detectData.connect_type, detectData.bind_state, detectData.version,
+                                                str_access_code, detectData.model_id);
+            if (obj) {
+                obj->set_user_access_code(str_access_code);
+                dev->set_selected_machine(obj->get_dev_id());
+            };
+        };
+    });
+};
+
+TryLoadLastMachine::~TryLoadLastMachine()
+{
+    try {
+        if (local_bind_thread.joinable()) {
+            local_bind_thread.join();
+        }
+    } catch (const std::exception& ex) {
+        BOOST_LOG_TRIVIAL(error) << "Local bind thread join failed in destructor: " << ex.what();
+    }
+}
+
+void TryLoadLastMachine::InnerLoad(NetworkAgent* agent, DeviceManager* dev)
+{
+    if (!agent || !dev) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": invalid agent or device manager";
+        return;
+    }
+
+    if (dev->get_selected_machine()) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": the machine has been selected";
+        return;
+    }
+
+    const auto& last_select_machine = dev->get_user_last_machine();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": try to reconnect " << BBLCrossTalk::Crosstalk_DevId(last_select_machine)
+        << ", is_mqtt_ok=" << is_mqtt_ok << ", is_list_ok=" << is_list_ok;
+    if (last_select_machine.empty()) {
+        return;
+    }
+
+    const auto& encoded_dev_ip_str = wxGetApp().app_config->get("user_access_dev_ip", last_select_machine);
+    const auto& dev_ip_str = BBLCrossTalk::Decode_DevIp(encoded_dev_ip_str, wxGetApp().app_config->get("slicer_uuid"));
+    if (!encoded_dev_ip_str.empty() && dev_ip_str.empty()) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": Decode_DevIp failed, the slicer maybe switched";
+        wxGetApp().app_config->erase("user_access_dev_ip", last_select_machine);
+        return;
+    }
+
+    const auto& user_access_code_str = GUI::wxGetApp().app_config->get("user_access_code", last_select_machine);
+    if (!dev_ip_str.empty() && !user_access_code_str.empty()) {
+        if (!dev->get_my_machine(last_select_machine)) {
+            try {
+                if (local_bind_thread.joinable()) {
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": thread is running";
+                    return;
+                }
+
+                auto bind = boost::bind(&sLocalBindFunc, dev_ip_str, user_access_code_str, last_select_machine);
+                local_bind_thread = boost::thread(bind);
+            } catch (const std::exception& ex) {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": thread exception: " << ex.what();
+            }
+        } else {
+            dev->set_selected_machine(last_select_machine);
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": try select lan machine";
+        }
+    } else {
+        if (is_mqtt_ok && is_list_ok) {
+            dev->set_selected_machine(last_select_machine);
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": try select cloud machine";
+        } else {
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": mqtt or list not ready";
+        }
+    }
+}
 
 } // GUI
 } //Slic3r
